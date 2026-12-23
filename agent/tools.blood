@@ -1,34 +1,21 @@
 namespace agent
 
-priv fn authorized(ctx: ToolContext) -> bool needs { Tools, std.tasks.Tasks } {
-    let allowed: Option<bool> = try timed(ctx.timeout_ms, Tools.is_local()) {
-        Result.Ok(Tools.authorize(ctx))
-    }
-    allowed ?? false
+priv fn authorized(ctx: ToolContext) -> bool needs { Tools, std.tasks.Tasks, std.sys.Clock } {
+    timed(ctx.timeout_ms, Tools.is_local()) { Tools.authorize(ctx) } catch { std.tasks.Timeout { .. } => false }
 }
 
-priv fn execute_tool(ctx: ToolContext) -> ToolOutput needs { Tools, std.tasks.Tasks } fails { Error } {
-    timed(ctx.timeout_ms, Tools.is_local()) {
-        try Tools.execute(ctx)
-    } catch {
-        std.tasks.Timeout { .. } => fail .Tool("tool timeout")
-        _ => fail .Tool("tool execution failed")
+// Once a tool has started, no failure proves that it did nothing. Every one
+// becomes an unknown outcome for the retry policy or a person to settle.
+priv fn outcome(ctx: ToolContext, cleanup_ms: u64) -> OperationStatus needs { Tools, std.tasks.Tasks, std.sys.Clock } {
+    let ran = timed<Option<ToolOutput>>(ctx.timeout_ms, Tools.is_local()) {
+        let output: Option<ToolOutput> = try Tools.execute(ctx)
+        output
+    } catch { std.tasks.Timeout { .. } => .None }
+    let cleaned = timed(cleanup_ms, Tools.is_local()) { (try Tools.cleanup(ctx)).is_ok() } catch {
+        std.tasks.Timeout { .. } => false
     }
-}
-
-priv fn cleanup_tool(ctx: ToolContext, timeout: u64) needs { Tools, std.tasks.Tasks } fails { Error } {
-    timed(timeout, Tools.is_local()) {
-        try Tools.cleanup(ctx)
-    } catch {
-        std.tasks.Timeout { .. } => fail .Tool("cleanup timeout")
-        _ => fail .Tool("tool cleanup failed")
-    }
-}
-
-priv fn outcome(ctx: ToolContext, cleanup_ms: u64) -> OperationStatus needs { Tools, std.tasks.Tasks } {
-    let result = try execute_tool(ctx)
-    if (try cleanup_tool(ctx, cleanup_ms)).is_err() { return .Unknown("cleanup failed") }
-    let .Ok(output) = move result else { return .Unknown("execution failed") }
+    if !cleaned { return .Unknown("cleanup failed") }
+    let .Some(output) = move ran else { return .Unknown("execution failed") }
     let cap = ctx.max_output_bytes
     let is_error = output is .Failed(_)
     match move output {
@@ -43,19 +30,19 @@ priv fn outcome(ctx: ToolContext, cleanup_ms: u64) -> OperationStatus needs { To
     }
 }
 
-priv fn finish_batch(mut s: RunState) fails { Error } {
+priv fn finish_batch(mut s: RunState) fails { StoreError } {
     let results: Vec<ToolResult> = Vec.with_capacity(s.operations.len())
-    if s.pending_response.is_none() { fail .Storage("missing tool turn") }
+    if s.pending_response.is_none() { fail .Corrupt("missing tool turn") }
     for op in s.operations {
-        if !(op.status is .Complete(_)) { fail .Storage("incomplete operation") }
+        if !(op.status is .Complete(_)) { fail .Corrupt("incomplete operation") }
     }
     let batch = std.mem.take(mut s.operations)
     for op in move batch {
         let Operation { status, .. } = move op
-        let .Complete(result) = move status else { fail .Storage("incomplete operation") }
+        let .Complete(result) = move status else { fail .Corrupt("incomplete operation") }
         results.push(result)
     }
-    let .Some(r) = std.mem.replace(mut s.pending_response, .None) else { fail .Storage("missing tool turn") }
+    let .Some(r) = std.mem.replace(mut s.pending_response, .None) else { fail .Corrupt("missing tool turn") }
     s.history.push(.Exchange { response: r, results })
     s.phase = .Ready
 }
@@ -68,8 +55,10 @@ priv fn tool_context(s: RunState, i: u64, timeout: u64) -> ToolContext from { s 
        max_output_bytes: s.binding.limits.max_tool_output_bytes, timeout_ms: timeout }
 }
 
-priv fn dispatch_jobs(s: RunState, indices: Vec<u64>, timeout: u64)
-    -> Vec<OperationStatus> needs { Tools, std.tasks.Tasks } {
+// Borrowing the intent proves that a checkpoint already recorded this batch.
+priv fn dispatch_jobs(s: RunState, intent: DispatchedIntent, indices: Vec<u64>, elapsed: u64)
+    -> Vec<OperationStatus> needs { Tools, std.tasks.Tasks, std.sys.Clock } {
+    let timeout = intent.charge.timeout - elapsed
     let cleanup_ms = s.binding.limits.cleanup_timeout_ms
     if indices.len() == 1 {
         return [outcome(tool_context(s, indices[0], timeout), cleanup_ms)]
@@ -80,7 +69,7 @@ priv fn dispatch_jobs(s: RunState, indices: Vec<u64>, timeout: u64)
 }
 
 /// Commit the intents for a bounded window before starting any external work.
-priv fn tool_batch(mut s: RunState, journal: Journal) needs { Runtime, Store } fails { Error } {
+priv fn tool_batch(mut s: RunState) needs { Runtime, Journal } fails { Fault, StoreError } {
     let now = now_ms()
     let l = s.binding.limits.clone()
     let count: u64 = 0
@@ -90,7 +79,7 @@ priv fn tool_batch(mut s: RunState, journal: Journal) needs { Runtime, Store } f
         let op = s.operations[i]
         if op.status is .Child(id) {
             let child_id = id.clone()
-            advance_child(mut s, i, child_id, journal)?
+            advance_child(mut s, i, child_id)?
             return
         }
         if op.status is .Waiting(.Until(t)) && t <= now {
@@ -132,9 +121,9 @@ priv fn tool_batch(mut s: RunState, journal: Journal) needs { Runtime, Store } f
     }
     for i in indices { s.operations[i].status = .Dispatched }
     s.usage.tool_calls += indices.len()
-    let intent = commit_intent(mut s, journal, move charge)?
+    let intent = commit_intent(mut s, move charge)?
     Progress.emit(s.id, .ToolsStarted(indices.len()))
-    let statuses = dispatch_jobs(s, indices, timeout - elapsed)
+    let statuses = dispatch_jobs(s, intent, indices, elapsed)
     record_jobs(mut s, move intent, started, indices, move statuses)
 }
 

@@ -12,7 +12,7 @@ priv struct Selection { indices: Vec<u64>, bytes: u64 }
 
 /// Select complete exchanges. Optional history is a contiguous suffix after pinning
 /// the current input, steering instructions and last exchange.
-priv fn select_context(s: RunState, mut sizes: Vec<u64>) -> Selection needs { std.mem.Arena } fails { Error } {
+priv fn select_context(s: RunState, mut sizes: Vec<u64>) -> Selection needs { std.mem.Arena } fails { Fault } {
     let size = s.prior_context.len()
     let total = size + s.history.len()
     let last = std.u64.MAX
@@ -62,13 +62,15 @@ priv fn select_context(s: RunState, mut sizes: Vec<u64>) -> Selection needs { st
 
 pub fn RunState.context(s: RunState) -> Vec<HistoryEntry> fails { Error } {
     let sizes: Vec<u64> = []
-    let selection = provide { std.mem.Arena } { select_context(s, mut sizes)? }
+    let selection = provide { std.mem.Arena } {
+        select_context(s, mut sizes) catch { _ => fail .Input("required history exceeds context limit") }
+    }
     let out: Vec<HistoryEntry> = Vec.with_capacity(selection.indices.len())
     for i in selection.indices { out.push(entry_at(s, i).to_owned()) }
     out
 }
 
-priv fn charge(mut u: Usage, mut high: TokenUsage, snapshot: TokenUsage) fails { Error } {
+priv fn charge(mut u: Usage, mut high: TokenUsage, snapshot: TokenUsage) fails { Fault } {
     let decreased = snapshot.input < high.input || snapshot.output < high.output
     u.input_tokens = std.u64.saturating_add(u.input_tokens, std.u64.saturating_sub(snapshot.input, high.input))
     u.output_tokens = std.u64.saturating_add(u.output_tokens, std.u64.saturating_sub(snapshot.output, high.output))
@@ -76,7 +78,7 @@ priv fn charge(mut u: Usage, mut high: TokenUsage, snapshot: TokenUsage) fails {
     if decreased { fail .Provider("usage decreased") }
 }
 
-priv fn collect(mut s: RunState, move events: Vec<ModelEvent>) -> ModelResponse needs { Progress } fails { Error } {
+priv fn collect(mut s: RunState, move events: Vec<ModelEvent>) -> ModelResponse needs { Progress } fails { Fault } {
     let high = TokenUsage {}
     let cap = s.binding.limits.max_response_bytes
     let bytes: u64 = 0
@@ -107,7 +109,7 @@ priv fn collect(mut s: RunState, move events: Vec<ModelEvent>) -> ModelResponse 
     r
 }
 
-priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Tools } fails { Error } {
+priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Tools } fails { Fault } {
     if calls.is_empty() || calls.len() > s.binding.limits.max_tool_calls { fail .ModelOutput("invalid tool batch size") }
     let ids: Set<str> = []
     for entry in s.history {
@@ -123,7 +125,10 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
             if !matches_arguments(call.arguments.raw(), spec.input_schema) {
                 fail .ModelOutput("bad tool arguments")
             }
-            if worker_for(s.binding, call.name).is_none() && (try Tools.validate(call)).is_err() { fail .ModelOutput("tool rejected arguments") }
+            if worker_for(s.binding, call.name).is_none() {
+                let accepted: Option<()> = try Tools.validate(call, spec)
+                if accepted.is_none() { fail .ModelOutput("tool rejected arguments") }
+            }
             ops.push(.{
                 call: call.clone(), spec: spec.clone(),
                 idempotency_key: "${s.id}:${s.usage.model_calls - s.child_usage.model_calls}:${call.id}",
@@ -136,27 +141,32 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
     ops
 }
 
-priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, std.tasks.Tasks } fails { Error } {
-    timed(request.timeout_ms, Model.is_local()) {
-        try Model.stream(request)
-    } catch {
+// The provider's own words stay out of the checkpoint. Record which part failed.
+priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, std.tasks.Tasks, std.sys.Clock } fails { Fault } {
+    let events = timed(request.timeout_ms, Model.is_local()) { try Model.stream(request) } catch {
         std.tasks.Timeout { .. } => fail .Provider("model timeout")
-        _ => fail .Provider("model request failed")
+    }
+    match move events {
+        .Ok(items) => items
+        .Err(e) => fail .Provider(match e {
+            .Config(_) => "model adapter is misconfigured"
+            .Request(_) => "model cannot accept this conversation"
+            .Unavailable(_) => "model request failed"
+        })
     }
 }
 
-priv fn cleanup_model(id: str, timeout: u64) needs { Model, std.tasks.Tasks } fails { Error } {
-    timed(timeout, Model.is_local()) {
-        try Model.cleanup(id)
-    } catch {
+priv fn cleanup_model(id: str, timeout: u64) needs { Model, std.tasks.Tasks, std.sys.Clock } fails { Fault } {
+    let cleaned = timed(timeout, Model.is_local()) { (try Model.cleanup(id)).is_ok() } catch {
         std.tasks.Timeout { .. } => fail .Provider("cleanup timeout")
-        _ => fail .Provider("model cleanup failed")
     }
+    if !cleaned { fail .Provider("model cleanup failed") }
 }
 
-priv fn request_events(s: RunState, selection: Selection, plan: TurnPlan, binding: Agent,
-    move derived: Vec<std.json.Value>, timeout: u64)
-    -> Vec<ModelEvent> needs { Model, std.tasks.Tasks } fails { Error } {
+// Borrowing the intent proves that a checkpoint already recorded this call.
+priv fn request_events(s: RunState, intent: DispatchedIntent, selection: Selection, plan: TurnPlan, binding: Agent,
+    move derived: Vec<std.json.Value>)
+    -> Vec<ModelEvent> needs { Model, std.tasks.Tasks, std.sys.Clock } fails { Fault } {
     let prompt = HistoryEntry.Input(.Str(plan.prompt.clone()))
     let history: Vec<view HistoryEntry> = Vec.with_capacity(selection.indices.len() + 1)
     for i in selection.indices { history.push(entry_at(s, i)) }
@@ -164,12 +174,12 @@ priv fn request_events(s: RunState, selection: Selection, plan: TurnPlan, bindin
     let request = ModelRequest {
         run_id: s.id, binding, history, turn: s.usage.model_calls - s.child_usage.model_calls,
         remaining_tokens: plan.tokens, allow_tool_calls: !plan.compact,
-        derived_context: derived, timeout_ms: timeout
+        derived_context: derived, timeout_ms: intent.charge.timeout
     }
     fetch(request)?
 }
 
-priv fn model_turn(mut s: RunState, journal: Journal, mut sizes: Vec<u64>) needs { Runtime, Store } fails { Error } {
+priv fn model_turn(mut s: RunState, mut sizes: Vec<u64>) needs { Runtime, Journal } fails { Fault, StoreError } {
     if exhausted(s, true, 0) is .Some(reason) { fail .Stopped(reason) }
     let queued = std.mem.take(mut s.queued)
     for item in move queued { s.history.push(.Steering(item)) }
@@ -183,10 +193,9 @@ priv fn model_turn(mut s: RunState, journal: Journal, mut sizes: Vec<u64>) needs
         }
     }
     let charge = reserve(mut s)
-    let timeout = charge.timeout
     s.usage.model_calls += 1
     s.phase = .ModelInFlight
-    let intent = commit_intent(mut s, journal, move charge)?
+    let intent = commit_intent(mut s, move charge)?
     Progress.emit(s.id, .ModelStarted)
     let started = std.sys.Clock.now()
     // Override only the output schema for summary requests. Restore it on
@@ -194,13 +203,13 @@ priv fn model_turn(mut s: RunState, journal: Journal, mut sizes: Vec<u64>) needs
     let events = if plan.compact {
         let schema = std.json.Value.parse(r#"{"type":"string"}"#) ?? .Bool(true)
         let original = std.mem.replace(mut s.binding.output_schema, move schema)
-        let result = try request_events(s, selection, plan, s.binding, move derived, timeout)
+        let result = try request_events(s, intent, selection, plan, s.binding, move derived)
         s.binding.output_schema = original
         result
     } else {
-        try request_events(s, selection, plan, s.binding, move derived, timeout)
+        try request_events(s, intent, selection, plan, s.binding, move derived)
     }
-    let response: Result<ModelResponse, Error> = match move events {
+    let response: Result<ModelResponse, Fault> = match move events {
         .Ok(items) => try collect(mut s, move items)
         .Err(e) => Result.Err(e)
     }
@@ -209,8 +218,8 @@ priv fn model_turn(mut s: RunState, journal: Journal, mut sizes: Vec<u64>) needs
 }
 
 priv fn record_model(mut s: RunState, move intent: DispatchedIntent, started: u64, plan: TurnPlan,
-    move response: Result<ModelResponse, Error>, move cleanup: Result<(), Error>)
-    needs { Tools, Progress, std.sys.Clock } fails { Error } {
+    move response: Result<ModelResponse, Fault>, move cleanup: Result<(), Fault>)
+    needs { Tools, Progress, std.sys.Clock } fails { Fault } {
     let DispatchedIntent { charge } = move intent
     refund(mut s, move charge, started)
     let late = expired(s)

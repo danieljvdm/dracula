@@ -1,5 +1,8 @@
 namespace agent
 
+/// Why a call was refused, or how a run that produced no value ended.
+/// Storage trouble is a separate `StoreError`. A provider or tool failure never
+/// reaches a caller: the engine settles the run with it.
 @derive(std.Json, Eq)
 pub enum Error {
     Config(str)
@@ -9,12 +12,6 @@ pub enum Error {
     NotFound
     NotWaiting
     Incompatible
-    Stale
-    Storage(str)
-    Provider(str)
-    ModelOutput(str)
-    Tool(str)
-    Unauthorized
     Waiting
     Stopped(StopReason)
     Cancelled
@@ -204,12 +201,12 @@ priv fn json_size<T: std.Json>(value: T) -> u64 {
     bytes
 }
 
-pub fn json<T: std.Json>(v: T) -> std.json.Value fails { Error } {
-    std.json.Value.parse(std.json.encode(v)) catch { std.json.Bad { .. } => fail .Input("invalid JSON") }
+pub fn json<T: std.Json>(v: T) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(std.json.encode(v))?
 }
 
-pub fn decode<T: std.Json>(v: std.json.Value) -> T fails { Error } {
-    std.json.decode<T>(v.encode()) catch { std.json.Bad { .. } => fail .Input("unexpected JSON shape") }
+pub fn decode<T: std.Json>(v: std.json.Value) -> T fails { std.json.Bad } {
+    std.json.decode<T>(v.encode())?
 }
 
 test "checkpoint roundtrip preserves a final null" {

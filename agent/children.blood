@@ -47,7 +47,7 @@ priv fn replace_usage(mut u: Usage, old: Usage, next: Usage) {
     u.active_ms = std.u64.saturating_add(u.active_ms - old.active_ms, next.active_ms)
 }
 
-priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { std.sys.Random, Tools, std.tasks.Tasks } fails { Error } {
+priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { std.sys.Random, Tools, std.tasks.Tasks, std.sys.Clock } fails { Fault, StoreError } {
     let op = root.operations[index].clone()
     let limit = root.binding.limits.clone()
     if !authorized(tool_context(root, index, limit.operation_timeout_ms)) { fail .Unauthorized }
@@ -62,7 +62,12 @@ priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { std.s
         return
     }
     let id = new_id()?
-    let child = worker.new_run(id, "child:${root.id}:${op.call.id}", op.call.id, op.call.arguments.value()?, [], root.expires_at_ms)?
+    let input = op.call.arguments.value() catch { std.json.Bad { .. } => fail .Input("unexpected tool arguments") }
+    let child = worker.new_run(id, "child:${root.id}:${op.call.id}", op.call.id, input, [], root.expires_at_ms) catch {
+        Error.Input(message) => fail .Input(message)
+        Error.Config(message) => fail .Config(message)
+        _ => fail .Config("child refused its first run")
+    }
     child.parent = .Some(.{ run_id: root.id.clone(), call_id: op.call.id.clone() })
     child.generation = root.generation
     root.children.push(.{ call_id: op.call.id.clone(), state: child })
@@ -77,13 +82,14 @@ pub fn AttachedChild.result(c: AttachedChild) -> ChildResult fails { Error } {
     .{ parent_run_id: parent.run_id.clone(), child_run_id: c.state.id.clone(), usage: c.state.usage, outcome: outcome.clone() }
 }
 
-priv fn finish_child(mut root: RunState, index: u64, c: AttachedChild) fails { Error } {
-    let result = c.result()?
+priv fn finish_child(mut root: RunState, index: u64, c: AttachedChild) fails { StoreError } {
+    let result = c.result() catch { _ => fail .Corrupt("child has no recorded outcome") }
     let reserve = allocation(c.state.binding.limits)
     replace_usage(mut root.usage, reserve, c.state.usage)
     replace_usage(mut root.child_usage, reserve, c.state.usage)
-    let value = json(result)?
-    let failed = !(result.outcome is .Completed(_))
+    let encoded = try json(result)
+    let failed = encoded.is_err() || !(result.outcome is .Completed(_))
+    let value = (move encoded).ok() ?? .Null
     if !bounded(value) || json_size(value) > root.binding.limits.max_tool_output_bytes {
         value = .Null
         failed = true
@@ -91,24 +97,16 @@ priv fn finish_child(mut root: RunState, index: u64, c: AttachedChild) fails { E
     root.operations[index].status = .Complete(.{ call_id: c.call_id.clone(), value, is_error: failed })
 }
 
-priv fn advance_child(mut root: RunState, index: u64, id: str, journal: Journal) needs { Runtime, Store } fails { Error } {
+priv fn advance_child(mut root: RunState, index: u64, id: str) needs { Runtime, Journal } fails { StoreError } {
     for i in 0..root.children.len() {
         if root.children[i].state.id != id { continue }
         let child = root.children[i].state.clone()
         let before = child.revision
         child.generation = root.generation
         let sizes: Vec<u64> = []
-        let result = try step(mut child, journal, mut sizes)
-        if child.revision != before {
-            if journal is .Local {
-                advance_revision(mut root)?
-            } else {
-                let updated = Store.read("runs", root.id)?
-                if read_checkpoint(updated)?.generation != root.generation || updated.revision != root.revision + 1 { fail .Stale }
-                root.revision = updated.revision
-            }
-        }
-        if result is .Err(e) { handle_error(mut child, e)? }
+        let fault = attempt(mut child, mut sizes)?
+        if child.revision != before { Journal.include_child(mut root)? }
+        if fault is .Some(f) { settle(mut child, f) }
         child.revision += 1
         root.children[i].state = child.clone()
         if child.is_terminal() {
@@ -117,7 +115,7 @@ priv fn advance_child(mut root: RunState, index: u64, id: str, journal: Journal)
         }
         return
     }
-    fail .Storage("missing child")
+    fail .Corrupt("missing child")
 }
 
 pub fn RunState.resolve_child(mut s: RunState, child_id: str, call_id: str, r: Resolution) fails { Error } {
@@ -131,7 +129,7 @@ pub fn RunState.resolve_child(mut s: RunState, child_id: str, call_id: str, r: R
     fail .NotFound
 }
 
-pub fn resolve_child(id: str, child_id: str, call_id: str, r: Resolution) needs { Store } fails { Error } {
+pub fn resolve_child(id: str, child_id: str, call_id: str, r: Resolution) needs { Store } fails { Error, StoreError } {
     let root = status(id)?
     root.resolve_child(child_id, call_id, r)?
     persist(mut root)?

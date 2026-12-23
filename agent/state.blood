@@ -141,8 +141,8 @@ test "submission, fencing and durable steering" {
         let a = Agent { id: "a" }
         let id = a.submit("c", "k", .Null, .None)?
         assert a.submit("c", "k", .Null, .None)? == id
-        assert (try a.submit("c", "k", .Bool(false), .None)).is_err()
-        assert (try a.submit("c", "k2", .Null, .None)).is_err()
+        assert try { let _ = a.submit("c", "k", .Bool(false), .None)?; false } catch { Error.Conflict => true, _ => ? }
+        assert try { let _ = a.submit("c", "k2", .Null, .None)?; false } catch { Error.Busy => true, _ => ? }
         let old = status(id)?
         steer(id, "note", "update")?
         steer(id, "note", "update")?

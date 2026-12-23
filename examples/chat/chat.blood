@@ -1,7 +1,8 @@
 namespace examples.chat
 
-pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad } {
-    provide { std.sys.Host, std.tasks.PoolTasks, agent_native.HttpDriver, agent.Tools.None, agent.Progress.Quiet } {
+pub fn main() fails { agent.Error, agent.StoreError, std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent_native.HttpDriver, agent_native.Curl,
+              agent.Tools.None, agent.Memory.None, agent.Progress.Quiet } {
         let args = std.os.args()
         if args.len() < 3 {
             std.sys.Stdio.write_out("chat [chat|responses|llama] MODEL PROMPT...\n")?
@@ -15,13 +16,13 @@ pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad } {
         }
         let fallback = if api is .Llama { "http://127.0.0.1:8080/v1" } else { "https://api.openai.com/v1" }
         let route = agent.openai.Route { api, base_url: std.sys.Env.var("AGENT_BASE_URL") ?? fallback }
-        let key = if api is .Llama { std.sys.Env.var("LLAMA_API_KEY") ?? "" }
-            else { std.sys.Env.var("OPENAI_API_KEY") ?? "" }
+        let key = std.sys.Env.var(if api is .Llama { "LLAMA_API_KEY" } else { "OPENAI_API_KEY" })
+        if key.is_none() && !(api is .Llama) { fail .Config("set OPENAI_API_KEY") }
         let a = agent.Agent {
             id: "assistant-v1", config: route.config(args[1]), instructions: "Answer in one sentence.",
             output_schema: std.json.Value.parse(r#"{"type":"string"}"#)?
         }
-        provide { agent_native.OpenAi(move route, move key) } {
+        provide { agent.openai.Client(move route, move key) } {
             let c = agent.Conversation.new("chat")
             for i in 2..args.len() {
                 let answer = a.run_typed<str, str>(mut c, args[i])?

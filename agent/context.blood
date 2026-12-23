@@ -26,7 +26,7 @@ pub fn ContextWindow.validate(w: ContextWindow) fails { Error } {
 
 priv struct TurnPlan { tokens: u64, compact: bool = false, kept: u64 = 0, prompt: str = "" }
 
-priv fn plan_turn(s: RunState, selection: Selection, sizes: Vec<u64>, derived: Vec<std.json.Value>) -> TurnPlan fails { Error } {
+priv fn plan_turn(s: RunState, selection: Selection, sizes: Vec<u64>, derived: Vec<std.json.Value>) -> TurnPlan fails { Fault } {
     let left = s.binding.limits.max_tokens - s.usage.input_tokens - s.usage.output_tokens
     let .Some(w) = s.binding.context_window else { return .{ tokens: left } }
     let overhead = s.binding.instructions.len() + json_size(s.binding.tools) +
@@ -57,7 +57,7 @@ priv fn plan_turn(s: RunState, selection: Selection, sizes: Vec<u64>, derived: V
     plan
 }
 
-priv fn record_summary(mut s: RunState, response: ModelResponse, plan: TurnPlan) fails { Error } {
+priv fn record_summary(mut s: RunState, response: ModelResponse, plan: TurnPlan) fails { Fault } {
     let .Final(.Str(text)) = response.reply else { fail .ModelOutput("summary must be text") }
     if text.trim().is_empty() || text.len() > std.u64.saturating_mul(plan.tokens, 6) {
         fail .ModelOutput("invalid summary length")
@@ -73,7 +73,7 @@ test "compaction is charged, carried forward and never rewrites history" {
     let c = Conversation.new("thread")
     c.history.push(.Input(.Str(old.clone())))
     provide { Model.Scripted([.{ reply: .Final(.Str("summary")) }, .{ reply: .Final(.Str("done")) }]),
-              Tools.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+              Tools.None, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         assert a.run(mut c, .Str("next"))? == std.json.Value.Str("done")
         let .Some(s) = c.last_run else { fail Error.NotFound }
         assert s.usage.model_calls == 2

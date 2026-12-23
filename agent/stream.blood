@@ -1,27 +1,27 @@
 namespace agent.openai
 
-priv fn field(v: std.json.Value, name: str) -> std.json.Value fails { agent.Error } {
-    v.get(name) catch { NotFound { .. } => fail .Provider("missing provider field") }
+priv fn field(v: std.json.Value, name: str) -> std.json.Value fails { agent.ModelError } {
+    v.get(name) catch { NotFound { .. } => fail .Unavailable("missing provider field") }
 }
 
-priv fn text(v: std.json.Value, name: str) -> str fails { agent.Error } {
-    let .Some(s) = field(v, name)?.as_str() else { fail .Provider("expected text") }
+priv fn text(v: std.json.Value, name: str) -> str fails { agent.ModelError } {
+    let .Some(s) = field(v, name)?.as_str() else { fail .Unavailable("expected text") }
     s
 }
 
-priv fn number(v: std.json.Value, name: str) -> u64 fails { agent.Error } {
-    let .Some(n) = field(v, name)?.as_u64() else { fail .Provider("expected nonnegative integer") }
+priv fn number(v: std.json.Value, name: str) -> u64 fails { agent.ModelError } {
+    let .Some(n) = field(v, name)?.as_u64() else { fail .Unavailable("expected nonnegative integer") }
     n
 }
 
-priv fn parse(s: str) -> std.json.Value fails { agent.Error } {
-    std.json.Value.parse(s) catch { std.json.Bad { .. } => fail .Provider("invalid provider JSON") }
+priv fn parse(s: str) -> std.json.Value fails { agent.ModelError } {
+    std.json.Value.parse(s) catch { std.json.Bad { .. } => fail .Unavailable("invalid provider JSON") }
 }
 
-priv fn final_reply(content: str, raw: bool) -> agent.Reply fails { agent.Error } {
+priv fn final_reply(content: str, raw: bool) -> agent.Reply fails { agent.ModelError } {
     if raw { return .Final(.Str(content.clone())) }
     let envelope = parse(content)?
-    if envelope.len() != 1 { fail .ModelOutput("expected value envelope") }
+    if envelope.len() != 1 { fail .Unavailable("expected value envelope") }
     .Final(field(envelope, "value")?)
 }
 
@@ -31,25 +31,25 @@ priv struct Pending {
     arguments: str = ""
 }
 
-priv fn assign(mut dest: str, v: std.json.Value, key: str) fails { agent.Error } {
+priv fn assign(mut dest: str, v: std.json.Value, key: str) fails { agent.ModelError } {
     if v.get_view(key) is .Some(item) && !item.is_null() {
         let value = text(v, key)?
-        if !dest.is_empty() && dest != value { fail .Provider("tool identity changed") }
+        if !dest.is_empty() && dest != value { fail .Unavailable("tool identity changed") }
         dest = value
     }
 }
 
-priv fn append_calls(mut pending: Vec<Pending>, list: std.json.Value) fails { agent.Error } {
-    if !list.is_array() { fail .Provider("expected calls") }
+priv fn append_calls(mut pending: Vec<Pending>, list: std.json.Value) fails { agent.ModelError } {
+    if !list.is_array() { fail .Unavailable("expected calls") }
     for i in 0..list.len() {
-        let .Some(delta) = list.at_view(i) else { fail .Provider("invalid call delta") }
+        let .Some(delta) = list.at_view(i) else { fail .Unavailable("invalid call delta") }
         let idx = number(delta, "index")?
-        if idx >= 1024 { fail .Provider("call index too large") }
+        if idx >= 1024 { fail .Unavailable("call index too large") }
         pending.reserve(std.u64.saturating_sub(idx + 1, pending.len()))
         while pending.len() <= idx { pending.push(.{}) }
         assign(mut pending[idx].id, delta, "id")?
         if delta.get_view("type") is .Some(t) && !t.is_null() && t != string("function") {
-            fail .Provider("unsupported tool type")
+            fail .Unavailable("unsupported tool type")
         }
         if delta.get_view("function") is .Some(f) {
             assign(mut pending[idx].name, f, "name")?
@@ -60,47 +60,46 @@ priv fn append_calls(mut pending: Vec<Pending>, list: std.json.Value) fails { ag
     }
 }
 
-priv fn calls_reply(move pending: Vec<Pending>) -> agent.Reply fails { agent.Error } {
+priv fn calls_reply(move pending: Vec<Pending>) -> agent.Reply fails { agent.ModelError } {
     let calls: Vec<agent.ToolCall> = []
     let ids: Set<str> = []
     for call in move pending {
         if call.id.is_empty() || call.name.is_empty() || !ids.insert(call.id.clone()) {
-            fail .Provider("missing or duplicate call identity")
+            fail .Unavailable("missing or duplicate call identity")
         }
         let Pending { id, name, arguments } = move call
         let checked = agent.Arguments.parse(move arguments) catch {
-            agent.Error.Input(_) => fail .Provider("invalid tool arguments")
-            _ => ?
+            _ => fail .Unavailable("invalid tool arguments")
         }
         calls.push(.{ id, name, arguments: checked })
     }
     .Tools(calls)
 }
 
-priv fn chat(frames: Vec<str>, raw: bool, local: bool, mut events: Vec<agent.ModelEvent>) fails { agent.Error } {
+priv fn chat(frames: Vec<str>, raw: bool, local: bool, mut events: Vec<agent.ModelEvent>) fails { agent.ModelError } {
     let content = ""
     let pending: Vec<Pending> = []
     let reason = ""
     let usage: Option<agent.TokenUsage> = .None
     let done = false
     for payload in frames {
-        if done { fail .Provider("data after end") }
+        if done { fail .Unavailable("data after end") }
         if payload == "[DONE]" { done = true; continue }
         let v = parse(payload)?
-        if v.get_view("error").is_some() { fail .Provider("stream error") }
+        if v.get_view("error").is_some() { fail .Unavailable("stream error") }
         if v.get_view("usage") is .Some(u) && !u.is_null() {
             let snapshot = agent.TokenUsage { input: number(u, "prompt_tokens")?, output: number(u, "completion_tokens")? }
             events.push(.Usage(snapshot))
             usage = .Some(snapshot)
         }
         let choices = field(v, "choices")?
-        if !choices.is_array() || choices.len() > 1 { fail .Provider("expected one choice") }
+        if !choices.is_array() || choices.len() > 1 { fail .Unavailable("expected one choice") }
         if choices.len() == 0 { continue }
-        if !reason.is_empty() { fail .Provider("choice after finish") }
-        let .Some(choice) = choices.at_view(0) else { fail .Provider("missing choice") }
-        if number(choice, "index")? != 0 { fail .Provider("unexpected choice index") }
+        if !reason.is_empty() { fail .Unavailable("choice after finish") }
+        let .Some(choice) = choices.at_view(0) else { fail .Unavailable("missing choice") }
+        if number(choice, "index")? != 0 { fail .Unavailable("unexpected choice index") }
         let delta = field(choice, "delta")?
-        if delta.get_view("refusal") is .Some(refusal) && !refusal.is_null() { fail .Provider("refusal") }
+        if delta.get_view("refusal") is .Some(refusal) && !refusal.is_null() { fail .Unavailable("refusal") }
         if delta.get_view("content") is .Some(part) && !part.is_null() {
             let piece = text(delta, "content")?
             content.push(piece)
@@ -112,20 +111,20 @@ priv fn chat(frames: Vec<str>, raw: bool, local: bool, mut events: Vec<agent.Mod
         if delta.get_view("tool_calls") is .Some(calls) && !calls.is_null() { append_calls(mut pending, calls)? }
         if choice.get_view("finish_reason") is .Some(finish) && !finish.is_null() { reason = text(choice, "finish_reason")? }
     }
-    let .Some(u) = usage else { fail .Provider("missing usage") }
-    if !done { fail .Provider("missing stream end") }
+    let .Some(u) = usage else { fail .Unavailable("missing usage") }
+    if !done { fail .Unavailable("missing stream end") }
     let reply = if reason == "stop" && pending.is_empty() { final_reply(content, raw)? }
         else if reason == "tool_calls" && !pending.is_empty() { calls_reply(move pending)? }
-        else { fail .Provider("incomplete response") }
+        else { fail .Unavailable("incomplete response") }
     events.push(.Response(.{ reply, usage: u }))
 }
 
-priv fn responses(frames: Vec<str>, mut events: Vec<agent.ModelEvent>) fails { agent.Error } {
+priv fn responses(frames: Vec<str>, mut events: Vec<agent.ModelEvent>) fails { agent.ModelError } {
     let done = false
     let streamed = ""
     let arguments: Map<u64, str> = Map.new()
     for payload in frames {
-        if done { fail .Provider("data after response") }
+        if done { fail .Unavailable("data after response") }
         let v = parse(payload)?
         let kind = text(v, "type")?
         match kind {
@@ -145,44 +144,44 @@ priv fn responses(frames: Vec<str>, mut events: Vec<agent.ModelEvent>) fails { a
             }
             "response.completed" => {
                 let response = field(v, "response")?
-                if text(response, "status")? != "completed" { fail .Provider("incomplete response") }
+                if text(response, "status")? != "completed" { fail .Unavailable("incomplete response") }
                 let totals = field(response, "usage")?
                 let usage = agent.TokenUsage { input: number(totals, "input_tokens")?, output: number(totals, "output_tokens")? }
                 events.push(.Usage(usage))
                 let output = field(response, "output")?
-                if !output.is_array() || output.len() == 0 { fail .Provider("missing output") }
+                if !output.is_array() || output.len() == 0 { fail .Unavailable("missing output") }
                 let pending: Vec<Pending> = []
                 let content = ""
                 for i in 0..output.len() {
-                    let .Some(item) = output.at_view(i) else { fail .Provider("invalid output") }
-                    if text(item, "status")? != "completed" { fail .Provider("unfinished item") }
+                    let .Some(item) = output.at_view(i) else { fail .Unavailable("invalid output") }
+                    if text(item, "status")? != "completed" { fail .Unavailable("unfinished item") }
                     match text(item, "type")? {
                         "message" => {
-                            if text(item, "role")? != "assistant" { fail .Provider("unexpected role") }
+                            if text(item, "role")? != "assistant" { fail .Unavailable("unexpected role") }
                             let parts = field(item, "content")?
                             for j in 0..parts.len() {
-                                let .Some(part) = parts.at_view(j) else { fail .Provider("invalid content") }
-                                if text(part, "type")? != "output_text" { fail .Provider("unsupported content") }
+                                let .Some(part) = parts.at_view(j) else { fail .Unavailable("invalid content") }
+                                if text(part, "type")? != "output_text" { fail .Unavailable("unsupported content") }
                                 content.push(text(part, "text")?)
                             }
                         }
                         "function_call" => {
                             let args = text(item, "arguments")?
-                            if arguments.remove(i) is .Some(prior) && prior != args { fail .Provider("arguments changed") }
+                            if arguments.remove(i) is .Some(prior) && prior != args { fail .Unavailable("arguments changed") }
                             pending.push(.{ id: text(item, "call_id")?, name: text(item, "name")?, arguments: args })
                         }
-                        _ => fail .Provider("unsupported output item")
+                        _ => fail .Unavailable("unsupported output item")
                     }
                 }
-                if !arguments.is_empty() || (!streamed.is_empty() && streamed != content) { fail .Provider("stream mismatch") }
+                if !arguments.is_empty() || (!streamed.is_empty() && streamed != content) { fail .Unavailable("stream mismatch") }
                 let reply = if pending.is_empty() { final_reply(content, false)? } else { calls_reply(move pending)? }
                 events.push(.Response(.{ reply, usage }))
                 done = true
             }
-            _ => fail .Provider("unsupported response event")
+            _ => fail .Unavailable("unsupported response event")
         }
     }
-    if !done { fail .Provider("incomplete response") }
+    if !done { fail .Unavailable("incomplete response") }
 }
 
 /// Decode bounded server-sent events. Retain usage even on malformed later frames.

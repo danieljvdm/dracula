@@ -25,35 +25,44 @@ pub struct Meeting {
 @derive(std.Json)
 pub struct CalendarDay { pub date: str, pub meetings: Vec<Meeting> }
 
-/// Supply fixtures without exposing credentials or executing HTTP requests.
-pub shareable service CalendarTransport {
-    fn request(path: str, body: str, timeout_ms: u64) -> std.json.Value fails { agent.Error }
+pub enum CalendarError {
+    /// Refused before any request: a bad scope, reminder or operation.
+    Invalid(str)
+    NotFound
+    Conflict
+    /// Google refused the request, so nothing changed.
+    Refused
+    /// No usable answer. A write may still have happened.
+    Failed(str)
 }
 
-pub layer CalendarTransport.Google(move token: str): CalendarTransport needs { Http } {
-    fn request(path: str, body: str, timeout_ms: u64) -> std.json.Value fails { agent.Error } {
-        if token.trim().is_empty() || !path.starts_with("/calendars/") { fail .Config("invalid calendar request") }
-        let buf: Vec<u8> = Vec.filled(1_048_576, 0)
-        let n = provide { std.mem.Arena } {
-            let url = std.ffi.CStr.from_str("https://www.googleapis.com/calendar/v3$path") catch {
-                std.Malformed { .. } => fail .Config("invalid calendar path")
-            }
-            let key = std.ffi.CStr.from_str(token) catch { std.Malformed { .. } => fail .Config("invalid token") }
-            Http.request(url, key, body, timeout_ms, 0, mut buf)
+/// Supply fixtures without exposing credentials or executing HTTP requests.
+pub shareable service CalendarTransport {
+    fn request(path: str, body: str, timeout_ms: u64) -> std.json.Value fails { CalendarError }
+}
+
+/// Holds the access token and can only reach the Calendar API.
+pub layer CalendarTransport.Google(move token: str): CalendarTransport needs { agent.HttpClient } {
+    fn request(path: str, body: str, timeout_ms: u64) -> std.json.Value fails { CalendarError } {
+        if token.trim().is_empty() || !path.starts_with("/calendars/") { fail .Invalid("invalid calendar request") }
+        let url = "https://www.googleapis.com/calendar/v3$path"
+        let bearer: Option<view str> = .Some(token)
+        let reply = agent.HttpClient.send(.{ url, bearer, body, timeout_ms, max_bytes: 1_048_576 }) catch {
+            agent.HttpError.Invalid(reason) => fail .Invalid(reason.clone())
+            agent.HttpError.Status(409) => fail .Conflict
+            agent.HttpError.Status(404) => fail .NotFound
+            agent.HttpError.Status(code) if code >= 400 && code < 500 && code != 408 => fail .Refused
+            _ => fail .Failed("calendar request failed")
         }
-        if n == -409 { fail .Conflict }
-        if n == -404 { fail .NotFound }
-        if n <= -400 && n > -500 && n != -408 { fail .Unauthorized }
-        if n < 0 || n.to_u64() > buf.len() { fail .Tool("calendar request failed") }
-        std.json.decode_bytes<std.json.Value>(buf[0..n.to_u64()]) catch {
-            std.json.Bad { .. } => fail .Tool("invalid calendar response")
+        std.json.decode_bytes<std.json.Value>(reply) catch {
+            std.json.Bad { .. } => fail .Failed("invalid calendar response")
         }
     }
 }
 
-priv fn stamp(s: str) -> std.time.Timestamp fails { agent.Error } {
-    if s.len() > 64 { fail .Input("invalid timestamp") }
-    std.time.parse_rfc3339(s) catch { std.Malformed { .. } => fail .Input("expected RFC 3339 timestamp") }
+priv fn stamp(s: str) -> std.time.Timestamp fails { CalendarError } {
+    if s.len() > 64 { fail .Invalid("invalid timestamp") }
+    std.time.parse_rfc3339(s) catch { std.Malformed { .. } => fail .Invalid("expected RFC 3339 timestamp") }
 }
 
 priv fn component(s: str) -> str {
@@ -67,13 +76,13 @@ priv fn calendar_version(scope: CalendarScope) -> str {
     "google-calendar-popup-v1:${std.enc.hex_32(std.crypto.sha256(encoded))}"
 }
 
-pub fn CalendarScope.tools(scope: CalendarScope) -> Vec<agent.ToolSpec> fails { agent.Error } {
+pub fn CalendarScope.tools(scope: CalendarScope) -> Vec<agent.ToolSpec> fails { CalendarError } {
     let ids: Vec<str> = [scope.source_calendar_id.clone(), scope.reminder_calendar_id.clone()]
     for id in ids {
         if id.is_empty() || id.len() > 1024 || id == "primary" || id == "." || id == ".." {
-            fail .Config("use concrete calendar IDs")
+            fail .Invalid("use concrete calendar IDs")
         }
-        for c in id.chars() { if c < 32 || c == 127 { fail .Config("invalid calendar ID") } }
+        for c in id.chars() { if c < 32 || c == 127 { fail .Invalid("invalid calendar ID") } }
     }
     let start = stamp(scope.day_start)?
     let end = stamp(scope.day_end)?
@@ -81,7 +90,7 @@ pub fn CalendarScope.tools(scope: CalendarScope) -> Vec<agent.ToolSpec> fails { 
     if !scope.day_start.contains("T00:00:00") || !scope.day_end.contains("T00:00:00") ||
         start.ns % 1_000_000_000 != 0 || end.ns % 1_000_000_000 != 0 ||
         span < 79_200_000_000_000 || span > 93_600_000_000_000 {
-        fail .Config("expected consecutive local midnights")
+        fail .Invalid("expected consecutive local midnights")
     }
     let version = calendar_version(scope)
     let read = std.json.Value.parse(r#"{"type":"object","required":["date"],"properties":{"date":{"type":"string"}},"additionalProperties":false}"#) ?? .Bool(false)
@@ -94,14 +103,18 @@ pub fn CalendarScope.tools(scope: CalendarScope) -> Vec<agent.ToolSpec> fails { 
     ]
 }
 
-priv fn value(obj: std.json.Value, name: str) -> std.json.Value fails { agent.Error } {
-    obj.get(name) catch { NotFound { .. } => fail .Tool("invalid calendar event") }
+priv fn value(obj: std.json.Value, name: str) -> std.json.Value fails { CalendarError } {
+    obj.get(name) catch { NotFound { .. } => fail .Failed("invalid calendar event") }
 }
 
-priv fn property(obj: std.json.Value, name: str) -> str fails { agent.Error } {
-    let .Some(s) = value(obj, name)?.as_str() else { fail .Tool("expected calendar text") }
-    if s.is_empty() { fail .Tool("missing calendar text") }
+priv fn property(obj: std.json.Value, name: str) -> str fails { CalendarError } {
+    let .Some(s) = value(obj, name)?.as_str() else { fail .Failed("expected calendar text") }
+    if s.is_empty() { fail .Failed("missing calendar text") }
     s
+}
+
+priv fn calendar_json<T: std.Json>(v: T) -> std.json.Value fails { CalendarError } {
+    agent.json(v) catch { std.json.Bad { .. } => fail .Failed("calendar data cannot be encoded") }
 }
 
 priv fn events_path(id: str) -> str { "/calendars/${component(id)}/events" }
@@ -110,9 +123,10 @@ priv fn events_path(id: str) -> str { "/calendars/${component(id)}/events" }
 priv struct ReadDate { date: str }
 
 priv fn read_calendar(scope: CalendarScope, ctx: agent.ToolContext) -> agent.ToolOutput
-    needs { CalendarTransport } fails { agent.Error } {
-    let date = agent.decode_args<ReadDate>(ctx.call.arguments)?.date
-    if date.is_empty() { fail .Tool("missing calendar text") }
+    needs { CalendarTransport } fails { CalendarError } {
+    let input = agent.decode_args<ReadDate>(ctx.call.arguments) catch { std.json.Bad { .. } => fail .Invalid("invalid date") }
+    let date = input.date
+    if date.is_empty() { fail .Invalid("missing calendar text") }
     if date != scope.day_start[0..10] { return .Failed(.Str("date outside calendar scope")) }
     let start = stamp(scope.day_start)?
     let end = stamp(scope.day_end)?
@@ -123,12 +137,12 @@ priv fn read_calendar(scope: CalendarScope, ctx: agent.ToolContext) -> agent.Too
     let total: u64 = 0
     for _ in 0..8 {
         let page = CalendarTransport.request(url, "", ctx.timeout_ms)?
-        if page.get_view("error").is_some() { fail .Tool("calendar error") }
+        if page.get_view("error").is_some() { fail .Failed("calendar error") }
         if page.get_view("items") is .Some(items) {
-            if !items.is_array() || total + items.len() > 512 { fail .Tool("invalid or excessive calendar data") }
+            if !items.is_array() || total + items.len() > 512 { fail .Failed("invalid or excessive calendar data") }
             total += items.len()
             for i in 0..items.len() {
-                let .Some(event) = items.at_view(i) else { fail .Tool("invalid event") }
+                let .Some(event) = items.at_view(i) else { fail .Failed("invalid event") }
                 if event.get_view("status") is .Some(.Str("cancelled")) { continue }
                 let time = value(event, "start")?
                 if time.get_view("date").is_some() { continue }
@@ -139,20 +153,20 @@ priv fn read_calendar(scope: CalendarScope, ctx: agent.ToolContext) -> agent.Too
                     summary: (event.get("summary") ?? .Null).as_str(),
                     description: (event.get("description") ?? .Null).as_str() })
             }
-        } else if !(page.get_view("kind") is .Some(.Str("calendar#events"))) { fail .Tool("invalid event page") }
+        } else if !(page.get_view("kind") is .Some(.Str("calendar#events"))) { fail .Failed("invalid event page") }
         if page.get_view("nextPageToken") is .Some(.Str(cursor)) {
             url = "$all_pages&pageToken=${component(cursor)}"
-        } else { return .Complete(agent.json(CalendarDay { date, meetings })?) }
+        } else { return .Complete(calendar_json(CalendarDay { date, meetings })?) }
     }
-    fail .Tool("calendar page limit exceeded")
+    fail .Failed("calendar page limit exceeded")
 }
 
-priv fn reminder_event(scope: CalendarScope, r: Reminder, key: str) -> std.json.Value fails { agent.Error } {
+priv fn reminder_event(scope: CalendarScope, r: Reminder, key: str) -> std.json.Value fails { CalendarError } {
     if r.title.trim().is_empty() || r.title.len() > 256 || key.is_empty() || key.len() > 512 {
-        fail .Input("invalid reminder")
+        fail .Invalid("invalid reminder")
     }
     let at = stamp(r.at)?
-    if at.ns > std.i64.MAX - 60_000_000_000 { fail .Input("timestamp out of range") }
+    if at.ns > std.i64.MAX - 60_000_000_000 { fail .Invalid("timestamp out of range") }
     let end = std.time.format_rfc3339(.{ ns: at.ns + 60_000_000_000 })
     let version = calendar_version(scope)
     let id = std.enc.hex_32(std.crypto.sha256("$version:$key"))
@@ -168,7 +182,7 @@ priv fn reminder_event(scope: CalendarScope, r: Reminder, key: str) -> std.json.
     until.push("dateTime", .Str(end))
     out.push("end", std.json.ObjectBuilder.finish(move until))
     let popup = std.json.Value.parse(r#"{"useDefault":false,"overrides":[{"method":"popup","minutes":0}]}"#) catch {
-        std.json.Bad { .. } => fail .Config("invalid popup")
+        std.json.Bad { .. } => fail .Invalid("invalid popup")
     }
     out.push("reminders", popup)
     let tags = std.json.object()
@@ -181,86 +195,104 @@ priv fn reminder_event(scope: CalendarScope, r: Reminder, key: str) -> std.json.
 }
 
 priv fn receipt(expected: std.json.Value, actual: std.json.Value, r: Reminder, key: str)
-    -> std.json.Value fails { agent.Error } {
+    -> std.json.Value fails { CalendarError } {
     if !(actual.get_view("status") is .Some(.Str("confirmed"))) ||
         actual.get_view("recurringEventId").is_some() || actual.get_view("originalStartTime").is_some() {
-        fail .Tool("unconfirmed reminder")
+        fail .Failed("unconfirmed reminder")
     }
     let fields: Vec<str> = ["id", "summary", "visibility", "transparency"]
     for f in fields {
-        if value(expected, f)? != value(actual, f)? { fail .Tool("reminder conflict") }
+        if value(expected, f)? != value(actual, f)? { fail .Failed("reminder conflict") }
     }
     let empty: Vec<str> = ["recurrence", "attendees"]
     for f in empty {
-        if actual.get_view(f) is .Some(v) && (!v.is_array() || v.len() != 0) { fail .Tool("unexpected participants or recurrence") }
+        if actual.get_view(f) is .Some(v) && (!v.is_array() || v.len() != 0) { fail .Failed("unexpected participants or recurrence") }
     }
     let times: Vec<str> = ["start", "end"]
     for f in times {
         if stamp(property(value(expected, f)?, "dateTime")?)? != stamp(property(value(actual, f)?, "dateTime")?)? {
-            fail .Tool("reminder time conflict")
+            fail .Failed("reminder time conflict")
         }
     }
     let tags = value(value(actual, "extendedProperties")?, "private")?
     let approved = value(value(expected, "extendedProperties")?, "private")?
     if tags.len() != 2 || property(tags, "agentScope")? != property(approved, "agentScope")? ||
-        property(tags, "agentKey")? != key { fail .Tool("reminder identity conflict") }
+        property(tags, "agentKey")? != key { fail .Failed("reminder identity conflict") }
     let reminders = value(actual, "reminders")?
     let overrides = value(reminders, "overrides")?
-    let .Some(popup) = overrides.at_view(0) else { fail .Tool("missing popup") }
+    let .Some(popup) = overrides.at_view(0) else { fail .Failed("missing popup") }
     if !(reminders.get_view("useDefault") is .Some(.Bool(false))) || overrides.len() != 1 ||
         property(popup, "method")? != "popup" || value(popup, "minutes")?.as_u64() != .Some(0) {
-        fail .Tool("popup changed")
+        fail .Failed("popup changed")
     }
-    agent.json(Receipt { reminder_id: property(expected, "id")?, title: r.title.clone(), at: r.at.clone(), idempotency_key: key.clone() })?
+    calendar_json(Receipt { reminder_id: property(expected, "id")?, title: r.title.clone(), at: r.at.clone(), idempotency_key: key.clone() })?
 }
 
 pub fn CalendarScope.reconcile(scope: CalendarScope, op: agent.Operation, timeout_ms: u64)
-    -> agent.ToolResult needs { CalendarTransport } fails { agent.Error } {
+    -> agent.ToolResult needs { CalendarTransport } fails { CalendarError } {
     if !(op.status is .Unknown(_)) || op.spec.name != "create_reminder" ||
-        op.spec.version != calendar_version(scope) { fail .Incompatible }
-    let r = agent.decode_args<Reminder>(op.call.arguments)?
+        op.spec.version != calendar_version(scope) { fail .Invalid("not an uncertain reminder from this scope") }
+    let r = agent.decode_args<Reminder>(op.call.arguments) catch { std.json.Bad { .. } => fail .Invalid("invalid reminder") }
     let expected = reminder_event(scope, r, op.idempotency_key)?
     let id = property(expected, "id")?
     let event = CalendarTransport.request("${events_path(scope.reminder_calendar_id)}/$id", "", timeout_ms)?
     .{ call_id: op.call.id.clone(), value: receipt(expected, event, r, op.idempotency_key)? }
 }
 
-pub layer GoogleCalendar(move scope: CalendarScope): agent.Tools needs { CalendarTransport } {
-    fn validate(call: agent.ToolCall) fails { agent.Error } {
+priv fn create_reminder(scope: CalendarScope, ctx: agent.ToolContext) -> agent.ToolOutput
+    needs { CalendarTransport } fails { CalendarError } {
+    let r = agent.decode_args<Reminder>(ctx.call.arguments) catch { std.json.Bad { .. } => fail .Invalid("invalid reminder") }
+    let key = ctx.idempotency_key.to_owned()
+    let expected = reminder_event(scope, r, key)?
+    let path = events_path(scope.reminder_calendar_id)
+    let actual = CalendarTransport.request("$path?sendUpdates=none", expected.encode(), ctx.timeout_ms) catch {
+        CalendarError.Conflict => {
+            let id = property(expected, "id")?
+            CalendarTransport.request("$path/$id", "", ctx.timeout_ms)?
+        }
+        CalendarError.Refused | CalendarError.NotFound => return .Failed(.Str("calendar refused write"))
+        _ => ?
+    }
+    .Complete(receipt(expected, actual, r, key)?)
+}
+
+priv fn calendar_tool(scope: CalendarScope, name: str, version: str) -> bool {
+    (name == "read_calendar" || name == "create_reminder") && version == calendar_version(scope)
+}
+
+/// Tools for one scope. Every other spec goes to the wrapped `Tools`.
+pub layer GoogleCalendar(move scope: CalendarScope): agent.Tools needs { CalendarTransport, agent.Tools } {
+    fn validate(call: agent.ToolCall, spec: agent.ToolSpec) fails { agent.ToolError, std.json.Bad } {
+        if !calendar_tool(scope, spec.name, spec.version) { return agent.Tools.validate(call, spec)? }
         if call.name == "create_reminder" {
             let r = agent.decode_args<Reminder>(call.arguments)?
-            let _ = reminder_event(scope, r, "check")?
-        } else if call.name == "read_calendar" {
-            let _ = agent.decode_args<ReadDate>(call.arguments)?
-        } else { fail .ModelOutput("unknown calendar tool") }
+            let _ = reminder_event(scope, r, "check") catch { _ => fail .Rejected("invalid reminder") }
+        } else { let _ = agent.decode_args<ReadDate>(call.arguments)? }
     }
-    fn authorize(ctx: agent.ToolContext) -> bool { ctx.version == calendar_version(scope) }
-    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
-        if ctx.call.name == "read_calendar" { return read_calendar(scope, ctx)? }
-        let r = agent.decode_args<Reminder>(ctx.call.arguments)?
-        let key = ctx.idempotency_key.to_owned()
-        let expected = reminder_event(scope, r, key)?
-        let path = events_path(scope.reminder_calendar_id)
-        let actual = CalendarTransport.request("$path?sendUpdates=none", expected.encode(), ctx.timeout_ms) catch {
-            agent.Error.Conflict => {
-                let id = property(expected, "id")?
-                CalendarTransport.request("$path/$id", "", ctx.timeout_ms)?
-            }
-            agent.Error.Unauthorized | agent.Error.NotFound => return .Failed(.Str("calendar refused write"))
-            _ => ?
+    fn authorize(ctx: agent.ToolContext) -> bool {
+        calendar_tool(scope, ctx.call.name, ctx.version) || agent.Tools.authorize(ctx)
+    }
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.ToolError, std.json.Bad } {
+        if !calendar_tool(scope, ctx.call.name, ctx.version) { return agent.Tools.execute(ctx)? }
+        let done = if ctx.call.name == "read_calendar" { try read_calendar(scope, ctx) }
+            else { try create_reminder(scope, ctx) }
+        match move done {
+            .Ok(output) => output
+            .Err(_) => fail .Failed("calendar request failed")
         }
-        .Complete(receipt(expected, actual, r, key)?)
     }
-    fn cleanup(_ctx: agent.ToolContext) {}
+    fn cleanup(ctx: agent.ToolContext) fails { agent.ToolError } {
+        if !calendar_tool(scope, ctx.call.name, ctx.version) { agent.Tools.cleanup(ctx)? }
+    }
 }
 
 priv layer CalendarTransport.Fixture: CalendarTransport {
-    fn request(path: str, body: str, _timeout_ms: u64) -> std.json.Value fails { agent.Error } {
+    fn request(path: str, body: str, _timeout_ms: u64) -> std.json.Value fails { CalendarError } {
         if body.is_empty() {
-            if !path.contains("user%40example.org") { fail .Tool("wrong calendar") }
+            if !path.contains("user%40example.org") { fail .Failed("wrong calendar") }
             return std.json.Value.parse(r#"{"items":[{"status":"cancelled"},{"start":{"date":"2026-01-01"}},{"start":{"dateTime":"2026-01-01T16:00:00Z"},"id":"x","summary":"Meeting"}]}"#) ?? .Null
         }
-        if !path.ends_with("sendUpdates=none") { fail .Tool("unexpected notification setting") }
+        if !path.ends_with("sendUpdates=none") { fail .Failed("unexpected notification setting") }
         let confirmed = body.replace(r#""visibility":"private""#, r#""status":"confirmed","visibility":"private""#)
         std.json.Value.parse(confirmed) ?? .Null
     }
@@ -279,8 +311,8 @@ test "calendar filters events and requires approval for a one-minute private pop
         .{ name: "read_calendar", id: "1", arguments: agent.Arguments.parse(r#"{"date":"2026-01-01"}"#)? }
         .{ name: "create_reminder", id: "2", arguments: agent.arguments(Reminder { title: "Go", at: "2026-01-01T15:00:00Z" })? }
     ]
-    provide { agent.Store.Memory, std.sys.Host, std.tasks.PoolTasks, agent.Progress.Quiet,
-              CalendarTransport.Fixture, GoogleCalendar(move config),
+    provide { agent.Store.Memory, std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Progress.Quiet,
+              CalendarTransport.Fixture, agent.Tools.None, GoogleCalendar(move config),
               agent.Model.Scripted([.{ reply: .Tools(calls) }, .{ reply: .Final(.Null) }]) } {
         let id = a.submit("c", "k", .Null, .None)?
         let wait = a.drive(id)?
@@ -303,4 +335,29 @@ test "calendar rejects an unconfirmed receipt and invalid scope" {
     assert property(value(event, "end")?, "dateTime")? == "2026-01-01T15:01:00Z"
     assert event.get_view("attendees").is_none()
     assert property(event, "transparency")? == "transparent"
+}
+
+/// Google's side of the transport: a taken event ID, a missing one and a token without access.
+priv layer HttpClient.Google: agent.HttpClient {
+    fn send(q: agent.HttpRequest) -> Vec<u8> fails { agent.HttpError } {
+        assert q.url.starts_with("https://www.googleapis.com/calendar/v3/calendars/") && (q.bearer ?? "") == "token"
+        // A write must never be sent twice.
+        assert !q.repeatable
+        if q.url.ends_with("/taken") { fail .Status(409) }
+        if q.url.ends_with("/missing") { fail .Status(404) }
+        if q.url.ends_with("/private") { fail .Status(403) }
+        if q.url.ends_with("/down") { fail .Status(503) }
+        std.bytes.of_str("{}")
+    }
+}
+
+test "the Google transport tells a refusal from an answer that never came" {
+    provide { HttpClient.Google, CalendarTransport.Google("token") } {
+        assert CalendarTransport.request("/calendars/a", "{}", 1000)?.is_object()
+        assert (try CalendarTransport.request("/calendars/taken", "{}", 1000)) is .Err(.Conflict)
+        assert (try CalendarTransport.request("/calendars/missing", "", 1000)) is .Err(.NotFound)
+        assert (try CalendarTransport.request("/calendars/private", "{}", 1000)) is .Err(.Refused)
+        assert (try CalendarTransport.request("/calendars/down", "{}", 1000)) is .Err(.Failed(_))
+        assert (try CalendarTransport.request("/users/me", "", 1000)) is .Err(.Invalid(_))
+    }
 }

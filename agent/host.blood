@@ -20,7 +20,7 @@ pub fn Host.lookup(h: Host, id: str) -> Agent fails { Error } {
 }
 
 pub fn Host.submit_to(h: Host, agent_id: str, conversation: str, key: str, input: std.json.Value,
-    expires_at_ms: Option<u64>) -> str needs { Store, std.sys.Random } fails { Error } {
+    expires_at_ms: Option<u64>) -> str needs { Store, std.sys.Random } fails { Error, StoreError } {
     h.lookup(agent_id)?.submit(conversation, key, input, expires_at_ms)?
 }
 
@@ -29,7 +29,7 @@ pub struct Poll {
     pub incompatible: Vec<str> = []
 }
 
-pub fn Host.poll(h: Host, limit: u64) -> Poll needs { Store, Runtime } fails { Error } {
+pub fn Host.poll(h: Host, limit: u64) -> Poll needs { Store, Runtime } fails { StoreError } {
     let report = Poll {}
     for id in due(now_ms())? {
         if report.advanced.len() == limit { break }
@@ -42,7 +42,7 @@ pub fn Host.poll(h: Host, limit: u64) -> Poll needs { Store, Runtime } fails { E
             report.incompatible.push(id.clone())
             continue
         }
-        drive_state(a, mut s, .Durable)?
+        drive_durable(mut s)?
         report.advanced.push(id.clone())
     }
     report

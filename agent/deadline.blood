@@ -3,49 +3,54 @@ namespace agent
 // Keep the operation on its caller and fork only the deadline. A pool with
 // no spare carriers may run a fork inline, so a timer must never wait on
 // its own caller. Check elapsed time too in case the timer starts late.
-priv fn timed<T>(ms: u64, local: bool, work: || -> Result<T, Error> from {})
-    -> T needs { std.tasks.Tasks } fails { Error, std.tasks.Timeout } {
+priv fn timed<T>(ms: u64, local: bool, work: || -> T from {})
+    -> T needs { std.tasks.Tasks, std.sys.Clock } fails { std.tasks.Timeout } {
     if ms == 0 { fail std.tasks.Timeout {} }
     let duration = ms * 1_000_000
+    let start = std.sys.Clock.now()
     if local {
-        let started = std.perf.now_ns()
         let result = work()
-        if std.perf.now_ns() - started >= duration { fail std.tasks.Timeout {} }
-        return match move result {
-            .Ok(value) => value
-            .Err(e) => fail e
-        }
+        if elapsed_ns(start) >= duration { fail std.tasks.Timeout {} }
+        return result
     }
     let caller = std.perf.thread_id()
     scope {
         let token = std.tasks.scope_token()
-        let start = std.perf.now_ns()
         let timer = fork {
             if std.perf.thread_id() != caller {
-                let left = std.u64.saturating_sub(duration, std.perf.now_ns() - start)
+                let left = std.u64.saturating_sub(duration, elapsed_ns(start))
                 if !token.wait_timeout(left) { token.cancel() }
             }
         }
         let result = work()
-        let expired = token.is_cancelled() || std.perf.now_ns() - start >= duration
+        let expired = token.is_cancelled() || elapsed_ns(start) >= duration
         token.cancel()
         std.tasks.Task.join_ok(move timer)
         if expired { fail std.tasks.Timeout {} }
-        match move result {
-            .Ok(value) => value
-            .Err(e) => fail e
-        }
+        result
     }
 }
 
+priv fn elapsed_ns(start: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_sub(std.sys.Clock.now(), start)
+}
+
 test "inline deadlines reject late results and zero timeouts" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let late = timed<u64>(1, true) {
-            std.sys.Clock.sleep(std.time.millis(4))
-            Result.Ok(10u64)
-        } catch { std.tasks.Timeout { .. } => 0u64, _ => ? }
-        assert late == 0
-        let result = timed<u64>(0, true) { Result.Ok(10u64) } catch { std.tasks.Timeout { .. } => 0u64, _ => ? }
-        assert result == 0
+    // Time comes from the clock the caller provides, so nothing here waits.
+    provide { std.sys.Clock.Test, std.tasks.PoolTasks } {
+        for local in [true, false] {
+            let late = timed<u64>(5, local) {
+                std.sys.Clock.sleep(std.time.millis(5))
+                10u64
+            } catch { std.tasks.Timeout { .. } => 0u64 }
+            assert late == 0
+            let early = timed<u64>(5, local) {
+                std.sys.Clock.sleep(std.time.millis(4))
+                10u64
+            } catch { std.tasks.Timeout { .. } => 0u64 }
+            assert early == 10
+            let never = timed<u64>(0, local) { 10u64 } catch { std.tasks.Timeout { .. } => 0u64 }
+            assert never == 0
+        }
     }
 }

@@ -45,12 +45,12 @@ pub fn Arguments.raw(x: Arguments) -> view str from { x } { x.text }
 pub fn Arguments.size(x: Arguments) -> u64 { x.text.len() }
 pub fn Arguments.is_object(x: Arguments) -> bool { x.text.byte(0) == '{' }
 
-pub fn decode_args<T: std.Json>(x: Arguments) -> T needs {} fails { Error } {
-    std.json.decode_bytes<T>(x.text) catch { std.json.Bad { .. } => fail .Input("unexpected tool arguments") }
+pub fn decode_args<T: std.Json>(x: Arguments) -> T needs {} fails { std.json.Bad } {
+    std.json.decode_bytes<T>(x.text)?
 }
 
 /// Materialize a dynamic value only at boundaries that actually require one.
-pub fn Arguments.value(x: Arguments) -> std.json.Value fails { Error } {
+pub fn Arguments.value(x: Arguments) -> std.json.Value fails { std.json.Bad } {
     decode_args<std.json.Value>(x)?
 }
 
@@ -59,7 +59,7 @@ pub fn Arguments.value(x: Arguments) -> std.json.Value fails { Error } {
 priv struct Coordinates { x: u64, y: u64 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn parse_coordinates(move raw: str) -> Coordinates fails { Error } {
+priv fn parse_coordinates(move raw: str) -> Coordinates fails { Error, std.json.Bad } {
     let args = Arguments.parse(move raw)?
     assert args.size() == json_size(args)
     decode_args<Coordinates>(args)?

@@ -6,42 +6,18 @@ priv shareable extern service Http {
     fn request(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64, reuse: i32, mut out: [u8]) -> i64 = "ab_request"
 }
 
-pub layer OpenAi(move route: agent.openai.Route, move key: str): agent.Model needs { Http } {
-    // Retain one bounded scratch buffer per provider. Release the mutex
-    // before rendering or doing I/O so concurrent calls remain independent.
-    let scratch: Mutex<std.bytes.Bytes> = Mutex.new(std.bytes.Bytes.new())
-    fn stream(q: agent.ModelRequest) -> Vec<agent.ModelEvent> fails { agent.Error } {
-        if q.binding.config.route != std.json.encode(route) { fail .Incompatible }
-        if !(route.api is .Llama) && key.is_empty() { fail .Config("missing key") }
-        let body = scratch.with { mut available =>
-            std.mem.replace(mut available, std.bytes.Bytes.new())
-        }
-        if body.cap() == 0 { body = std.bytes.Bytes.with_capacity(1024) }
-        agent.openai.body_into(route.api, q, mut body)?
-        let max = q.binding.limits.max_response_bytes
-        // Bound SSE framing overhead as well as the decoded engine payload.
-        let cap = std.num.min(std.u64.saturating_mul(max, 8), 64 * 1024 * 1024)
-        let buf: Vec<u8> = Vec.filled(cap, 0)
+/// libcurl. HTTPS only, except to a loopback address, and never follows a redirect.
+pub layer Curl: agent.HttpClient needs { Http } {
+    fn send(q: agent.HttpRequest) -> Vec<u8> fails { agent.HttpError } {
+        let bytes: Vec<u8> = Vec.filled(q.max_bytes, 0)
         let n = provide { std.mem.Arena } {
-            let url = std.ffi.CStr.from_str(route.endpoint()) catch {
-                std.Malformed { .. } => fail .Config("invalid endpoint")
-            }
-            let token = std.ffi.CStr.from_str(key) catch {
-                std.Malformed { .. } => fail .Config("invalid key")
-            }
-            Http.request(url, token, body.view_of(), q.timeout_ms, 1, mut buf)
+            let url = std.ffi.CStr.from_str(q.url) catch { std.Malformed { .. } => fail .Invalid("invalid URL") }
+            let key = std.ffi.CStr.from_str(q.bearer ?? "") catch { std.Malformed { .. } => fail .Invalid("invalid key") }
+            Http.request(url, key, q.body, q.timeout_ms, if q.repeatable { 1 } else { 0 }, mut bytes)
         }
-        if body.cap() <= 2 * 1024 * 1024 {
-            body.clear()
-            scratch.with { mut available =>
-                if available.cap() < body.cap() { available = move body }
-            }
-        }
-        if n < 0 || n.to_u64() > cap { fail .Provider("request failed or exceeded wire limit") }
-        let wire = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch {
-            std.Malformed { .. } => fail .Provider("invalid stream encoding")
-        }
-        agent.openai.stream(route.api, q.binding.output_schema, wire)
+        if n <= -100 { fail .Status((-n).to_u64()) }
+        if n < 0 || n.to_u64() > q.max_bytes { fail .Incomplete }
+        bytes.truncate(n.to_u64())
+        bytes
     }
-    fn cleanup(_id: str) {}
 }

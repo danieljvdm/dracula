@@ -4,11 +4,11 @@ namespace agent
 priv struct Add { a: i64, b: i64 }
 
 priv layer Tools.Demo: Tools {
-    fn validate(call: ToolCall) fails { Error } {
+    fn validate(call: ToolCall, _spec: ToolSpec) fails { std.json.Bad } {
         if call.name == "add" { let _ = decode_args<Add>(call.arguments)? }
     }
     fn authorize(ctx: ToolContext) -> bool { ctx.call.name != "forbidden" }
-    fn execute(ctx: ToolContext) -> ToolOutput fails { Error } {
+    fn execute(ctx: ToolContext) -> ToolOutput fails { ToolError, std.json.Bad } {
         match ctx.call.name {
             "add" => {
                 let args = decode_args<Add>(ctx.call.arguments)?
@@ -17,7 +17,7 @@ priv layer Tools.Demo: Tools {
             "ask" => .Wait(.Input("Which one?"))
             "later" => .Wait(.Until(100))
             "error" => .Failed(.Str("bad request"))
-            "lost" => fail .Tool("lost reply")
+            "lost" => fail .Failed("lost reply")
             _ => .Complete(.Str(ctx.idempotency_key.to_owned()))
         }
     }
@@ -34,7 +34,7 @@ test "calculator and conversation" {
     let a = Agent { id: "calculator-v1", tools: [.{ name: "add", version: "1" }] }
     let add = ToolCall { id: "call-1", name: "add", arguments: arguments(Add { a: 2, b: 3 })? }
     let turns: Vec<ModelResponse> = [batch([add]), answer("2 + 3 = 5")]
-    provide { Model.Scripted(move turns), Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Model.Scripted(move turns), Tools.Demo, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let c = Conversation.new("c")
         let output = a.run_typed<str, str>(mut c, "What is 2 + 3?")?
         assert output == "2 + 3 = 5"
@@ -52,7 +52,7 @@ test "approval gates whole batch, input and deadline resume only once" {
     let approval = ToolSpec { requires_approval: true, ..spec("ask") }
     let a = Agent { id: "workflow", tools: [approval, spec("later"), spec("error")] }
     let turns: Vec<ModelResponse> = [batch([call("t", "later"), call("a", "ask"), call("e", "error")]), answer("done")]
-    provide { Store.Memory, Model.Scripted(move turns), Tools.Demo, Progress.Quiet,
+    provide { Store.Memory, Model.Scripted(move turns), Tools.Demo, Memory.None, Progress.Quiet,
               std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
         let id = a.submit("c", "k", .Null, .None)?
         let waiting = a.drive(id)?
@@ -60,14 +60,14 @@ test "approval gates whole batch, input and deadline resume only once" {
         assert waiting.operations[1].status is .Approval
         assert waiting.wake_at().is_none()
         steer(id, "fix", "change it")?
-        assert (try resolve(id, "t", .Approve(true))).is_err()
+        assert try { let _ = resolve(id, "t", .Approve(true))?; false } catch { Error.NotWaiting => true, _ => ? }
         resolve(id, "a", .Approve(true))?
         let asking = a.drive(id)?
         assert asking.usage.tool_calls == 3
         assert asking.operations[1].status is .Waiting(.Input(_))
         assert asking.wake_at().is_none()
         resolve(id, "a", .Input(.Bool(true)))?
-        assert (try resolve(id, "a", .Input(.Bool(true)))).is_err()
+        assert try { let _ = resolve(id, "a", .Input(.Bool(true)))?; false } catch { Error.NotWaiting => true, _ => ? }
         assert status(id)?.wake_at() == .Some(100)
         assert due(99)?.is_empty()
         std.sys.Clock.TestControl.advance(std.time.millis(100))
@@ -81,7 +81,7 @@ test "approval gates whole batch, input and deadline resume only once" {
         assert results[2].is_error
         assert history("c")? == done.history
         steer(id, "fix", "change it")?
-        assert (try steer(id, "fix", "other")).is_err()
+        assert try { let _ = steer(id, "fix", "other")?; false } catch { Error.Conflict => true, _ => ? }
     }
 }
 
@@ -91,11 +91,11 @@ test "sequential barriers and denial" {
     let a = Agent { id: "a", tools: [gated, ask, spec("after")] }
     let calls: Vec<ToolCall> = [call("first", "review"), call("second", "ask"), call("third", "after")]
     provide { Model.Scripted([batch(move calls), answer("done")]), Tools.Demo,
-              Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+              Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let c = Conversation.new("c")
-        assert (try a.run(mut c, .Null)) is .Err(.Waiting)
+        assert try { let _ = a.run(mut c, .Null)?; false } catch { Error.Waiting => true, _ => ? }
         c.resolve("first", .Approve(false))?
-        assert (try a.resume(mut c)) is .Err(.Waiting)
+        assert try { let _ = a.resume(mut c)?; false } catch { Error.Waiting => true, _ => ? }
         let .Some(s) = c.last_run else { fail Error.NotFound }
         assert s.usage.tool_calls == 1
         assert s.operations[0].status is .Complete(denied) && denied.is_error
@@ -108,7 +108,7 @@ test "sequential barriers and denial" {
 
 test "batch validation before side effects and run-wide call IDs" {
     let a = Agent { id: "a", tools: [spec("read"), spec("add")] }
-    provide { Store.Memory, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Store.Memory, Tools.Demo, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         provide { Model.Scripted([batch([call("ok", "read"), call("invalid", "add")])]) } {
             let id = a.submit("c", "1", .Null, .None)?
             let s = a.drive(id)?
@@ -126,11 +126,11 @@ test "batch validation before side effects and run-wide call IDs" {
 }
 
 priv layer Store.LoseOutcome: Store needs { Store } {
-    fn commit(t: Transaction) fails { Error } {
+    fn commit(t: Transaction) fails { StoreError } {
         for w in t.writes {
             if w.record.collection != "runs" { continue }
             for op in read_checkpoint(w.record)?.operations {
-                if op.status is .Complete(_) { fail .Storage("lost outcome") }
+                if op.status is .Complete(_) { fail .Unavailable("lost outcome") }
             }
         }
         Store.commit(t)?
@@ -143,11 +143,11 @@ test "interrupted mutation is reconciled and retryable calls use the same key" {
     let put = ToolSpec { retry: .Idempotent("dedup-v1"), ..spec("put") }
     let a = Agent { id: "a", tools: [read, put, spec("send")] }
     let turn = batch([call("r", "read"), call("p", "put"), call("s", "send")])
-    provide { Store.Memory, Model.Scripted([turn, answer("done")]), Tools.Demo, Progress.Quiet,
+    provide { Store.Memory, Model.Scripted([turn, answer("done")]), Tools.Demo, Memory.None, Progress.Quiet,
               std.sys.Host, std.tasks.PoolTasks } {
         let id = a.submit("c", "k", .Null, .None)?
         provide { Store.LoseOutcome } {
-            assert (try a.drive(id)) is .Err(.Storage(_))
+            assert try { let _ = a.drive(id)?; false } catch { StoreError.Unavailable(_) => true, _ => ? }
         }
         let lost = status(id)?
         assert lost.needs_recovery()
@@ -155,7 +155,7 @@ test "interrupted mutation is reconciled and retryable calls use the same key" {
         let blocked = a.drive(id)?
         assert blocked.usage.tool_calls == 3
         assert blocked.operations[2].status is .Unknown(_)
-        assert (try resolve(id, "s", .Reconcile(.{ call_id: "p", value: .Null }))).is_err()
+        assert try { let _ = resolve(id, "s", .Reconcile(.{ call_id: "p", value: .Null }))?; false } catch { Error.Input(_) => true, _ => ? }
         resolve(id, "s", .Reconcile(.{ call_id: "s", value: .Bool(true) }))?
         let done = a.drive(id)?
         assert done.output()? == std.json.Value.Str("done")
@@ -169,7 +169,7 @@ test "interrupted mutation is reconciled and retryable calls use the same key" {
 test "interrupted model attempt keeps its reservation and charge" {
     let a = Agent { id: "a" }
     provide { Store.Memory, Model.Scripted([answer("lost"), answer("recovered")]), Tools.None,
-              Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+              Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let id = a.submit("c", "key", .Null, .None)?
         let s = status(id)?
         s.phase = .ModelInFlight
@@ -180,18 +180,18 @@ test "interrupted model attempt keeps its reservation and charge" {
         assert done.usage.model_calls == 2 && done.usage.active_ms >= 31_000
         assert done.output()? == std.json.Value.Str("recovered")
         let changed = Agent { instructions: "new", ..a }
-        assert (try changed.drive(id)) is .Err(.Incompatible)
+        assert try { let _ = changed.drive(id)?; false } catch { Error.Incompatible => true, _ => ? }
     }
 }
 
 test "unknown outcomes can still be reconciled after cancellation" {
     let a = Agent { id: "a", tools: [spec("lost")] }
     provide { Store.Memory, Model.Scripted([batch([call("1", "lost")])]), Tools.Demo,
-              Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+              Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let id = a.submit("c", "key", .Null, .None)?
         assert a.drive(id)?.has_uncertainty()
         cancel(id)?
-        assert (try a.submit("c", "next", .Null, .None)) is .Err(.Busy)
+        assert try { let _ = a.submit("c", "next", .Null, .None)?; false } catch { Error.Busy => true, _ => ? }
         resolve(id, "1", .Reconcile(.{ call_id: "1", value: .Null }))?
         assert status(id)?.phase is .Settled(.Cancelled)
         let _ = a.submit("c", "next", .Null, .None)?
@@ -201,7 +201,7 @@ test "unknown outcomes can still be reconciled after cancellation" {
 test "scan keeps runs with work left and drops done ones" {
     let a = Agent { id: "a", tools: [spec("lost")] }
     let turns: Vec<ModelResponse> = [batch([call("1", "lost")]), answer("done")]
-    provide { Store.Memory, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Store.Memory, Tools.Demo, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         provide { Model.Scripted(move turns) } {
             let id = a.submit("c", "1", .Null, .None)?
             assert Store.scan("runs", .None)?.len() == 1
@@ -218,7 +218,7 @@ test "scan keeps runs with work left and drops done ones" {
             assert Store.scan("runs", .None)?.is_empty()
             // The next run still sees the done run's history and request key.
             assert a.submit("c", "1", .Null, .None)? == id
-            assert (try a.submit("c", "1", .Bool(true), .None)) is .Err(.Conflict)
+            assert try { let _ = a.submit("c", "1", .Bool(true), .None)?; false } catch { Error.Conflict => true, _ => ? }
             let next = a.submit("c", "2", .Null, .None)?
             assert status(next)?.prior_context == status(id)?.history
         }
@@ -229,7 +229,7 @@ test "usage snapshots are cumulative and remain charged on rejection" {
     let bad: Vec<ModelEvent> = [.Usage(.{ input: 7, output: 1 }), .Usage(.{ input: 6, output: 4 })]
     let extra: Vec<ModelEvent> = [.Response(answer("done")), .TextDelta("late")]
     let good: Vec<ModelEvent> = [.Usage(.{ input: 2 }), .Response(.{ reply: .Final(.Null), usage: .{ input: 2, output: 1 } })]
-    provide { Store.Memory, Tools.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Store.Memory, Tools.None, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let a = Agent { id: "a" }
         provide { Model.Events([bad]) } {
             let s = a.drive(a.submit("c", "1", .Null, .None)?)?
@@ -248,7 +248,7 @@ test "usage snapshots are cumulative and remain charged on rejection" {
 }
 
 test "limits, expiry, binding, authorizer and output shape" {
-    provide { Store.Memory, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Store.Memory, Tools.Demo, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let a = Agent { id: "a", tools: [spec("forbidden")] }
         provide { Model.Scripted([batch([call("x", "forbidden")])]) } {
             let s = a.drive(a.submit("c", "1", .Null, .None)?)?
@@ -269,7 +269,7 @@ test "limits, expiry, binding, authorizer and output shape" {
 }
 
 priv layer Model.Team: Model {
-    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { Error } {
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
         if q.binding.id == "worker" {
             if q.turn == 1 { return [.Response(batch([call("question", "ask")]))] }
             if q.turn == 2 { return [.Response(answer("evidence"))] }
@@ -277,13 +277,13 @@ priv layer Model.Team: Model {
             if q.turn == 1 { return [.Response(batch([call("research", "delegate")]))] }
             if q.turn == 2 { return [.Response(answer("plan"))] }
         }
-        fail .Provider("incorrect turn")
+        fail .Request("incorrect turn")
     }
     fn cleanup(_id: str) {}
 }
 
 test "child waits within the parent fence and returns unused budget" {
-    provide { Store.Memory, Model.Team, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Store.Memory, Model.Team, Tools.Demo, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let worker = Agent { id: "worker", tools: [spec("ask")], limits: .{
             max_model_calls: 4, max_tool_calls: 4, max_tokens: 5000, active_budget_ms: 90000
         } }
@@ -307,7 +307,7 @@ test "child waits within the parent fence and returns unused budget" {
 
         // Local checkpoints still fence parent and child progress in order.
         let c = Conversation.new("local")
-        assert (try a.run(mut c, .Null)) is .Err(.Waiting)
+        assert try { let _ = a.run(mut c, .Null)?; false } catch { Error.Waiting => true, _ => ? }
         let .Some(local) = std.mem.replace(mut c.last_run, .None) else { fail Error.NotFound }
         let local_id = local.children[0].state.id.clone()
         local.resolve_child(local_id, "question", .Input(.Str("approved")))?
@@ -322,11 +322,11 @@ test "child waits within the parent fence and returns unused budget" {
 }
 
 priv layer Store.RefuseIntent: Store needs { Store } {
-    fn commit(t: Transaction) fails { Error } {
+    fn commit(t: Transaction) fails { StoreError } {
         for w in t.writes {
             if w.record.collection != "runs" { continue }
             for op in read_checkpoint(w.record)?.operations {
-                if op.status is .Dispatched { fail .Storage("refused tool intent") }
+                if op.status is .Dispatched { fail .Unavailable("refused tool intent") }
             }
         }
         Store.commit(t)?
@@ -337,10 +337,10 @@ priv layer Store.RefuseIntent: Store needs { Store } {
 test "pre-dispatch failure leaves the complete batch and no tool charge" {
     let a = Agent { id: "a", tools: [spec("read")] }
     provide { Store.Memory, Tools.Demo, Model.Scripted([batch([call("r", "read")]), answer("ok")]),
-              std.sys.Host, std.tasks.PoolTasks, Progress.Quiet } {
+              std.sys.Host, std.tasks.PoolTasks, Memory.None, Progress.Quiet } {
         let id = a.submit("c", "k", .Null, .None)?
         provide { Store.RefuseIntent } {
-            assert (try a.drive(id)) is .Err(.Storage(_))
+            assert try { let _ = a.drive(id)?; false } catch { StoreError.Unavailable(_) => true, _ => ? }
         }
         let s = status(id)?
         assert s.phase is .Tools && s.pending_response.is_some()
@@ -355,7 +355,7 @@ test "pre-dispatch failure leaves the complete batch and no tool charge" {
 test "second tool batch cannot exceed the cumulative call limit" {
     let a = Agent { id: "a", tools: [spec("read")], limits: .{ max_tool_calls: 2 } }
     let turns: Vec<ModelResponse> = [batch([call("1", "read")]), batch([call("2", "read"), call("3", "read")])]
-    provide { Store.Memory, Tools.Demo, Model.Scripted(move turns), std.sys.Host, std.tasks.PoolTasks, Progress.Quiet } {
+    provide { Store.Memory, Tools.Demo, Model.Scripted(move turns), std.sys.Host, std.tasks.PoolTasks, Memory.None, Progress.Quiet } {
         let s = a.drive(a.submit("c", "k", .Null, .None)?)?
         assert s.phase is .Settled(.Stopped(.ToolCalls))
         assert s.usage.tool_calls == 1 && s.operations.len() == 2
@@ -366,12 +366,12 @@ test "second tool batch cannot exceed the cumulative call limit" {
 test "byte caps, JSON depth and context pinning" {
     let a = Agent { id: "a", limits: .{ max_response_bytes: 10, max_context_bytes: 100 } }
     provide { Store.Memory, Tools.None, Model.Scripted([answer("too long")]), std.sys.Host,
-              std.tasks.PoolTasks, Progress.Quiet } {
+              std.tasks.PoolTasks, Memory.None, Progress.Quiet } {
         let s = a.drive(a.submit("c", "k", .Null, .None)?)?
         assert s.phase is .Settled(.Failed(_))
         let nested = "null"
         for _ in 0..65 { nested = "[$nested]" }
-        assert (try a.submit("c", "deep", std.json.Value.parse(nested)?, .None)) is .Err(.Input(_))
+        assert try { let _ = a.submit("c", "deep", std.json.Value.parse(nested)?, .None)?; false } catch { Error.Input(_) => true, _ => ? }
         let prior: Vec<HistoryEntry> = [.Input(.Str("older")), .Input(.Str("recent"))]
         let state = a.new_run("id", "c", "req", .Str("current"), prior, .None)?
         let _ = state.enqueue("key", "pinned", 0)?
@@ -386,11 +386,11 @@ priv layer Model.BadCleanup: Model {
     fn stream(_q: ModelRequest) -> Vec<ModelEvent> {
         [.Response(.{ reply: .Final(.Null), usage: .{ input: 4, output: 1 } })]
     }
-    fn cleanup(_id: str) fails { Error } { fail .Provider("cleanup failed") }
+    fn cleanup(_id: str) fails { ModelError } { fail .Unavailable("cleanup failed") }
 }
 
 test "failed model cleanup preserves usage and response evidence" {
-    provide { Store.Memory, Model.BadCleanup, Tools.None, std.sys.Host, std.tasks.PoolTasks, Progress.Quiet } {
+    provide { Store.Memory, Model.BadCleanup, Tools.None, std.sys.Host, std.tasks.PoolTasks, Memory.None, Progress.Quiet } {
         let a = Agent { id: "a" }
         let s = a.drive(a.submit("c", "k", .Null, .None)?)?
         assert s.phase is .Settled(.Failed(_))
@@ -400,7 +400,7 @@ test "failed model cleanup preserves usage and response evidence" {
 }
 
 test "a cancelled parent releases the child reservation and never resumes it" {
-    provide { Store.Memory, Model.Team, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Store.Memory, Model.Team, Tools.Demo, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let worker = Agent { id: "worker", tools: [spec("ask")], limits: .{
             max_model_calls: 4, max_tool_calls: 4, max_tokens: 5000, active_budget_ms: 90000
         } }
@@ -412,7 +412,7 @@ test "a cancelled parent releases the child reservation and never resumes it" {
         let done = status(id)?
         assert done.child_usage.model_calls == 1 && done.usage.model_calls == 2
         assert done.children[0].state.phase is .Settled(.Cancelled)
-        assert (try resolve_child(id, s.children[0].state.id, "question", .Input(.Null))) is .Err(.NotWaiting)
+        assert try { let _ = resolve_child(id, s.children[0].state.id, "question", .Input(.Null))?; false } catch { Error.NotWaiting => true, _ => ? }
     }
 }
 
@@ -427,16 +427,16 @@ priv layer Model.Rounds(count: u64): Model {
 }
 
 priv layer Tools.Large: Tools {
-    fn validate(_call: ToolCall) {}
+    fn validate(_call: ToolCall, _spec: ToolSpec) {}
     fn authorize(_ctx: ToolContext) -> bool { true }
     fn execute(_ctx: ToolContext) -> ToolOutput { .Complete(.Str(std.text.repeat("x", 4096))) }
     fn cleanup(_ctx: ToolContext) {}
 }
 
 priv layer Store.SmallCheckpoints: Store needs { Store } {
-    fn commit(t: Transaction) fails { Error } {
+    fn commit(t: Transaction) fails { StoreError } {
         for w in t.writes {
-            if w.record.collection == "runs" && w.record.data.len() > 8192 { fail .Storage("large checkpoint") }
+            if w.record.collection == "runs" && w.record.data.len() > 8192 { fail .Unavailable("large checkpoint") }
         }
         Store.commit(t)?
     }
@@ -453,7 +453,7 @@ priv fn planner() -> Agent fails { Error } {
 }
 
 test "checkpoints stay small while parent and child histories grow" {
-    provide { Store.Memory, Model.Rounds(12), Tools.Large, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Store.Memory, Model.Rounds(12), Tools.Large, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let a = planner()?
         let id = a.submit("c", "1", .Null, .None)?
         let s = provide { Store.SmallCheckpoints } { a.drive(id)? }
@@ -468,11 +468,11 @@ test "checkpoints stay small while parent and child histories grow" {
 }
 
 priv layer Store.LoseChildOutcome: Store needs { Store } {
-    fn commit(t: Transaction) fails { Error } {
+    fn commit(t: Transaction) fails { StoreError } {
         for w in t.writes {
             if w.record.collection != "runs" { continue }
             for c in read_checkpoint(w.record)?.children {
-                for op in c.run.operations { if op.status is .Complete(_) { fail .Storage("lost outcome") } }
+                for op in c.run.operations { if op.status is .Complete(_) { fail .Unavailable("lost outcome") } }
             }
         }
         Store.commit(t)?
@@ -481,10 +481,12 @@ priv layer Store.LoseChildOutcome: Store needs { Store } {
 }
 
 test "a child's lost outcome is due, uncertain and reconciled from the parent's checkpoint" {
-    provide { Store.Memory, Model.Rounds(1), Tools.Large, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+    provide { Store.Memory, Model.Rounds(1), Tools.Large, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let a = planner()?
         let id = a.submit("c", "1", .Null, .None)?
-        provide { Store.LoseChildOutcome } { assert (try a.drive(id)) is .Err(.Storage(_)) }
+        provide { Store.LoseChildOutcome } {
+            assert try { let _ = a.drive(id)?; false } catch { StoreError.Unavailable(_) => true, _ => ? }
+        }
         assert due(0)? == [id.clone()]
         let s = a.drive(id)?
         assert status(id)? == s
@@ -499,7 +501,7 @@ test "a child's lost outcome is due, uncertain and reconciled from the parent's 
 }
 
 priv layer Tools.Slow: Tools needs { std.sys.Clock } {
-    fn validate(_call: ToolCall) {}
+    fn validate(_call: ToolCall, _spec: ToolSpec) {}
     fn authorize(_ctx: ToolContext) -> bool { true }
     fn execute(_ctx: ToolContext) -> ToolOutput {
         std.sys.Clock.sleep(std.time.millis(250))
@@ -510,7 +512,7 @@ priv layer Tools.Slow: Tools needs { std.sys.Clock } {
 
 test "a timeout after dispatch keeps a mutation uncertain" {
     let a = Agent { id: "slow", tools: [spec("write")], limits: .{ operation_timeout_ms: 30 } }
-    provide { Store.Memory, Model.Scripted([batch([call("one", "write")])]), Tools.Slow, Progress.Quiet,
+    provide { Store.Memory, Model.Scripted([batch([call("one", "write")])]), Tools.Slow, Memory.None, Progress.Quiet,
               std.sys.Host, std.tasks.PoolTasks } {
         let s = a.drive(a.submit("c", "k", .Null, .None)?)?
         assert s.usage.tool_calls == 1 && s.has_uncertainty()
@@ -522,7 +524,7 @@ test "a wait with no deadline still expires" {
     let gate = ToolSpec { requires_approval: true, ..spec("write") }
     let a = Agent { id: "expires", tools: [gate] }
     provide { Store.Memory, Model.Scripted([batch([call("one", "write")])]), Tools.Demo,
-              Progress.Quiet, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+              Memory.None, Progress.Quiet, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
         let id = a.submit("c", "k", .Null, .Some(500))?
         assert a.drive(id)?.wake_at() == .Some(500)
         std.sys.Clock.TestControl.advance(std.time.millis(501))
@@ -535,14 +537,14 @@ test "a wait with no deadline still expires" {
 test "conversation keeps its binding and only publishes history once" {
     let a = Agent { id: "a", tools: [spec("ask")] }
     provide { Model.Scripted([batch([call("1", "ask")]), answer("ok")]), Tools.Demo,
-              Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+              Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let c = Conversation.new("c")
-        assert (try a.run(mut c, .Null)) is .Err(.Waiting)
-        assert (try a.run(mut c, .Null)) is .Err(.Busy)
-        assert (try a.resume(mut c)) is .Err(.Waiting)
+        assert try { let _ = a.run(mut c, .Null)?; false } catch { Error.Waiting => true, _ => ? }
+        assert try { let _ = a.run(mut c, .Null)?; false } catch { Error.Busy => true, _ => ? }
+        assert try { let _ = a.resume(mut c)?; false } catch { Error.Waiting => true, _ => ? }
         assert c.history.len() == 1
         c.id = "different"
-        assert (try a.resume(mut c)) is .Err(.Incompatible)
+        assert try { let _ = a.resume(mut c)?; false } catch { Error.Incompatible => true, _ => ? }
         c.id = "c"
         c.resolve("1", .Input(.Str("yes")))?
         let _ = a.resume(mut c)?
@@ -552,17 +554,17 @@ test "conversation keeps its binding and only publishes history once" {
 }
 
 priv layer Model.SummaryFailure: Model {
-    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { Error } {
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
         assert !q.allow_tool_calls && q.binding.output_schema.get_view("type") is .Some(.Str("string"))
         assert q.history[q.history.len() - 1] is .Input(.Str(prompt)) && prompt.starts_with("Summarize")
-        fail .Provider("summary failed")
+        fail .Unavailable("summary failed")
     }
     fn cleanup(_id: str) {}
 }
 
 test "summary failure restores the original binding for durable recovery" {
     let a = Agent { id: "compact", context_window: .Some(ContextWindow.new(1024)) }
-    provide { Store.Memory, std.sys.Host, std.tasks.PoolTasks, Tools.None, Progress.Quiet } {
+    provide { Store.Memory, std.sys.Host, std.tasks.PoolTasks, Tools.None, Memory.None, Progress.Quiet } {
         provide { Model.Scripted([answer("first")]) } {
             let first = a.submit("chat", "one", .Str(std.text.repeat("x", 2600)), .None)?
             let _ = a.drive(first)?
@@ -583,7 +585,7 @@ test "invalid typed arguments in a later call prevent dispatch and preserve resp
         .{ id: "b", name: "add", arguments: Arguments.parse(r#"{"a":2,"b":false}"#)? }
     ]
     let response = batch(move calls)
-    provide { Store.Memory, std.sys.Host, std.tasks.PoolTasks, Progress.Quiet, Model.Scripted([response.clone()]), Tools.Demo } {
+    provide { Store.Memory, std.sys.Host, std.tasks.PoolTasks, Memory.None, Progress.Quiet, Model.Scripted([response.clone()]), Tools.Demo } {
         let id = a.submit("chat", "typed", .Null, .None)?
         let s = a.drive(id)?
         assert s.phase is .Settled(.Failed(_)) && s.usage.tool_calls == 0 && s.operations.is_empty()
@@ -604,7 +606,7 @@ test "pending approval resumes with the original large argument and borrowed con
     let arg = Arguments.parse(std.json.encode(std.text.repeat("abc", 1024)))?
     let turn = batch([.{ id: "write", name: "write", arguments: arg.clone() }])
     provide { Store.Memory, Model.Scripted([turn, answer("ok")]), Tools.Demo,
-              std.sys.Host, std.tasks.PoolTasks, Progress.Quiet } {
+              std.sys.Host, std.tasks.PoolTasks, Memory.None, Progress.Quiet } {
         let id = a.submit("one", "key", .Null, .None)?
         let waiting = a.drive(id)?
         assert waiting.operations[0].status is .Approval
@@ -613,5 +615,117 @@ test "pending approval resumes with the original large argument and borrowed con
         let done = a.drive(id)?
         assert done.usage.tool_calls == 1
         assert done.history[1] is .Exchange { response, .. } && response.reply is .Tools(calls) && calls[0].arguments == arg
+    }
+}
+
+/// Handles one tool by name and passes every other call down the stack.
+priv layer Tools.Only(move name: str): Tools needs { Tools } {
+    fn is_local() -> bool { Tools.is_local() }
+    fn validate(call: ToolCall, spec: ToolSpec) fails { ToolError, std.json.Bad } {
+        if spec.name != name { Tools.validate(call, spec)? }
+    }
+    fn authorize(ctx: ToolContext) -> bool { ctx.call.name == name || Tools.authorize(ctx) }
+    fn execute(ctx: ToolContext) -> ToolOutput fails { ToolError, std.json.Bad } {
+        if ctx.call.name != name { return Tools.execute(ctx)? }
+        .Complete(.Str("from $name"))
+    }
+    fn cleanup(ctx: ToolContext) fails { ToolError } { if ctx.call.name != name { Tools.cleanup(ctx)? } }
+}
+
+test "toolsets stack, and a tool no layer claims never dispatches" {
+    let a = Agent { id: "a", tools: [spec("left"), spec("right"), spec("orphan")] }
+    provide { Store.Memory, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks,
+              Tools.None, Tools.Only("left"), Tools.Only("right") } {
+        provide { Model.Scripted([batch([call("1", "left"), call("2", "right")]), answer("done")]) } {
+            let s = a.drive(a.submit("c", "1", .Null, .None)?)?
+            let .Exchange { results, .. } = s.history[1] else { fail Error.NotFound }
+            assert results[0].value == std.json.Value.Str("from left")
+            assert results[1].value == std.json.Value.Str("from right")
+        }
+        provide { Model.Scripted([batch([call("1", "left"), call("2", "orphan")])]) } {
+            let s = a.drive(a.submit("c", "2", .Null, .None)?)?
+            assert s.phase is .Settled(.Failed(_)) && s.usage.tool_calls == 0
+        }
+    }
+}
+
+/// Answers with the first memory item it was given.
+priv layer Model.Recites: Model {
+    fn is_local() -> bool { true }
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        if q.derived_context.is_empty() { fail .Request("nothing recalled") }
+        [.Response(.{ reply: .Final(q.derived_context[0].get("content") ?? .Null) })]
+    }
+    fn cleanup(_id: str) {}
+}
+
+test "a durable run and a local conversation recall from the memory the root provides" {
+    let a = Agent { id: "a", memory: .Some(.{}) }
+    let source = Source { id: "s", approved: true, content: "Prefers trains." }
+    provide { Store.Memory, Memory.Stored, Model.Recites, Tools.None, Progress.Quiet,
+              std.sys.Host, std.tasks.PoolTasks } {
+        let _ = upsert_source("trip", source)?
+        assert a.drive(a.submit("trip", "k", .Null, .None)?)?.output()? == std.json.Value.Str("Prefers trains.")
+        let c = Conversation.new("trip")
+        assert a.run(mut c, .Null)? == std.json.Value.Str("Prefers trains.")
+    }
+}
+
+priv layer Memory.Down: Memory {
+    fn recall(_conversation: str, _policy: MemoryPolicy) -> Vec<std.json.Value> fails { StoreError } {
+        fail .Unavailable("memory is down")
+    }
+}
+
+test "a memory outage stops the drive before the model intent and the run resumes" {
+    let a = Agent { id: "a", memory: .Some(.{}) }
+    provide { Store.Memory, Model.Scripted([answer("done")]), Tools.None, Progress.Quiet,
+              std.sys.Host, std.tasks.PoolTasks } {
+        let id = a.submit("c", "k", .Null, .None)?
+        let c = Conversation.new("local")
+        provide { Memory.Down } {
+            assert try { let _ = a.drive(id)?; false } catch { StoreError.Unavailable(_) => true, _ => ? }
+            assert try { let _ = a.run(mut c, .Null)?; false } catch { StoreError.Unavailable(_) => true, _ => ? }
+        }
+        let s = status(id)?
+        assert s.phase is .Ready && s.usage.model_calls == 0
+        provide { Memory.None } {
+            assert a.drive(id)?.output()? == std.json.Value.Str("done")
+            assert a.resume(mut c)? == std.json.Value.Str("done")
+        }
+    }
+}
+
+priv layer Store.RefuseChildIntent: Store needs { Store } {
+    fn commit(t: Transaction) fails { StoreError } {
+        for w in t.writes {
+            if w.record.collection != "runs" { continue }
+            for c in read_checkpoint(w.record)?.children {
+                for op in c.run.operations { if op.status is .Dispatched { fail .Unavailable("refused child intent") } }
+            }
+        }
+        Store.commit(t)?
+    }
+    ..
+}
+
+test "a refused child intent leaves the parent resumable at the same call" {
+    provide { Store.Memory, Model.Team, Tools.Demo, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let worker = Agent { id: "worker", tools: [spec("ask")], limits: .{
+            max_model_calls: 4, max_tool_calls: 4, max_tokens: 5000, active_budget_ms: 90000
+        } }
+        let a = Agent { id: "planner" }
+        a.delegate("delegate", "ask a worker", worker, false)?
+        let id = a.submit("team", "k", .Null, .None)?
+        provide { Store.RefuseChildIntent } {
+            assert try { let _ = a.drive(id)?; false } catch { StoreError.Unavailable(_) => true, _ => ? }
+        }
+        let s = status(id)?
+        assert s.children[0].state.operations[0].status is .Pending
+        assert s.children[0].state.usage.tool_calls == 0
+        let waiting = a.drive(id)?
+        assert waiting.children[0].state.usage.tool_calls == 1
+        resolve_child(id, waiting.children[0].state.id, "question", .Input(.Str("approved")))?
+        assert a.drive(id)?.output()? == std.json.Value.Str("plan")
     }
 }

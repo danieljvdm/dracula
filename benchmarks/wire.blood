@@ -35,13 +35,13 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
         .replace("ALL", std.json.encode(args)), args)
 }
 
-priv fn history(api: agent.openai.Api, wire: str) -> Vec<agent.HistoryEntry> fails { agent.Error } {
+priv fn history(api: agent.openai.Api, wire: str) -> Vec<agent.HistoryEntry> fails { NotFound } {
     let entries: Vec<agent.HistoryEntry> = [.Input(.Str("Find notes"))]
     for i in 0..8 {
         let id = "call-$i"
         let events = agent.openai.stream(api, .Bool(true), wire.replace("call-0", id))
         assert events.len() == 2 && events[0] is .Usage(_)
-        let .Response(r) = events[1] else { fail agent.Error.Provider("bad stream") }
+        let .Response(r) = events[1] else { fail NotFound {} }
         assert r.usage.input == 42 && r.usage.output == 15
         assert r.reply is .Tools(calls) && calls.len() == 1 && calls[0].id == id && calls[0].name == "search"
         entries.push(.Exchange { response: r.clone(), results: [.{ call_id: id, value: .from_u64(i) }] })
@@ -78,19 +78,20 @@ priv fn parse(api: agent.openai.Api, wire: str) -> u64 {
 }
 
 @inline(never)
-priv fn render(api: agent.openai.Api, q: agent.ModelRequest) -> u64 fails { agent.Error } {
-    agent.openai.body(api, q)?.len()
+priv fn render(api: agent.openai.Api, q: agent.ModelRequest) -> u64 {
+    // Name no failure type, so one driver compiles against every revision.
+    (agent.openai.body(api, q) ?? "").len()
 }
 
 priv fn measure(block: u64, api: agent.openai.Api, stream: bool, n: u64, wire: str, q: agent.ModelRequest,
-    body_len: u64) -> Sample fails { agent.Error } {
+    body_len: u64) -> Sample {
     let sum: u64 = 0
     let before = std.perf.heap_allocs()
     let start = std.perf.now_ns()
     if stream {
         for _ in 0..n { sum += parse(api, wire).black_box() }
     } else {
-        for _ in 0..n { sum += render(api, q)?.black_box() }
+        for _ in 0..n { sum += render(api, q).black_box() }
     }
     let ns = std.perf.now_ns() - start
     let allocations = std.perf.heap_allocs() - before
@@ -100,7 +101,7 @@ priv fn measure(block: u64, api: agent.openai.Api, stream: bool, n: u64, wire: s
     .{ block, name, iterations: n, ns, allocations, bytes: if stream { wire.len() } else { body_len } }
 }
 
-pub fn main() fails { agent.Error, std.json.Bad, NotFound, std.sys.IoError } {
+pub fn main() fails { std.json.Bad, NotFound, std.sys.IoError } {
     provide { std.sys.Host } {
         let samples: Vec<Sample> = []
         for b in 0..12 {
@@ -112,13 +113,13 @@ pub fn main() fails { agent.Error, std.json.Bad, NotFound, std.sys.IoError } {
                 let q = agent.ModelRequest {
                     run_id: "run", binding, history: agent.borrow_history(entries), turn: 9, remaining_tokens: 512, timeout_ms: 30000
                 }
-                let body = agent.openai.body(api, q)?
+                let body = agent.openai.body(api, q) ?? ""
                 verify(api, body, args)?
                 for j in 0..2 {
                     let stream = (b + j) % 2 == 0
                     let n = if stream { 128u64 } else { 32u64 }
-                    let _ = measure(b, api, stream, n / 8, wire, q, body.len())?
-                    samples.push(measure(b, api, stream, n, wire, q, body.len())?)
+                    let _ = measure(b, api, stream, n / 8, wire, q, body.len())
+                    samples.push(measure(b, api, stream, n, wire, q, body.len()))
                 }
             }
         }

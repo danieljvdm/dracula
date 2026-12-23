@@ -61,19 +61,19 @@ priv fn schedule_write(item: Automation, expected: Option<u64>) -> Write {
         revision: item.revision, data: std.json.encode(item) } }
 }
 
-priv fn schedule_record(row: Record) -> Automation fails { Error } {
-    let item = std.json.decode<Automation>(row.data) catch { std.json.Bad { .. } => fail .Storage("invalid schedule") }
+priv fn schedule_record(row: Record) -> Automation fails { StoreError } {
+    let item = std.json.decode<Automation>(row.data) catch { std.json.Bad { .. } => fail .Corrupt("invalid schedule") }
     if item.id != row.id || item.revision != row.revision || item.schedule.interval_ms == 0 {
-        fail .Storage("inconsistent schedule")
+        fail .Corrupt("inconsistent schedule")
     }
     item
 }
 
-pub fn automation(id: str) -> Automation needs { Store } fails { Error } {
+pub fn automation(id: str) -> Automation needs { Store } fails { StoreError } {
     schedule_record(Store.read("schedules", id)?)?
 }
 
-pub fn Agent.create_automation(a: Agent, id: str, schedule: IntervalAutomation) -> Automation needs { Store } fails { Error } {
+pub fn Agent.create_automation(a: Agent, id: str, schedule: IntervalAutomation) -> Automation needs { Store } fails { Error, StoreError } {
     if !valid_id(id) { fail .Input("invalid automation ID") }
     validate_schedule(a, schedule)?
     match (try automation(id)) {
@@ -89,7 +89,7 @@ pub fn Agent.create_automation(a: Agent, id: str, schedule: IntervalAutomation) 
     item
 }
 
-pub fn change_automation(id: str, revision: u64, change: AutomationChange) -> Automation needs { Store } fails { Error } {
+pub fn change_automation(id: str, revision: u64, change: AutomationChange) -> Automation needs { Store } fails { Error, StoreError } {
     let item = automation(id)?
     if revision != item.revision { fail .Stale }
     if item.state is .Deleted && !(change is .Delete) { fail .Conflict }
@@ -119,16 +119,16 @@ pub fn change_automation(id: str, revision: u64, change: AutomationChange) -> Au
 priv fn occurrence_stream(id: str) -> str { "automation/$id" }
 
 /// The next occurrences of one automation, whose sequence numbers start at 1.
-pub fn occurrences(id: str, after: u64, limit: u64) -> Vec<Occurrence> needs { Store } fails { Error } {
+pub fn occurrences(id: str, after: u64, limit: u64) -> Vec<Occurrence> needs { Store } fails { StoreError } {
     let out: Vec<Occurrence> = []
     for text in Store.entries(occurrence_stream(id), .{ start: after, end: std.u64.saturating_add(after, limit) })? {
-        out.push(std.json.decode<Occurrence>(text) catch { std.json.Bad { .. } => fail .Storage("invalid occurrence") })
+        out.push(std.json.decode<Occurrence>(text) catch { std.json.Bad { .. } => fail .Corrupt("invalid occurrence") })
     }
     out
 }
 
 pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
-    -> FiringReport needs { Store, std.sys.Random } fails { Error } {
+    -> FiringReport needs { Store, std.sys.Random } fails { Error, StoreError } {
     if options.max_in_flight == 0 || options.max_in_flight > 1024 || options.max_per_fire == 0 ||
         options.max_per_fire > 1024 || at > std.i64.MAX.to_u64() { fail .Input("invalid automation limits or clock") }
     let ready: Vec<Automation> = []
@@ -194,7 +194,7 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
 
 test "coalescing intervals, overlap, capacity, pause and stale management" {
     provide { Store.Memory, std.sys.Host, Model.Scripted([.{ reply: .Final(.Bool(true)) }]),
-              Tools.None, Progress.Quiet, std.tasks.PoolTasks } {
+              Tools.None, Memory.None, Progress.Quiet, std.tasks.PoolTasks } {
         let a = Agent { id: "worker" }
         let h = Host.start([a.clone()])?
         let schedule = IntervalAutomation { conversation_id: "c", input: .Null, first_at_ms: 100, interval_ms: 100 }
@@ -210,7 +210,7 @@ test "coalescing intervals, overlap, capacity, pause and stale management" {
         assert occurrences("a", 1, 20)?[0].outcome is .SkippedOverlap
         assert h.poll(10)?.advanced.len() == 2
         let paused = change_automation("a", item.revision, .Pause)?
-        assert (try change_automation("a", item.revision, .Resume)) is .Err(.Stale)
+        assert try { let _ = change_automation("a", item.revision, .Resume)?; false } catch { StoreError.Stale => true, _ => ? }
         assert h.fire_automations(650, .{})?.occurrences.len() == 1
         let _ = change_automation("a", paused.revision, .Resume)?
         assert h.fire_automations(650, .{})?.occurrences.len() == 1

@@ -17,11 +17,11 @@ A refund tool that only runs once a person says yes.
 priv struct Refund { order: u64 }
 
 priv layer Shop: agent.Tools {
-    fn validate(call: agent.ToolCall) fails { agent.Error } {
+    fn validate(call: agent.ToolCall, _spec: agent.ToolSpec) fails { std.json.Bad } {
         let _ = agent.decode_args<Refund>(call.arguments)?
     }
     fn authorize(_ctx: agent.ToolContext) -> bool { true }
-    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { std.json.Bad } {
         let refund = agent.decode_args<Refund>(ctx.call.arguments)?
         // Call your payment provider here.
         .Complete(.Str("refunded order ${refund.order}"))
@@ -50,31 +50,33 @@ priv fn support(config: agent.ModelConfig) -> agent.Agent fails { std.json.Bad }
 The run stops at the refund. Approve it and the agent carries on.
 
 ```rust
-pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad } {
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.Progress.Quiet, Shop,
-              agent_native.HttpDriver } {
+pub fn main() fails { agent.Error, agent.StoreError, std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Progress.Quiet, Shop,
+              agent_native.HttpDriver, agent_native.Curl } {
         let route = agent.openai.Route { api: .Responses, base_url: "https://api.openai.com/v1" }
-        let key = std.sys.Env.var("OPENAI_API_KEY") ?? ""
         let assistant = support(route.config("gpt-6.2-sol"))?
 
-        provide { agent_native.OpenAi(move route, move key) } {
+        provide { agent.openai.Client(move route, std.sys.Env.var("OPENAI_API_KEY")) } {
             let chat = agent.Conversation.new("alice")
 
             // The model asks for a refund, so the run stops here.
-            let first = try assistant.run(mut chat, .Str("Please refund order 42"))
-            if first is .Err(.Waiting) {
-                let .Some(run) = chat.last_run else { return }
-                let call = run.operations[0].call.id.clone()
-
-                // Ask a human, then carry on where it left off.
-                chat.resolve(call, .Approve(true))?
-                let answer = assistant.resume(mut chat)?
-                std.sys.Stdio.write_out("${std.json.encode(answer)}\n")?
+            let answer = assistant.run(mut chat, .Str("Please refund order 42")) catch {
+                agent.Error.Waiting => {
+                    // Ask a human, then carry on where it left off.
+                    let .Some(run) = chat.last_run else { return }
+                    let call = run.operations[0].call.id.clone()
+                    chat.resolve(call, .Approve(true))?
+                    assistant.resume(mut chat)?
+                }
+                _ => ?
             }
+            std.sys.Stdio.write_out("${std.json.encode(answer)}\n")?
         }
     }
 }
 ```
+
+Everything a run can touch is in that `provide`. Leave one out, or swap in another, and the compiler checks the rest.
 
 ## Survive a restart
 
@@ -105,10 +107,11 @@ test "refunds wait for a person" {
     ]
     let assistant = support(.{ model: "scripted", route: "scripted" })?
 
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.Progress.Quiet, Shop,
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Progress.Quiet, Shop,
               agent.Model.Scripted(move replies) } {
         let chat = agent.Conversation.new("alice")
-        assert (try assistant.run(mut chat, .Str("Refund order 42"))) is .Err(.Waiting)
+        let _: Option<std.json.Value> = try assistant.run(mut chat, .Str("Refund order 42"))
+        assert chat.last_run is .Some(run) && run.operations[0].status is .Approval
         chat.resolve("c1", .Approve(true))?
         assert assistant.resume(mut chat)? == std.json.Value.Str("Done")
     }
@@ -120,7 +123,7 @@ test "refunds wait for a person" {
 - **Questions and timers.** A tool can wait for an answer or a deadline, not only an approval.
 - **Crash recovery.** If an action that isn't safe to repeat may or may not have happened, Dracula asks instead of guessing.
 - **Budgets** for model calls, tool calls, tokens and time.
-- **Scheduled runs, child agents, memory and MCP.**
+- **Scheduled runs, child agents, memory and MCP.** Toolsets stack: `provide { Shop, agent.mcp.Client(move server) }`.
 - **OpenAI and llama.cpp adapters.** Or implement [`agent.Model`](agent/contracts.blood) yourself.
 
 ## Add it to your project
@@ -129,7 +132,7 @@ Put `agent/` in your workspace. Add only the adapters your application uses.
 
 | Workspace member | Package | Provides |
 | --- | --- | --- |
-| `native/http` | `agent_http` | OpenAI, llama.cpp and Google Calendar via libcurl |
+| `native/http` | `agent_http` | HTTP via libcurl for the OpenAI and llama.cpp adapters, and Google Calendar |
 | `native/sqlite` | `agent_sqlite` | Durable storage via SQLite |
 
 If you're upgrading, replace the `native` workspace member and `agent_native` dependency with the entries above. Calls to `agent_native.*` stay the same. An app using both adapters declares both dependencies in `package.blood`.
