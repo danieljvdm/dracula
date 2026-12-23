@@ -1,0 +1,229 @@
+/// Pure-Blood coding agent and read-only `scout` subagent definitions.
+/// Defines system prompts, tool schemas, deferred tool groups, `OutputLimits`,
+/// and approval gates completely inside Blood Wasm.
+namespace coding_agent
+
+priv fn schema(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => .Bool(true) }
+}
+
+priv fn read_only_tools() -> Vec<agent.ToolSpec> {
+    [
+        .{
+            name: "list_files"
+            version: "1"
+            description: "List files in the checked-out repository, optionally filtered by path prefix or suffix, showing [M]/[A]/[D] workspace markers."
+            input_schema: schema(r#"{"type":"object","properties":{"prefix":{"type":"string"},"suffix":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500}},"additionalProperties":false}"#)
+            retry: .ReadOnly
+            execution: .Parallel
+            output_limits: .Some(.{ max_lines: .Some(180), max_bytes: .Some(16_384), retain: .Head })
+        }
+        .{
+            name: "read_file"
+            version: "1"
+            description: "Read a file from the checked-out repository with line numbers (lazily fetches uncached files from GitHub). Always read a file before editing it."
+            input_schema: schema(r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},"additionalProperties":false}"#)
+            retry: .ReadOnly
+            execution: .Parallel
+            output_limits: .Some(.{ max_lines: .Some(240), max_bytes: .Some(24_576), retain: .Head })
+        }
+        .{
+            name: "grep"
+            version: "1"
+            description: "Search across checked-out and edited files for a string. Pass `path_prefix` to lazily warm and search a specific directory."
+            input_schema: schema(r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1},"path_prefix":{"type":"string"},"ignore_case":{"type":"boolean"},"max_results":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}"#)
+            retry: .ReadOnly
+            execution: .Parallel
+            output_limits: .Some(.{ max_lines: .Some(100), max_bytes: .Some(16_384), retain: .Head })
+        }
+    ]
+}
+
+priv fn scout_input_schema() -> std.json.Value {
+    schema(r#"{"type":"object","required":["question"],"properties":{"question":{"type":"string","minLength":1}},"additionalProperties":false}"#)
+}
+
+/// Build the read-only `scout` subagent for deep codebase exploration without bloating parent context.
+pub fn scout_agent(model_id: str, route: str) -> agent.Agent {
+    agent.Agent {
+        id: "coding-scout"
+        instructions: "You are a concise, read-only codebase scout running inside Dracula Blood Wasm. Inspect the checked-out repository using `list_files`, `read_file`, and `grep`, then return a factual summary citing exact file paths and line numbers."
+        config: .{
+            model: model_id.clone()
+            route: route.clone()
+            reasoning_effort: .None
+        }
+        limits: .{
+            max_model_calls: 8
+            max_tool_calls: 24
+            max_tokens: 200_000
+            max_parallel_tools: 4
+            max_response_bytes: 524_288
+            max_tool_output_bytes: 65_536
+            max_context_bytes: 524_288
+            operation_timeout_ms: 90_000
+            cleanup_timeout_ms: 1_000
+            active_budget_ms: 300_000
+        }
+        tools: read_only_tools()
+        input_schema: scout_input_schema()
+        output_schema: schema(r#"{"type":"string"}"#)
+    }
+}
+
+/// Build the primary Dracula coding agent with virtual Git checkout, editing, unified diffs,
+/// read-only `scout` delegation, native `tool_search` deferred tools, and approval-gated patch export.
+pub fn coding_agent(model_id: str, scout_model_id: str, route: str, reasoning_effort: Option<str>) -> agent.Agent {
+    let tools = read_only_tools()
+    tools.push(.{
+        name: "repo_checkout"
+        version: "1"
+        description: "Check out any public GitHub repository (`owner` + `repo`, or `repo: \"owner/name\"`) into the thread's durable SQLite workspace."
+        input_schema: schema(r#"{"type":"object","required":["repo"],"properties":{"owner":{"type":"string"},"repo":{"type":"string","minLength":1},"ref":{"type":"string"},"path_prefix":{"type":"string"},"preload_files":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}"#)
+        retry: .ReadOnly
+        execution: .Sequential
+    })
+    tools.push(.{
+        name: "edit_file"
+        version: "1"
+        description: "Apply a surgical exact string replacement (`old_str` -> `new_str`) to a file in the durable workspace and return its unified diff."
+        input_schema: schema(r#"{"type":"object","required":["path","old_str","new_str"],"properties":{"path":{"type":"string","minLength":1},"old_str":{"type":"string","minLength":1},"new_str":{"type":"string"},"replace_all":{"type":"boolean"}},"additionalProperties":false}"#)
+        retry: .Never
+        execution: .Sequential
+        output_limits: .Some(.{ max_lines: .Some(180), max_bytes: .Some(24_576), retain: .Head })
+    })
+    tools.push(.{
+        name: "write_file"
+        version: "1"
+        description: "Create a new file or replace an entire file in the durable workspace and return its unified diff."
+        input_schema: schema(r#"{"type":"object","required":["path","content"],"properties":{"path":{"type":"string","minLength":1},"content":{"type":"string"}},"additionalProperties":false}"#)
+        retry: .Never
+        execution: .Sequential
+        output_limits: .Some(.{ max_lines: .Some(180), max_bytes: .Some(24_576), retain: .Head })
+    })
+    tools.push(.{
+        name: "revert_file"
+        version: "1"
+        description: "Discard pending workspace edits for `path` and restore the checked-out base file."
+        input_schema: schema(r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1}},"additionalProperties":false}"#)
+        retry: .ReadOnly
+        execution: .Sequential
+    })
+    tools.push(.{
+        name: "git_status"
+        version: "1"
+        description: "Show the checked-out repository, commit SHA, and modified/added/deleted workspace files."
+        input_schema: schema(r#"{"type":"object","properties":{},"additionalProperties":false}"#)
+        retry: .ReadOnly
+        execution: .Parallel
+    })
+    tools.push(.{
+        name: "git_diff"
+        version: "1"
+        description: "Generate a unified diff (`--- a/...`, `+++ b/...`) across all modified workspace files or one specific path."
+        input_schema: schema(r#"{"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":false}"#)
+        retry: .ReadOnly
+        execution: .Parallel
+        output_limits: .Some(.{ max_lines: .Some(300), max_bytes: .Some(32_768), retain: .Head })
+    })
+    tools.push(.{
+        name: "scout"
+        version: "1"
+        description: "Delegate a read-only research question about the checked-out codebase to an isolated child scout agent."
+        input_schema: scout_input_schema()
+        retry: .ReadOnly
+        execution: .Sequential
+    })
+    // Deferred tools — hidden until loaded on demand via Dracula's built-in `tool_search`.
+    tools.push(.{
+        name: "github_list_prs"
+        version: "1"
+        description: "List open or closed pull requests on a public GitHub repository (defaults to the checked-out repo)."
+        input_schema: schema(r#"{"type":"object","properties":{"owner":{"type":"string"},"repo":{"type":"string"},"state":{"type":"string","enum":["open","closed","all"]},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}"#)
+        retry: .ReadOnly
+        execution: .Parallel
+        deferred: true
+        group: "github"
+    })
+    tools.push(.{
+        name: "github_read_pr"
+        version: "1"
+        description: "Read a GitHub pull request's description and changed files."
+        input_schema: schema(r#"{"type":"object","required":["number"],"properties":{"owner":{"type":"string"},"repo":{"type":"string"},"number":{"type":"integer","minimum":1}},"additionalProperties":false}"#)
+        retry: .ReadOnly
+        execution: .Parallel
+        deferred: true
+        group: "github"
+        output_limits: .Some(.{ max_lines: .Some(200), max_bytes: .Some(20_480), retain: .Head })
+    })
+    tools.push(.{
+        name: "github_list_issues"
+        version: "1"
+        description: "List recent issues on a public GitHub repository (defaults to the checked-out repo)."
+        input_schema: schema(r#"{"type":"object","properties":{"owner":{"type":"string"},"repo":{"type":"string"},"state":{"type":"string","enum":["open","closed","all"]},"limit":{"type":"integer","minimum":1,"maximum":20}},"additionalProperties":false}"#)
+        retry: .ReadOnly
+        execution: .Parallel
+        deferred: true
+        group: "github"
+    })
+    tools.push(.{
+        name: "export_patch"
+        version: "1"
+        description: "Package the current workspace unified diff into a named, downloadable `.patch` artifact. Requires explicit human approval."
+        input_schema: schema(r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false}"#)
+        retry: .Never
+        execution: .Sequential
+        requires_approval: true
+        deferred: true
+        group: "patch"
+    })
+    tools.push(.{
+        name: "sleep_timer"
+        version: "1"
+        description: "Pause this durable run for `seconds` (1..300) via a Cloudflare Durable Object alarm before resuming."
+        input_schema: schema(r#"{"type":"object","required":["seconds"],"properties":{"seconds":{"type":"integer","minimum":1,"maximum":300}},"additionalProperties":false}"#)
+        retry: .ReadOnly
+        execution: .Sequential
+        deferred: true
+        group: "workflow"
+    })
+
+    let scout_model = if scout_model_id.is_empty() { model_id.clone() } else { scout_model_id.clone() }
+    let a = agent.Agent {
+        id: "dracula-coding-agent"
+        instructions: "You are Dracula, a durable coding agent running inside Blood WebAssembly on Cloudflare Durable Objects.\n\nGuidelines:\n- Check out any public GitHub repository with `repo_checkout`, explore with `list_files`, `read_file`, and `grep`, or delegate large read-only exploration to `scout`.\n- Always read a file before editing it. Prefer surgical `edit_file` changes over rewriting whole files.\n- Use `git_diff` / `git_status` to verify edits. When the user wants an exported `.patch` or GitHub PR/issue details, load the deferred tools with `tool_search` first.\n- Keep answers concise, cite exact file paths and line numbers, and format responses in clean GitHub-Flavored Markdown."
+        config: .{
+            model: model_id.clone()
+            route: route.clone()
+            reasoning_effort: reasoning_effort.clone()
+        }
+        limits: .{
+            max_model_calls: 24
+            max_tool_calls: 64
+            max_tokens: 1_000_000
+            max_parallel_tools: 4
+            max_response_bytes: 1_048_576
+            max_tool_output_bytes: 131_072
+            max_context_bytes: 1_048_576
+            operation_timeout_ms: 120_000
+            cleanup_timeout_ms: 1_000
+            active_budget_ms: 600_000
+        }
+        tools
+        subagents: [
+            .{
+                name: "scout"
+                worker: scout_agent(scout_model, route)
+            }
+        ]
+        context_window: .Some(.{
+            tokens: 128_000
+            reserve_tokens: 16_000
+            keep_recent_tokens: 24_000
+            summary_tokens: 4_000
+        })
+        output_schema: schema(r#"{"type":"string"}"#)
+    }
+    a.enable_tool_search()
+    a
+}

@@ -1,0 +1,108 @@
+/// Native Blood tests for the coding agent: virtual Git checkout, grep, surgical edits,
+/// unified diffs, revert, scout subagent, deferred `tool_search`, approval-gated `export_patch`,
+/// and GFM Markdown->HTML rendering via Blood's `md` package.
+namespace coding_agent
+
+priv layer HttpGet.FakeGitHub: HttpGet {
+    fn get(url: str, _max_bytes: u64) -> str fails { HttpError } {
+        if url == "https://api.github.com/repos/acme/demo" {
+            return r#"{"default_branch":"main","description":"Demo Blood repo"}"#
+        }
+        if url == "https://api.github.com/repos/acme/demo/git/trees/main?recursive=1" {
+            return r#"{"sha":"deadbeef1234","tree":[{"path":"README.md","type":"blob","size":32},{"path":"src/math.blood","type":"blob","size":80}]}"#
+        }
+        if url == "https://raw.githubusercontent.com/acme/demo/deadbeef1234/README.md" {
+            return "# Demo\n\nTiny repo for Dracula."
+        }
+        if url == "https://raw.githubusercontent.com/acme/demo/deadbeef1234/src/math.blood" {
+            return "pub fn add(a: i64, b: i64) -> i64 {\n    a - b\n}\n"
+        }
+        fail .Failed("unexpected URL: $url")
+    }
+}
+
+priv layer Model.CodingFlow: agent.Model {
+    fn is_local() -> bool { true }
+    fn stream(q: agent.ModelRequest) -> Vec<agent.ModelEvent> fails { agent.ModelError } {
+        if q.binding.id == "coding-scout" {
+            if q.turn == 1 {
+                let args = agent.Arguments.parse(r#"{"query":"a - b"}"#) catch { _ => fail .Request("bad args") }
+                return [.Response(.{ reply: .Tools([.{ id: "sc1", name: "grep", arguments: args }]) })]
+            }
+            return [.Response(.{ reply: .Final(.Str("Bug in src/math.blood:2 uses subtraction instead of addition.")) })]
+        }
+
+        if q.turn == 1 {
+            // Deferred tools (`export_patch`) must NOT be exposed before `tool_search`.
+            for spec in q.binding.tools { assert spec.name != "export_patch" }
+            let args = agent.Arguments.parse(r#"{"repo":"acme/demo"}"#) catch { _ => fail .Request("bad args") }
+            return [.Response(.{ reply: .Tools([.{ id: "c1", name: "repo_checkout", arguments: args }]) })]
+        }
+        if q.turn == 2 {
+            let args = agent.Arguments.parse(r#"{"question":"find the bug in add"}"#) catch { _ => fail .Request("bad args") }
+            return [.Response(.{ reply: .Tools([.{ id: "c2", name: "scout", arguments: args }]) })]
+        }
+        if q.turn == 3 {
+            let edit_args = agent.Arguments.parse(r#"{"path":"src/math.blood","old_str":"a - b","new_str":"a + b"}"#) catch { _ => fail .Request("bad args") }
+            let search_args = agent.Arguments.parse(r#"{"query":"export_patch"}"#) catch { _ => fail .Request("bad args") }
+            return [.Response(.{ reply: .Tools([
+                .{ id: "c3", name: "edit_file", arguments: edit_args }
+                .{ id: "c4", name: "tool_search", arguments: search_args }
+            ]) })]
+        }
+        if q.turn == 4 {
+            let patch_args = agent.Arguments.parse(r#"{"name":"fix-add.patch"}"#) catch { _ => fail .Request("bad args") }
+            return [.Response(.{ reply: .Tools([.{ id: "c5", name: "export_patch", arguments: patch_args }]) })]
+        }
+        [.Response(.{ reply: .Final(.Str("Fixed `src/math.blood` and exported `fix-add.patch`.")) })]
+    }
+    fn cleanup(_id: str) {}
+}
+
+test "pure-Blood unified_diff produces standard hunks and headers" {
+    let old = "line1\nline2\na - b\nline4\n"
+    let next = "line1\nline2\na + b\nline4\n"
+    let diff = unified_diff("src/math.blood", old, next, .Modified)
+    assert diff.contains("--- a/src/math.blood")
+    assert diff.contains("+++ b/src/math.blood")
+    assert diff.contains("-a - b")
+    assert diff.contains("+a + b")
+}
+
+test "Blood md package renders GFM markdown to HTML" {
+    let html = render_markdown_html("## Fixed\n\n- Updated `src/math.blood`\n\n```blood\na + b\n```")
+    assert html.contains("<h2>Fixed</h2>")
+    assert html.contains("<code>src/math.blood</code>")
+    assert html.contains("<pre>")
+}
+
+test "coding agent checks out repo, delegates to scout, edits file, runs tool_search, and gates export_patch on approval" {
+    let a = coding_agent("test-model", "test-scout", r#"{"api":"chat","base_url":"http://fake"}"#, .None)
+    provide {
+        agent.Store.Memory, WsStore.Memory, agent.StoreReader.FromStore,
+        Model.CodingFlow, HttpGet.FakeGitHub, Tools.Coding,
+        agent.Memory.None, agent.Authorizer.AllowAll, agent.Progress.Quiet,
+        agent.Deadline.Checked, agent.Batch.Serial, std.sys.Host
+    } {
+        let id = a.submit("thread-1", "k1", .Str("Fix add in acme/demo and export patch"), .None)?
+        let paused = a.drive(id)?
+        // Must pause on `export_patch` approval gate!
+        assert paused.phase is .Tools
+        let view_before = build_thread_view("thread-1")?
+        assert view_before.active_phase == "waiting_approval"
+        assert view_before.pending_approvals.len() == 1
+        assert view_before.pending_approvals[0].tool_name == "export_patch"
+        assert view_before.workspace.modified_count == 1
+        assert view_before.workspace.diff.contains("+    a + b")
+
+        // Human approves `export_patch`, then run completes!
+        agent.resolve(id, "c5", .Approve(true))?
+        let done = a.drive(id)?
+        assert done.output()? == .Str("Fixed `src/math.blood` and exported `fix-add.patch`.")
+
+        let view_after = build_thread_view("thread-1")?
+        assert view_after.workspace.patches.len() == 1
+        assert view_after.workspace.patches[0].name == "fix-add.patch"
+        assert view_after.messages[view_after.messages.len() - 1].html.contains("<code>src/math.blood</code>")
+    }
+}

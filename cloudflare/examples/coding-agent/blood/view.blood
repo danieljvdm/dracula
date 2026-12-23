@@ -1,0 +1,228 @@
+/// Pure-Blood UI view projection and GFM Markdown->HTML rendering (`pkg/md`).
+/// Pre-renders assistant replies and workspace diffs directly inside `coding_agent.wasm`
+/// so the browser receives structured JSON + sanitized HTML with zero JS markdown library.
+namespace coding_agent
+
+@derive(std.Json)
+pub struct WorkspaceFileView {
+    pub path: str
+    pub size: u64
+    pub status: str
+    pub cached: bool
+}
+
+@derive(std.Json)
+pub struct WorkspaceSnapshot {
+    pub meta: Option<RepoMeta>
+    pub files: Vec<WorkspaceFileView>
+    pub total_files: u64
+    pub modified_count: u64
+    pub diff: str
+    pub patches: Vec<SavedPatch>
+}
+
+@derive(std.Json)
+pub struct RenderedToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+    pub result_text: str = ""
+    pub is_error: bool = false
+}
+
+@derive(std.Json)
+pub struct RenderedMessage {
+    pub role: str
+    pub text: str
+    pub html: str
+    pub tools: Vec<RenderedToolCall> = []
+}
+
+@derive(std.Json)
+pub struct PendingApprovalView {
+    pub run_id: str
+    pub call_id: str
+    pub tool_name: str
+    pub arguments: str
+}
+
+@derive(std.Json)
+pub struct ThreadView {
+    pub conversation: str
+    pub messages: Vec<RenderedMessage>
+    pub workspace: WorkspaceSnapshot
+    pub pending_approvals: Vec<PendingApprovalView>
+    pub active_run_id: Option<str>
+    pub active_phase: str
+}
+
+/// Render GitHub-Flavored Markdown to HTML using Blood's built-in `md` package.
+pub fn render_markdown_html(src: str) -> str {
+    md.to_html_with(src, md.Options.gfm())
+}
+
+/// Build the full workspace snapshot (metadata, file tree with edit markers, unified diff, patches).
+pub fn build_workspace_snapshot() -> WorkspaceSnapshot needs { WsStore } fails { agent.StoreError } {
+    let meta = ws_get_meta()?
+    let tree = ws_get_tree()?
+    let edits = ws_list_edits()?
+    let patches = ws_list_patches()?
+    let bases = ws_list_cached_bases()?
+
+    let cached_set: Set<str> = []
+    for b in bases { let _ = cached_set.insert(b.id.clone()) }
+
+    let edit_map: Map<str, EditRecord> = Map.new()
+    for e in edits { edit_map.insert(e.path.clone(), e.clone()) }
+
+    let files: Vec<WorkspaceFileView> = []
+    let seen: Set<str> = []
+    let cap: u64 = 300
+    for entry in tree {
+        let _ = seen.insert(entry.path.clone())
+        let status = match edit_map.lookup(entry.path) {
+            .Some(e) => if e.deleted { "deleted" } else { "modified" }
+            .None => "clean"
+        }
+        if files.len() < cap || status != "clean" {
+            files.push(.{
+                path: entry.path.clone(),
+                size: entry.size,
+                status,
+                cached: cached_set.contains(entry.path),
+            })
+        }
+    }
+    for e in edits {
+        if seen.contains(e.path) || e.deleted { continue }
+        files.push(.{
+            path: e.path.clone(),
+            size: e.content.len(),
+            status: "added",
+            cached: true,
+        })
+    }
+
+    let diff = workspace_diff("")?
+    .{
+        meta,
+        files,
+        total_files: tree.len(),
+        modified_count: edits.len(),
+        diff,
+        patches,
+    }
+}
+
+priv fn value_to_display(v: std.json.Value) -> str {
+    match v {
+        .Str(s) => s.clone()
+        other => std.json.encode(other)
+    }
+}
+
+/// Render a conversation's durable history + active run + workspace into a single UI snapshot.
+pub fn build_thread_view(conversation: str) -> ThreadView
+    needs { agent.Store, agent.StoreReader, WsStore } fails { agent.StoreError } {
+    let entries = agent.history(conversation)?
+    let messages: Vec<RenderedMessage> = []
+
+    for entry in entries {
+        match entry {
+            .Input(v) => {
+                let text = value_to_display(v)
+                messages.push(.{ role: "user", text, html: "" })
+            }
+            .Steering(s) => {
+                messages.push(.{ role: "steer", text: s.instruction.clone(), html: "" })
+            }
+            .Compaction { summary, .. } => {
+                messages.push(.{
+                    role: "compaction",
+                    text: summary.clone(),
+                    html: render_markdown_html(summary),
+                })
+            }
+            .Exchange { response, results } => {
+                match response.reply {
+                    .Final(v) => {
+                        let text = value_to_display(v)
+                        messages.push(.{
+                            role: "assistant",
+                            text: text.clone(),
+                            html: render_markdown_html(text),
+                        })
+                    }
+                    .Tools(calls) => {
+                        let tools: Vec<RenderedToolCall> = []
+                        for c in calls {
+                            let res_text = ""
+                            let res_err = false
+                            for r in results {
+                                if r.call_id == c.id {
+                                    res_text = value_to_display(r.value)
+                                    res_err = r.is_error
+                                    break
+                                }
+                            }
+                            tools.push(.{
+                                id: c.id.clone(),
+                                name: c.name.clone(),
+                                arguments: c.arguments.raw().to_owned(),
+                                result_text: res_text,
+                                is_error: res_err,
+                            })
+                        }
+                        messages.push(.{ role: "tools", text: "", html: "", tools })
+                    }
+                }
+            }
+        }
+    }
+
+    // Inspect any open run in this conversation for pending approvals / active phase.
+    let pending_approvals: Vec<PendingApprovalView> = []
+    let active_run_id: Option<str> = .None
+    let active_phase = "idle"
+    let open = agent.Store.scan("runs", .Some(conversation.clone()))?
+    for rec in open {
+        active_run_id = .Some(rec.id.clone())
+        let st_res = try agent.status(rec.id)
+        if st_res is .Ok(st) {
+            active_phase = match st.phase {
+                .Ready => "ready"
+                .ModelInFlight => "thinking"
+                .Tools => "tools"
+                .Settled(.Completed(_)) => "completed"
+                .Settled(.Cancelled) => "cancelled"
+                .Settled(.Stopped(_)) => "stopped"
+                .Settled(.Failed(_)) => "failed"
+            }
+            for op in st.operations {
+                if op.status is .Approval {
+                    active_phase = "waiting_approval"
+                    pending_approvals.push(.{
+                        run_id: rec.id.clone(),
+                        call_id: op.call.id.clone(),
+                        tool_name: op.call.name.clone(),
+                        arguments: op.call.arguments.raw().to_owned(),
+                    })
+                } else if op.status is .Waiting(_) {
+                    active_phase = "sleeping"
+                } else if op.status is .Child(_) {
+                    active_phase = "delegating"
+                }
+            }
+        }
+    }
+
+    let workspace = build_workspace_snapshot()?
+    .{
+        conversation: conversation.clone(),
+        messages,
+        workspace,
+        pending_approvals,
+        active_run_id,
+        active_phase,
+    }
+}

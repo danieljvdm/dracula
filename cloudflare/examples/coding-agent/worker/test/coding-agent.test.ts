@@ -1,0 +1,142 @@
+import { env, runDurableObjectAlarm, SELF } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import type { CodingAgentEnv } from "../src/index.ts";
+
+const typedEnv = env as unknown as CodingAgentEnv;
+
+const FAKE_GITHUB_FIXTURES: Record<string, string> = {
+  "https://api.github.com/repos/acme/calc": JSON.stringify({
+    default_branch: "main",
+    description: "Minimal Blood calculator demo",
+  }),
+  "https://api.github.com/repos/acme/calc/git/trees/main?recursive=1": JSON.stringify({
+    sha: "cafebabe9999",
+    tree: [
+      { path: "README.md", type: "blob", size: 42 },
+      { path: "src/calc.blood", type: "blob", size: 64 },
+    ],
+  }),
+  "https://raw.githubusercontent.com/acme/calc/cafebabe9999/README.md":
+    "# Calc\n\nTiny repo checked out inside Blood Wasm.",
+  "https://raw.githubusercontent.com/acme/calc/cafebabe9999/src/calc.blood":
+    "pub fn sum(a: i64, b: i64) -> i64 {\n    a - b\n}\n",
+};
+
+describe("Dracula Coding Agent (Blood wasm32 + JSPI on Cloudflare Durable Objects)", () => {
+  it("checks out a public repo, delegates to scout, edits files, computes Blood unified diff, gates export_patch on approval, and renders GFM Markdown via Blood md", async () => {
+    const threadId = "coding-e2e-1";
+    const stub = typedEnv.AGENTS.get(typedEnv.AGENTS.idFromName(threadId));
+    await stub.scriptHttp(FAKE_GITHUB_FIXTURES);
+    await stub.scriptModel([
+      // Parent turn 1: checkout repo
+      { kind: "tools", calls: [{ id: "t1", name: "repo_checkout", arguments: { repo: "acme/calc" } }] },
+      // Parent turn 2: delegate to read-only scout subagent
+      { kind: "tools", calls: [{ id: "t2", name: "scout", arguments: { question: "find bug in sum" } }] },
+      // Scout turn 1: grep inside checked-out repo
+      { kind: "tools", calls: [{ id: "s1", name: "grep", arguments: { query: "a - b" } }] },
+      // Scout turn 2: return concise finding
+      { kind: "text", text: "src/calc.blood:2 subtracts instead of adding." },
+      // Parent turn 3: edit file + discover deferred export_patch via native Blood tool_search
+      {
+        kind: "tools",
+        calls: [
+          { id: "t3", name: "edit_file", arguments: { path: "src/calc.blood", old_str: "a - b", new_str: "a + b" } },
+          { id: "t4", name: "tool_search", arguments: { query: "export_patch" } },
+        ],
+      },
+      // Parent turn 4: invoke approval-gated export_patch
+      { kind: "tools", calls: [{ id: "t5", name: "export_patch", arguments: { name: "fix-sum.patch" } }] },
+      // Parent turn 5 (after approval): final Markdown answer
+      { kind: "text", text: "## Fixed\n\nUpdated `src/calc.blood` and saved `fix-sum.patch`." },
+    ]);
+
+    const postResp = await SELF.fetch(`https://example.com/api/threads/${threadId}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: "Fix sum in acme/calc and export patch", wait: true }),
+    });
+    expect(postResp.status).toBe(200);
+    const posted = (await postResp.json()) as {
+      id: string;
+      view: {
+        active_phase: string;
+        pending_approvals: Array<{ run_id: string; call_id: string; tool_name: string }>;
+        workspace: { modified_count: number; diff: string; meta: { owner: string; repo: string } };
+      };
+    };
+
+    expect(posted.view.active_phase).toBe("waiting_approval");
+    expect(posted.view.pending_approvals).toHaveLength(1);
+    expect(posted.view.pending_approvals[0].tool_name).toBe("export_patch");
+    expect(posted.view.workspace.meta.owner).toBe("acme");
+    expect(posted.view.workspace.modified_count).toBe(1);
+    expect(posted.view.workspace.diff).toContain("--- a/src/calc.blood");
+    expect(posted.view.workspace.diff).toContain("+    a + b");
+
+    // Approve export_patch via HTTP endpoint and finish run.
+    const resolveResp = await SELF.fetch(
+      `https://example.com/api/threads/${threadId}/runs/${posted.id}/resolve`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ call_id: "t5", resolution: { Approve: { "0": true } }, wait: true }),
+      },
+    );
+    expect(resolveResp.status).toBe(200);
+    const finalView = (await resolveResp.json()) as {
+      active_phase: string;
+      messages: Array<{ role: string; html: string; text: string }>;
+      workspace: { patches: Array<{ name: string; diff: string }> };
+      storage: { openRecords: number };
+    };
+
+    expect(finalView.active_phase).toBe("idle");
+    expect(finalView.workspace.patches).toHaveLength(1);
+    expect(finalView.workspace.patches[0].name).toBe("fix-sum.patch");
+    const lastMsg = finalView.messages[finalView.messages.length - 1];
+    expect(lastMsg.role).toBe("assistant");
+    expect(lastMsg.html).toContain("<h2>Fixed</h2>");
+    expect(lastMsg.html).toContain("<code>src/calc.blood</code>");
+
+    // Direct Blood file reader & revert routes work cleanly.
+    const fileResp = await SELF.fetch(
+      `https://example.com/api/threads/${threadId}/file?path=src/calc.blood`,
+    );
+    const fileData = (await fileResp.json()) as { content: string; modified: boolean };
+    expect(fileData.modified).toBe(true);
+    expect(fileData.content).toContain("a + b");
+  });
+
+  it("sleeps across DO alarm boundary on deferred sleep_timer and resumes durably", async () => {
+    const threadId = "coding-alarm-1";
+    const stub = typedEnv.AGENTS.get(typedEnv.AGENTS.idFromName(threadId));
+    await stub.scriptModel([
+      { kind: "tools", calls: [{ id: "ts1", name: "tool_search", arguments: { query: "sleep_timer" } }] },
+      { kind: "tools", calls: [{ id: "sl1", name: "sleep_timer", arguments: { seconds: 5 } }] },
+      { kind: "text", text: "Resumed cleanly from DO alarm." },
+    ]);
+
+    const submitted = await stub.submit({
+      conversation: threadId,
+      key: "k-sleep",
+      input: "Sleep 5 seconds then report",
+    });
+    await stub.waitIdle();
+
+    const mid = (await stub.threadView(threadId)) as { active_phase: string; wake: { at: number | null } };
+    expect(mid.active_phase).toBe("sleeping");
+    expect(mid.wake.at).not.toBeNull();
+
+    await stub.advance(6_000);
+    await runDurableObjectAlarm(stub);
+    await stub.waitIdle();
+
+    const after = (await stub.threadView(threadId)) as {
+      active_phase: string;
+      messages: Array<{ role: string; text: string }>;
+    };
+    expect(after.active_phase).toBe("idle");
+    expect(after.messages[after.messages.length - 1].text).toBe("Resumed cleanly from DO alarm.");
+    expect(submitted.id).toBeTruthy();
+  });
+});
