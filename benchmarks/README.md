@@ -1,5 +1,7 @@
 # agent-rs and agent-blood latency
 
+**[See the optimized engine results](optimized.md)** for a three-way comparison with the original port and Rust. The figures below describe the first Blood implementation before optimization.
+
 On this Mac, Rust completed all six in-memory workloads faster. For four sequential tool rounds on a new conversation, the median was 20.62 µs in Rust and 235.42 µs in Blood. The extra 215 µs is engine overhead with immediate replies. A remote model or tool would add its own latency.
 
 SQLite changed the result. Blood took 34% less time on a new conversation with four tool rounds. Its median advantage dwindled as prior input grew, and Rust led at every size tested from 24 KiB up. The crossover between 16 and 24 KiB is specific to this workload and machine. History shape also mattered. With the same 4 KiB of previous input spread across 32 runs, Blood went from 20% faster to 29% slower relative to Rust. The split history also contains 31 more replies and their metadata.
