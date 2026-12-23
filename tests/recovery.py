@@ -1,6 +1,7 @@
 """Exercise the shipped Blood binary across real process and database boundaries."""
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,20 @@ def main(exe, db):
     print("Passed SQLite process recovery and reconciliation")
 
 
+def refuses_another_format(exe, db):
+    sql = sqlite3.connect(db)
+    sql.execute("CREATE TABLE agent_records(collection TEXT, id TEXT, bucket TEXT, revision INTEGER, body TEXT)")
+    sql.commit()
+    sql.close()
+    before = db.read_bytes()
+    result = subprocess.run([exe, db], capture_output=True, timeout=10, text=True)
+    assert result.returncode != 0, result
+    assert "another version of Dracula wrote this database" in result.stdout + result.stderr, result
+    assert db.read_bytes() == before
+    print("Passed refusal of a database in another format")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
         main(sys.argv[1], Path(root) / "agent.sqlite")
+        refuses_another_format(sys.argv[1], Path(root) / "older.sqlite")

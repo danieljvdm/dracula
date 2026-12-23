@@ -8,7 +8,7 @@ From the repository root, use `make -C lab all`. The build uses `../bloodw` (Blo
 
 ## Implementation status
 
-The [working engine](../docs/tool-arguments.md) now uses validated raw tool arguments, borrowed requests, per-drive size caching, linear budget and dispatch tokens, and inline local execution. See [the matched measurements](../benchmarks/borrowed.md). The journal, typed receipt service, schema derive and finite model below remain experimental. The working engine still owns a binding per run and writes versioned JSON checkpoints.
+The [working engine](../docs/tool-arguments.md) now uses validated raw tool arguments, borrowed requests, per-drive size caching, linear budget and dispatch tokens, and inline local execution. See [the matched measurements](../benchmarks/borrowed.md). The journal, typed receipt service, schema derive and finite model below remain experimental. The working engine also appends history to a log shared by the conversation and keeps its rewritten head small, both as JSON. It still owns a binding per run and records no transition events.
 
 ## What a run owns
 
@@ -93,4 +93,4 @@ For these fixtures the byte path was **2.25× faster** and the packed round trip
 
 1. Introduce a validated payload type behind the current tool and provider APIs. Compare exact rendered requests, invalid inputs, allocation counts and the existing matched workloads.
 2. Move context selection and tool dispatch to borrowed inputs. Extend schema coverage and keep the dynamic path for runtime-discovered tools. Enforce deadlines where real transports block.
-3. Add a journal adapter with multi-call replay, host fencing and upgrade tests for v1 and v2. Compare completed runs, p95, WAL growth and reopen behavior under equal durability settings. Keep the current store available until migration and rollback have both been exercised.
+3. Add a journal adapter with multi-call replay, host fencing and upgrade tests for the [current format](../PORT.md#operational-boundaries). Compare completed runs, p95, WAL growth and reopen behavior under equal durability settings. Keep the current store available until migration and rollback have both been exercised.

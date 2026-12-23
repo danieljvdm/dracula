@@ -13,4 +13,4 @@ let input = agent.decode_args<Add>(call.arguments)?
 - `Model` and `Tools` layers may implement `fn is_local() -> bool { true }` when **every** operation, including authorization and cleanup, is synchronous, bounded and free of I/O. This skips the timer task and still rejects late results on return. Leave the default for blocking or cancellable handlers.
 - `agent.openai.body_into(api, request, mut buffer)?` writes a request into reusable `std.bytes.Bytes`. The string-returning `body` remains available.
 
-These changes affect Blood source. Saved tool arguments remain ordinary JSON values in both supported checkpoint versions. Run `python3 tests/upgrade.py` from the repository root to check approvals in both directions between the previous version and the current Git commit.
+These changes affect Blood source. Saved tool arguments remain ordinary JSON values.

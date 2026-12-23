@@ -126,14 +126,14 @@ test "batch validation before side effects and run-wide call IDs" {
 }
 
 priv layer Store.LoseOutcome: Store needs { Store } {
-    fn commit(writes: Vec<Write>) fails { Error } {
-        for w in writes {
-            let s = restore(w.record)?
-            for op in s.operations {
+    fn commit(t: Transaction) fails { Error } {
+        for w in t.writes {
+            if w.record.collection != "runs" { continue }
+            for op in read_checkpoint(w.record)?.operations {
                 if op.status is .Complete(_) { fail .Storage("lost outcome") }
             }
         }
-        Store.commit(writes)?
+        Store.commit(t)?
     }
     ..
 }
@@ -198,24 +198,24 @@ test "unknown outcomes can still be reconciled after cancellation" {
     }
 }
 
-test "pending keeps runs with work left and drops done ones" {
+test "scan keeps runs with work left and drops done ones" {
     let a = Agent { id: "a", tools: [spec("lost")] }
     let turns: Vec<ModelResponse> = [batch([call("1", "lost")]), answer("done")]
     provide { Store.Memory, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         provide { Model.Scripted(move turns) } {
             let id = a.submit("c", "1", .Null, .None)?
-            assert Store.pending("runs")?.len() == 1
+            assert Store.scan("runs", .None)?.len() == 1
             assert a.drive(id)?.operations[0].status is .Unknown(_)
             cancel(id)?
             // Settled, but its lost outcome still blocks the conversation.
-            assert status(id)?.is_terminal() && Store.pending("runs")?.len() == 1
+            assert status(id)?.is_terminal() && Store.scan("runs", .None)?.len() == 1
             assert due(0)?.is_empty()
             let schedule = IntervalAutomation { conversation_id: "c", input: .Null, first_at_ms: 1, interval_ms: 1 }
             let _ = a.create_automation("tick", schedule)?
             let h = Host.start([a.clone()])?
             assert h.fire_automations(1, .{})?.occurrences[0].outcome is .SkippedOverlap
             resolve(id, "1", .Reconcile(.{ call_id: "1", value: .Null }))?
-            assert Store.pending("runs")?.is_empty()
+            assert Store.scan("runs", .None)?.is_empty()
             // The next run still sees the done run's history and request key.
             assert a.submit("c", "1", .Null, .None)? == id
             assert (try a.submit("c", "1", .Bool(true), .None)) is .Err(.Conflict)
@@ -322,14 +322,14 @@ test "child waits within the parent fence and returns unused budget" {
 }
 
 priv layer Store.RefuseIntent: Store needs { Store } {
-    fn commit(writes: Vec<Write>) fails { Error } {
-        for w in writes {
-            let s = restore(w.record)?
-            for op in s.operations {
+    fn commit(t: Transaction) fails { Error } {
+        for w in t.writes {
+            if w.record.collection != "runs" { continue }
+            for op in read_checkpoint(w.record)?.operations {
                 if op.status is .Dispatched { fail .Storage("refused tool intent") }
             }
         }
-        Store.commit(writes)?
+        Store.commit(t)?
     }
     ..
 }
@@ -413,6 +413,88 @@ test "a cancelled parent releases the child reservation and never resumes it" {
         assert done.child_usage.model_calls == 1 && done.usage.model_calls == 2
         assert done.children[0].state.phase is .Settled(.Cancelled)
         assert (try resolve_child(id, s.children[0].state.id, "question", .Input(.Null))) is .Err(.NotWaiting)
+    }
+}
+
+/// Every agent calls one tool per turn. The planner's first call goes to its worker.
+priv layer Model.Rounds(count: u64): Model {
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> {
+        if q.turn > count { return [.Response(answer("done"))] }
+        let name = if q.turn == 1 && q.binding.id == "planner" { "delegate" } else { "read" }
+        [.Response(batch([call("call-${q.turn}", name)]))]
+    }
+    fn cleanup(_id: str) {}
+}
+
+priv layer Tools.Large: Tools {
+    fn validate(_call: ToolCall) {}
+    fn authorize(_ctx: ToolContext) -> bool { true }
+    fn execute(_ctx: ToolContext) -> ToolOutput { .Complete(.Str(std.text.repeat("x", 4096))) }
+    fn cleanup(_ctx: ToolContext) {}
+}
+
+priv layer Store.SmallCheckpoints: Store needs { Store } {
+    fn commit(t: Transaction) fails { Error } {
+        for w in t.writes {
+            if w.record.collection == "runs" && w.record.data.len() > 8192 { fail .Storage("large checkpoint") }
+        }
+        Store.commit(t)?
+    }
+    ..
+}
+
+priv fn planner() -> Agent fails { Error } {
+    let worker = Agent { id: "worker", tools: [spec("read")], limits: .{
+        max_model_calls: 13, max_tool_calls: 12, max_tokens: 5000, active_budget_ms: 90000
+    } }
+    let a = Agent { id: "planner", tools: [spec("read")] }
+    a.delegate("delegate", "ask a worker", worker, false)?
+    a
+}
+
+test "checkpoints stay small while parent and child histories grow" {
+    provide { Store.Memory, Model.Rounds(12), Tools.Large, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let a = planner()?
+        let id = a.submit("c", "1", .Null, .None)?
+        let s = provide { Store.SmallCheckpoints } { a.drive(id)? }
+        assert s.output()? == std.json.Value.Str("done")
+        assert s.history.len() == 14 && s.children[0].state.history.len() == 14
+        assert status(id)? == s
+        // The child's entries stay out of the conversation, and the next run starts after it.
+        assert history("c")? == s.history
+        let next = status(a.submit("c", "2", .Null, .None)?)?
+        assert next.prior_context == s.history && next.history.len() == 1
+    }
+}
+
+priv layer Store.LoseChildOutcome: Store needs { Store } {
+    fn commit(t: Transaction) fails { Error } {
+        for w in t.writes {
+            if w.record.collection != "runs" { continue }
+            for c in read_checkpoint(w.record)?.children {
+                for op in c.run.operations { if op.status is .Complete(_) { fail .Storage("lost outcome") } }
+            }
+        }
+        Store.commit(t)?
+    }
+    ..
+}
+
+test "a child's lost outcome is due, uncertain and reconciled from the parent's checkpoint" {
+    provide { Store.Memory, Model.Rounds(1), Tools.Large, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let a = planner()?
+        let id = a.submit("c", "1", .Null, .None)?
+        provide { Store.LoseChildOutcome } { assert (try a.drive(id)) is .Err(.Storage(_)) }
+        assert due(0)? == [id.clone()]
+        let s = a.drive(id)?
+        assert status(id)? == s
+        let child = s.children[0].state.clone()
+        assert child.operations[0].status is .Unknown(_) && child.usage.tool_calls == 1
+        assert due(now_ms())?.is_empty()
+        resolve_child(id, child.id, "call-1", .Reconcile(.{ call_id: "call-1", value: .Null }))?
+        let done = a.drive(id)?
+        assert done.output()? == std.json.Value.Str("done")
+        assert done.children[0].state.usage.tool_calls == 1 && done.children[0].state.history.len() == 3
     }
 }
 

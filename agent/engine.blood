@@ -12,7 +12,7 @@ priv fn checkpoint(mut s: RunState, journal: Journal) needs { Store, Progress } 
         advance_revision(mut s)?
     } else if s.parent is .Some(parent) {
         let p = parent.clone()
-        child_checkpoint(mut s, p)?
+        persist_child(mut s, p)?
     } else { persist(mut s)? }
     Progress.emit(s.id, .Committed(s.revision))
     if s.is_terminal() { Progress.emit(s.id, .Settled) }

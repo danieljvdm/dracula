@@ -91,23 +91,6 @@ priv fn finish_child(mut root: RunState, index: u64, c: AttachedChild) fails { E
     root.operations[index].status = .Complete(.{ call_id: c.call_id.clone(), value, is_error: failed })
 }
 
-// Child intent commits are fenced by the parent's generation and current child revision.
-// The caller reloads the advanced root before recording the child's outcome.
-priv fn child_checkpoint(mut child: RunState, parent: ParentRun) needs { Store } fails { Error } {
-    let root = status(parent.run_id)?
-    if root.generation != child.generation || !(root.phase is .Tools) { fail .Stale }
-    for i in 0..root.children.len() {
-        let previous = root.children[i]
-        if previous.state.id != child.id { continue }
-        if previous.state.revision != child.revision || previous.call_id != parent.call_id { fail .Stale }
-        child.revision += 1
-        root.children[i].state = child.clone()
-        persist(mut root)?
-        return
-    }
-    fail .Stale
-}
-
 priv fn advance_child(mut root: RunState, index: u64, id: str, journal: Journal) needs { Runtime, Store } fails { Error } {
     for i in 0..root.children.len() {
         if root.children[i].state.id != id { continue }
@@ -120,8 +103,8 @@ priv fn advance_child(mut root: RunState, index: u64, id: str, journal: Journal)
             if journal is .Local {
                 advance_revision(mut root)?
             } else {
-                let updated = status(root.id)?
-                if updated.generation != root.generation || updated.revision != root.revision + 1 { fail .Stale }
+                let updated = Store.read("runs", root.id)?
+                if read_checkpoint(updated)?.generation != root.generation || updated.revision != root.revision + 1 { fail .Stale }
                 root.revision = updated.revision
             }
         }

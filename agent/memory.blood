@@ -47,7 +47,7 @@ pub fn upsert_source(conversation: str, source: Source) -> u64 needs { Store } f
         .Err(e) => fail e.clone()
     }
     let revision = (expected ?? 0) + 1
-    Store.commit([.{ expected, record: .{ collection: "sources", id, group: conversation.clone(), revision, data } }])?
+    Store.commit(.{ writes: [.{ expected, record: .{ collection: "sources", id, group: conversation.clone(), revision, data } }] })?
     revision
 }
 
