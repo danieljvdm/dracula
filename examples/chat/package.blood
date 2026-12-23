@@ -1,0 +1,4 @@
+Package {
+    name: "http_examples"
+    deps: [Dep { name: "agent" }, Dep { name: "agent_http", allow_ffi: true }]
+}

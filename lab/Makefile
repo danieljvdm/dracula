@@ -18,5 +18,6 @@ test:
 bench:
 	mkdir -p build
 	$(BLOOD) build trial.main --release --opt 3 -o build/components
+	python3 ../tests/linkage.py build/components
 	build/components > build/components.json
 	python3 bench.py

@@ -1,1 +1,3 @@
-Workspace { members: ["agent", "native", "examples"] }
+Workspace {
+    members: ["agent", "native/*", "examples", "examples/*"]
+}

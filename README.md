@@ -78,7 +78,7 @@ pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad } {
 
 ## Survive a restart
 
-Swap the in-memory conversation for SQLite, and the approval can arrive hours later.
+Add `agent_native.SqliteDriver` to the outer `provide` block and swap the in-memory conversation for SQLite. The approval can arrive hours later.
 
 ```rust
 provide { agent_native.Sqlite("support.sqlite") } {
@@ -125,12 +125,23 @@ test "refunds wait for a person" {
 
 ## Add it to your project
 
-Put `agent/` in your workspace, plus `native/` for SQLite and HTTP.
+Put `agent/` in your workspace. Add only the adapters your application uses.
+
+| Workspace member | Package | Provides |
+| --- | --- | --- |
+| `native/http` | `agent_http` | OpenAI, llama.cpp and Google Calendar via libcurl |
+| `native/sqlite` | `agent_sqlite` | Durable storage via SQLite |
+
+If you're upgrading, replace the `native` workspace member and `agent_native` dependency with the entries above. Calls to `agent_native.*` stay the same. An app using both adapters declares both dependencies in `package.blood`.
 
 ```rust
 Package {
     name: "my_app"
-    deps: [Dep { name: "agent" }, Dep { name: "agent_native", allow_ffi: true }]
+    deps: [
+        Dep { name: "agent" }
+        Dep { name: "agent_http", allow_ffi: true }
+        Dep { name: "agent_sqlite", allow_ffi: true }
+    ]
 }
 ```
 
@@ -138,7 +149,7 @@ Package {
 
 Dracula is experimental, and Blood is pre-alpha. Live model providers haven't been tested, and saved runs are stored in plain text.
 
-- **Requirements:** Clang, Make, Python 3, SQLite and libcurl headers, on Apple Silicon or Linux. `make demo` fetches Blood for you.
+- **Requirements:** Clang and Make on Apple Silicon or Linux. `make demo` fetches Blood and runs the calculator. The full test suite also needs Python 3, SQLite and libcurl development headers, and `otool` on macOS or `readelf` on Linux.
 - **Coming from [agent-rs](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820)?** The API and database format differ. See the [port notes](PORT.md).
 - **Upgrading?** Back up your database and check [storage compatibility](PORT.md#operational-boundaries).
 - **Writing tools or adapters?** Read [tool arguments and borrowed requests](docs/tool-arguments.md).

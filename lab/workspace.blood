@@ -1,1 +1,1 @@
-Workspace { members: ["core", "sqlite", "checks", "cli"] }
+Workspace { members: ["core", "sqlite", "checks", "cli", "process"] }

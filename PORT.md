@@ -7,13 +7,13 @@ The reference is [agent-rs at 227bda9](https://github.com/danieljvdm/agent-rs/tr
 | Rust contract | Blood implementation and evidence |
 | --- | --- |
 | Agent, conversation and run control | [Engine](agent/engine.blood), [state](agent/state.blood) and [tests](agent/engine_tests.blood) cover waits, approvals, denial, budgets, expiry, cancellation, steering, duplicate IDs and typed tools. |
-| Commit and recovery | [Store](agent/store.blood), [SQLite](native/sqlite.blood) and [process test](tests/recovery.py) cover idempotent acceptance, revision checks, rollback, exclusive ownership, dispatch intent, retry policy and reconciliation. |
+| Commit and recovery | [Store](agent/store.blood), [SQLite](native/sqlite/sqlite.blood) and [process test](tests/recovery.py) cover idempotent acceptance, revision checks, rollback, exclusive ownership, dispatch intent, retry policy and reconciliation. |
 | Host and recurring work | [Host](agent/host.blood) and [interval scheduling](agent/automation.blood) handle due work, overlap, coalescing, capacity, revision checks, changes and tombstones. A single transaction writes the new runs, occurrences and cursors. |
 | Attached children | [Child operations](agent/children.blood) inherit expiry, reserve budget, commit inside the root, pause for resolution and return unused allocation. Only the parent is scheduled. |
 | Context and memory | [Context](agent/context.blood) and [memory](agent/memory.blood) pin current input, steering and latest exchange, compact old context, extract lead sentences and rank approved sources by cosine similarity. |
-| Model adapters | [Request encoding](agent/openai.blood), [SSE parsing](agent/stream.blood), [HTTP](native/http.blood) and [loopback fixtures](tests/providers.py) cover Chat Completions, Responses and llama.cpp. |
-| MCP | [Client](agent/mcp.blood) and [stdio test](examples/mcp_tests.blood) exercise initialization, tool selection, approval and contract verification before dispatch. |
-| Google Calendar | [Calendar adapter and fixtures](native/calendar.blood) cover scoped meeting reads, approval-gated private popups and read-only reconciliation. |
+| Model adapters | [Request encoding](agent/openai.blood), [SSE parsing](agent/stream.blood), [HTTP](native/http/http.blood) and [loopback fixtures](tests/providers.py) cover Chat Completions, Responses and llama.cpp. |
+| MCP | [Client](agent/mcp.blood) and [stdio test](examples/memory/mcp_tests.blood) exercise initialization, tool selection, approval and contract verification before dispatch. |
+| Google Calendar | [Calendar adapter and fixtures](native/http/calendar.blood) cover scoped meeting reads, approval-gated private popups and read-only reconciliation. |
 
 ## Operational boundaries
 

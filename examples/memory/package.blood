@@ -1,0 +1,4 @@
+Package {
+    name: "memory_examples"
+    deps: [Dep { name: "agent" }]
+}

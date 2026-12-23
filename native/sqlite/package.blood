@@ -1,0 +1,11 @@
+Package {
+    name: "agent_sqlite"
+    deps: [Dep { name: "agent" }]
+    ffi: Ffi {
+        symbols: [
+            "ab_open", "ab_close", "ab_prepare", "ab_read", "ab_entries", "ab_newest",
+            "ab_take", "ab_transaction", "ab_write", "ab_append"
+        ]
+        common: Link { c_sources: ["bindings.c"], libs: ["sqlite3"] }
+    }
+}

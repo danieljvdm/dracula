@@ -1,0 +1,8 @@
+Package {
+    name: "agent_http"
+    deps: [Dep { name: "agent" }]
+    ffi: Ffi {
+        symbols: ["ab_request"]
+        common: Link { c_sources: ["bindings.c"], libs: ["curl"] }
+    }
+}

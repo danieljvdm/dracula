@@ -1,0 +1,4 @@
+Package {
+    name: "process"
+    deps: [Dep { name: "kernel" }, Dep { name: "ledger", allow_ffi: true }]
+}
