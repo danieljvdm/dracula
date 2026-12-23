@@ -1,0 +1,128 @@
+namespace agent
+
+/// Wakes runs whose calls have answered. One host thread waits here for all of its runs, so a
+/// waiting run costs its saved state and not a thread.
+pub shareable service Waits {
+    /// Claim a lane for one host thread. Every ticket belongs to the lane that issued it, and a
+    /// lane's number is never used again, so an answer that outlives its drive wakes nobody.
+    fn open() -> u64 fails { Error }
+    fn close(lane: u64)
+    /// The answer to `t` is there. Any thread may say so, once per ticket.
+    fn ready(t: Ticket)
+    /// The answer to `t` will be there at `at_ns` on `Clock.now`.
+    fn ready_at(t: Ticket, at_ns: u64)
+    /// The tickets now ready in this lane, and when the next timed one will be. Never waits.
+    fn take(lane: u64) -> (Vec<Ticket>, u64)
+    /// Wait until something may be ready in this lane, but not past `until_ns`. May return early.
+    fn rest(lane: u64, until_ns: u64)
+}
+
+/// The tickets now ready in this lane. Waits for the first one, but not past `until_ns`.
+priv fn next_ready(lane: u64, until_ns: u64) -> Vec<Ticket> needs { Waits, std.sys.Clock } {
+    loop {
+        let (found, wake) = Waits.take(lane)
+        if !found.is_empty() || std.sys.Clock.now() >= until_ns { return found }
+        Waits.rest(lane, std.num.min(wake, until_ns))
+    }
+}
+
+/// Orders the earliest time first in a heap that pops its greatest element.
+@derive(Copy, Eq, Ord)
+priv struct Due { rank: u64, slot: u64, serial: u64 }
+
+priv fn due_time(d: Due) -> u64 { std.u64.MAX - d.rank }
+priv fn due_at(at_ns: u64, slot: u64, serial: u64) -> Due { .{ rank: std.u64.MAX - at_ns, slot, serial } }
+
+priv struct Lane {
+    /// Zero while free. Otherwise its remainder by `LANES` is the lane's place.
+    id: u64 = 0
+    ready: Vec<Ticket> = []
+    timers: std.BinaryHeap<Due> = std.BinaryHeap.new()
+}
+
+priv const LANES: u64 = 64
+
+/// Keeps every lane in memory. A program needs one, at its root.
+pub layer Waits.Queue: Waits needs { std.sys.Clock } {
+    let lanes: Mutex<Vec<Lane>> = Mutex.new(empty_lanes())
+    let bells: Vec<std.sync.Semaphore> = new_bells()
+    let opened: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    fn open() -> u64 fails { Error } {
+        let turn = opened.fetch_add(1, std.sync.Ordering.Relaxed) + 1
+        let found = lanes.with { mut all =>
+            for i in 0..all.len() { if all[i].id == 0 { all[i] = .{ id: turn * LANES + i }; return Option.Some(all[i].id) } }
+            Option<u64>.None
+        }
+        let .Some(lane) = found else { fail .Config("more than 64 threads are driving runs") }
+        lane
+    }
+    fn close(lane: u64) { lanes.with { mut all => all[lane % LANES] = .{} } }
+    fn ready(t: Ticket) {
+        let known = lanes.with { mut all =>
+            let known = all[t.lane % LANES].id == t.lane
+            if known { all[t.lane % LANES].ready.push(t) }
+            known
+        }
+        if known { bells[t.lane % LANES].release(1) }
+    }
+    fn ready_at(t: Ticket, at_ns: u64) {
+        let known = lanes.with { mut all =>
+            let known = all[t.lane % LANES].id == t.lane
+            if known { all[t.lane % LANES].timers.push(due_at(at_ns, t.slot, t.serial)) }
+            known
+        }
+        if known { bells[t.lane % LANES].release(1) }
+    }
+    fn take(lane: u64) -> (Vec<Ticket>, u64) {
+        let now = std.sys.Clock.now()
+        lanes.with { mut all => all[lane % LANES].take_ready(lane, now) }
+    }
+    fn rest(lane: u64, until_ns: u64) {
+        // Leftover permits only cause another look at the lane.
+        let left = std.num.min(std.u64.saturating_sub(until_ns, std.sys.Clock.now()), 3_600_000_000_000)
+        let _ = bells[lane % LANES].acquire_timeout(1, std.time.nanos(left))
+    }
+}
+
+priv fn empty_lanes() -> Vec<Lane> {
+    let all: Vec<Lane> = Vec.with_capacity(LANES)
+    for _ in 0..LANES { all.push(.{}) }
+    all
+}
+
+priv fn new_bells() -> Vec<std.sync.Semaphore> {
+    let all: Vec<std.sync.Semaphore> = Vec.with_capacity(LANES)
+    for _ in 0..LANES { all.push(std.sync.Semaphore.new(0)) }
+    all
+}
+
+priv fn Lane.take_ready(mut l: Lane, lane: u64, now: u64) -> (Vec<Ticket>, u64) {
+    let found = std.mem.take(mut l.ready)
+    let wake = std.u64.MAX
+    loop {
+        let .Some(d) = l.timers.peek_cloned() else { break }
+        if due_time(d) > now { wake = due_time(d); break }
+        let _ = l.timers.pop()
+        found.push(.{ lane, slot: d.slot, serial: d.serial })
+    }
+    (found, wake)
+}
+
+test "an answer that outlives its drive wakes nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Waits.Queue } {
+        let first = Waits.open()?
+        let late = Ticket { lane: first, slot: 0, serial: 1 }
+        Waits.ready(late)
+        assert Waits.take(first).0 == [late]
+        Waits.close(first)
+        let second = Waits.open()?
+        assert second != first
+        Waits.ready(late)
+        Waits.ready_at(late, 0)
+        assert Waits.take(second).0.is_empty()
+        let own = Ticket { lane: second, ..late }
+        Waits.ready(own)
+        assert Waits.take(second).0 == [own]
+        Waits.close(second)
+    }
+}

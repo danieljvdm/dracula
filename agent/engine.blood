@@ -133,32 +133,67 @@ priv fn expired(s: RunState) -> bool needs { std.sys.Clock } {
     s.expires_at_ms is .Some(at) && at <= now_ms()
 }
 
-priv fn step(mut s: RunState, mut sizes: Vec<u64>) needs { Runtime, Journal } fails { Fault, StoreError } {
+/// How far a step got before the outside world is involved.
+priv linear enum Begun {
+    /// The step is over. There is nothing to call.
+    Moved
+    Model { call: ModelCall, prompt: Prompt }
+    Tools(ToolsCall)
+}
+
+priv fn step(mut s: RunState, mut sizes: Vec<u64>) -> Begun needs { Runtime, Journal } fails { Fault, StoreError } {
     if expired(s) {
         interrupt(mut s, "expired during execution")
         s.phase = .Settled(.Stopped(.Expired))
-    } else if s.phase is .Ready {
-        model_turn(mut s, mut sizes)?
-    } else if s.phase is .Tools {
-        tool_batch(mut s)?
-    } else { fail .Corrupt("unexpected phase") }
+        return .Moved
+    }
+    if s.phase is .Ready {
+        let (call, prompt) = begin_model(mut s, mut sizes)?
+        return .Model { call: move call, prompt: move prompt }
+    }
+    if s.phase is .Tools {
+        let begun = begin_tools(mut s)?
+        return match move begun {
+            .Some(call) => Begun.Tools(move call)
+            .None => .Moved
+        }
+    }
+    fail .Corrupt("unexpected phase")
 }
 
 // Return the fault for the caller to settle. A store failure leaves at once,
 // because the state in memory may be ahead of the last checkpoint.
-priv fn attempt(mut s: RunState, mut sizes: Vec<u64>) -> Option<Fault> needs { Runtime, Journal } fails { StoreError } {
+priv fn begin(mut s: RunState, mut sizes: Vec<u64>) -> Result<Begun, Fault> needs { Runtime, Journal } fails { StoreError } {
     try {
-        step(mut s, mut sizes)?
-        .None
+        let begun = step(mut s, mut sizes)?
+        Result.Ok(move begun)
     } catch {
-        Fault.Config(message) => .Some(.Config(message))
-        Fault.Input(message) => .Some(.Input(message))
-        Fault.Provider(message) => .Some(.Provider(message))
-        Fault.ModelOutput(message) => .Some(.ModelOutput(message))
-        Fault.Tool(message) => .Some(.Tool(message))
-        Fault.Unauthorized => .Some(.Unauthorized)
-        Fault.Stopped(reason) => .Some(.Stopped(reason))
+        Fault.Config(message) => .Err(.Config(message))
+        Fault.Input(message) => .Err(.Input(message))
+        Fault.Provider(message) => .Err(.Provider(message))
+        Fault.ModelOutput(message) => .Err(.ModelOutput(message))
+        Fault.Tool(message) => .Err(.Tool(message))
+        Fault.Unauthorized => .Err(.Unauthorized)
+        Fault.Stopped(reason) => .Err(.Stopped(reason))
         _ => ?
+    }
+}
+
+/// One whole step, waiting on the calling thread for anything outside.
+priv fn attempt(mut s: RunState, mut sizes: Vec<u64>) -> Option<Fault> needs { Runtime, Journal } fails { StoreError } {
+    let begun = begin(mut s, mut sizes)?
+    match move begun {
+        .Err(fault) => .Some(fault)
+        .Ok(.Moved) => .None
+        .Ok(.Model { call, prompt }) => {
+            let answer = ask_model(mut s, call, move prompt)
+            (try end_model(mut s, move call, move answer)).err()
+        }
+        .Ok(.Tools(call)) => {
+            let statuses = dispatch_jobs(s, call)
+            end_tools(mut s, move call, move statuses)
+            .None
+        }
     }
 }
 
@@ -183,15 +218,47 @@ pub fn Agent.drive(a: Agent, id: str) -> RunState needs { Store, Runtime } fails
     s
 }
 
+/// `drive` for many stored runs at once, on the calling thread. See `resume_all` for how they wait.
+/// A run whose checkpoint failed is reported in its place, and the others go on.
+pub fn Agent.drive_all(a: Agent, ids: Vec<str>) -> Vec<Result<RunState, StoreError>>
+    needs { Store, Runtime, Waits } fails { Error, StoreError } {
+    let runs: Vec<Conversation> = Vec.with_capacity(ids.len())
+    for i in 0..ids.len() {
+        for j in 0..i { if ids[j] == ids[i] { fail Error.Conflict } }
+        let s = provide { StoreReader.FromStore } { status(ids[i])? }
+        if s.binding != a { fail Error.Incompatible }
+        runs.push(.{ id: s.conversation_id.clone(), last_run: .Some(s) })
+    }
+    let lane = Waits.open()?
+    let landed = provide { Journal.Durable } { drive_lane(mut runs, lane) }
+    Waits.close(lane)
+    let out: Vec<Result<RunState, StoreError>> = Vec.with_capacity(runs.len())
+    for flight in move landed {
+        let error = flight_error(move flight)
+        let s = std.mem.replace(mut runs[out.len()].last_run, .None)
+        out.push(match move error {
+            .Some(e) => .Err(e)
+            .None => match move s { .Some(run) => .Ok(run), .None => .Err(.Corrupt("run did not return")) }
+        })
+    }
+    out
+}
+
 priv fn drive_durable(mut s: RunState) needs { Store, Runtime } fails { StoreError } {
     provide { Journal.Durable } { advance(mut s)? }
 }
 
-priv fn advance(mut s: RunState) needs { Runtime, Journal } fails { StoreError } {
-    if s.is_terminal() || (!s.is_runnable(now_ms()) && !s.needs_recovery()) { return }
+/// Fence earlier owners and settle what they left behind. False when there is nothing to do.
+priv fn claim(mut s: RunState) -> bool needs { Journal, Progress, std.sys.Clock } fails { StoreError } {
+    if s.is_terminal() || (!s.is_runnable(now_ms()) && !s.needs_recovery()) { return false }
     recover(mut s)?
     s.generation += 1
     checkpoint(mut s)?
+    true
+}
+
+priv fn advance(mut s: RunState) needs { Runtime, Journal } fails { StoreError } {
+    if !claim(mut s)? { return }
     // Prior context and history are append-only during a single drive.
     // Never reuse lengths after returning a publicly mutable RunState.
     let sizes: Vec<u64> = []
@@ -218,20 +285,26 @@ pub fn Conversation.resolve(mut c: Conversation, id: str, r: Resolution) fails {
     c.last_run = .Some(next)
 }
 
+priv fn check_resumable(a: Agent, c: Conversation) fails { Error, StoreError } {
+    let .Some(run) = c.last_run else { fail Error.NotFound }
+    if run.conversation_id != c.id || run.binding != a { fail .Incompatible }
+    validate_root(run)?
+}
+
+priv fn publish(mut c: Conversation) {
+    let .Some(s) = c.last_run else { return }
+    for i in c.published..s.history.len() { c.history.push(s.history[i].clone()) }
+    c.published = s.history.len()
+}
+
 pub fn Agent.resume(a: Agent, mut c: Conversation) -> std.json.Value needs { Runtime } fails { Error, StoreError } {
-    if c.last_run is .Some(run) {
-        if run.conversation_id != c.id || run.binding != a { fail .Incompatible }
-        validate_root(run)?
-    }
+    check_resumable(a, c)?
     let .Some(s) = std.mem.replace(mut c.last_run, .None) else { fail Error.NotFound }
     let advanced = provide { Journal.Local } { try advance(mut s) }
-    if advanced.is_ok() {
-        for i in c.published..s.history.len() { c.history.push(s.history[i].clone()) }
-        c.published = s.history.len()
-    }
     let output = try s.output()
     // Retain waits and failed outcomes just as we do for completed runs.
     c.last_run = .Some(s)
+    if advanced.is_ok() { publish(mut c) }
     if advanced is .Err(e) { fail e.clone() }
     match move output {
         .Ok(v) => v
@@ -239,15 +312,33 @@ pub fn Agent.resume(a: Agent, mut c: Conversation) -> std.json.Value needs { Run
     }
 }
 
+/// Drive every conversation that can advance, together, on the calling thread. A call whose
+/// layer defers holds no thread while it waits. One that can only block holds its own.
+/// Returns when each run has settled or needs an outside answer, as `resume` does for one run.
+/// A run whose checkpoint failed reports why in its place.
+pub fn Agent.resume_all(a: Agent, mut conversations: Vec<Conversation>)
+    -> Vec<Option<StoreError>> needs { Runtime, Waits } fails { Error, StoreError } {
+    for c in conversations { check_resumable(a, c)? }
+    let lane = Waits.open()?
+    let errors = provide { Journal.Local } { fly_together(mut conversations, lane) }
+    Waits.close(lane)
+    errors
+}
+
 pub fn Agent.run(a: Agent, mut c: Conversation, input: std.json.Value)
     -> std.json.Value needs { Runtime } fails { Error, StoreError } {
+    a.accept(mut c, input)?
+    a.resume(mut c)?
+}
+
+/// Record the next input of a conversation without driving it, for `resume_all`.
+pub fn Agent.accept(a: Agent, mut c: Conversation, input: std.json.Value) needs { std.sys.Random } fails { Error, StoreError } {
     if c.last_run is .Some(prior) && prior.conversation_id != c.id { fail .Incompatible }
     if c.last_run is .Some(previous) && (!previous.is_terminal() || previous.has_uncertainty()) { fail .Busy }
     let id = new_id()?
     let s = a.new_run(id, c.id, id, input, c.history, .None)?
     c.last_run = .Some(s)
     c.published = 0
-    a.resume(mut c)?
 }
 
 pub fn Agent.run_typed<I: std.Json, O: std.Json>(a: Agent, mut c: Conversation, input: I)

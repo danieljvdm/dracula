@@ -26,4 +26,10 @@ pub enum HttpError {
 /// implements nothing: `agent_native.Curl`, another host or a test provides it.
 pub shareable service HttpClient {
     fn send(request: HttpRequest) -> Vec<u8> fails { HttpError }
+    /// Whether `start` works, so that an adapter can defer.
+    fn can_start() -> bool { false }
+    /// Begin a request and return at once. `Waits.ready(ticket)` follows when it is over.
+    fn start(_request: HttpRequest, _ticket: Ticket) fails { HttpError } { fail .Invalid("this client can only wait") }
+    /// The reply to a started request, without waiting. One that is not over is given up.
+    fn finish(_ticket: Ticket) -> Vec<u8> fails { HttpError } { fail .Incomplete }
 }

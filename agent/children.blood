@@ -97,25 +97,39 @@ priv fn finish_child(mut root: RunState, index: u64, c: AttachedChild) fails { S
     root.operations[index].status = .Complete(.{ call_id: c.call_id.clone(), value, is_error: failed })
 }
 
-priv fn advance_child(mut root: RunState, index: u64, id: str) needs { Runtime, Journal } fails { StoreError } {
-    for i in 0..root.children.len() {
-        if root.children[i].state.id != id { continue }
-        let child = root.children[i].state.clone()
+/// A child's turn: the operation that attached it, its place in the parent and its last saved revision.
+@derive(Copy)
+priv struct ChildTurn { index: u64, at: u64, before: u64 }
+
+priv fn enter_child(root: RunState, index: u64, id: str) -> (ChildTurn, RunState) fails { StoreError } {
+    for at in 0..root.children.len() {
+        if root.children[at].state.id != id { continue }
+        let child = root.children[at].state.clone()
         let before = child.revision
         child.generation = root.generation
-        let sizes: Vec<u64> = []
-        let fault = attempt(mut child, mut sizes)?
-        if child.revision != before { Journal.include_child(mut root)? }
-        if fault is .Some(f) { settle(mut child, f) }
-        child.revision += 1
-        root.children[i].state = child.clone()
-        if child.is_terminal() {
-            let attached = root.children[i].clone()
-            finish_child(mut root, index, attached)?
-        }
-        return
+        return (.{ index, at, before }, child)
     }
     fail .Corrupt("missing child")
+}
+
+priv fn leave_child(mut root: RunState, turn: ChildTurn, move child: RunState, fault: Option<Fault>)
+    needs { Journal } fails { StoreError } {
+    if child.revision != turn.before { Journal.include_child(mut root)? }
+    if fault is .Some(f) { settle(mut child, f) }
+    child.revision += 1
+    let done = child.is_terminal()
+    root.children[turn.at].state = move child
+    if done {
+        let attached = root.children[turn.at].clone()
+        finish_child(mut root, turn.index, attached)?
+    }
+}
+
+priv fn advance_child(mut root: RunState, index: u64, id: str) needs { Runtime, Journal } fails { StoreError } {
+    let (turn, child) = enter_child(root, index, id)?
+    let sizes: Vec<u64> = []
+    let fault = attempt(mut child, mut sizes)?
+    leave_child(mut root, turn, move child, fault)?
 }
 
 pub fn RunState.resolve_child(mut s: RunState, child_id: str, call_id: str, r: Resolution) fails { Error } {
