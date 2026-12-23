@@ -1,6 +1,6 @@
-# agent-blood
+# Dracula
 
-A resumable agent engine for [Blood](https://blood-lang.org/). An agent calls a model, validates whole batches of tool calls, waits for people or deadlines, and can resume from a SQLite checkpoint. The engine, protocol parsers, tool contracts, scheduler and recovery rules are Blood code.
+Dracula is a resumable agent engine for [Blood](https://blood-lang.org/). An agent calls a model, validates whole batches of tool calls, waits for people or deadlines, and can resume from a SQLite checkpoint. The engine, protocol parsers, tool contracts, scheduler and recovery rules are Blood code.
 
 This is a port of the [agent-rs 0.3.0 library](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820). It has its own API and database format. See [port coverage](PORT.md) before migrating a workflow.
 

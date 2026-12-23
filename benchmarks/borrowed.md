@@ -85,7 +85,7 @@ The December 22, 2026 run used an Apple M3 Ultra, macOS 27.2.1 arm64, Blood 0.0.
 
 The snapshots were Blood `ea829f5` and `92665b6` and agent-rs `227bda9`. Each Blood snapshot compiled its own [matched driver](matched.blood). The newer driver uses the typed argument API and declares its echo tool local. Workloads, sample boundaries and completion checks were unchanged. [The harness](compare.py) rotates the first case and runs each case twice in each of six engine orders. P95 uses nearest rank. See [timing boundaries](README.md#method) and [the first optimization pass](optimized.md).
 
-Run these commands in agent-blood with a sibling agent-rs checkout and an unused output directory. The scripts build from Git commits. Raw timings, build metadata and WAL diagnostics stay under `build/`.
+Run these commands in Dracula with a sibling agent-rs checkout and an unused output directory. The scripts build from Git commits. Raw timings, build metadata and WAL diagnostics stay under `build/`.
 
 ```sh
 python3 benchmarks/compare.py --before ea829f5 --out build/matched

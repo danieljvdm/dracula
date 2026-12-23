@@ -1,4 +1,4 @@
-// Copied to examples/matched.blood in an isolated agent-blood snapshot.
+// Copied to examples/matched.blood in an isolated Dracula snapshot.
 namespace examples.matched
 
 @derive(Copy, std.Json)

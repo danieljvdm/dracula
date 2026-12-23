@@ -65,7 +65,7 @@ priv fn required(item: std.json.Value, name: str) -> std.json.Value fails { agen
 }
 
 priv fn catalog(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cap: u64) -> Catalog fails { agent.Error } {
-    send(mut child, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"agent-blood","version":"0.1.0"}}}"#)?
+    send(mut child, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"dracula","version":"0.1.0"}}}"#)?
     let init = required(read(mut child, mut buf, 1, cap)?, "result")?
     let protocol = required(init, "protocolVersion")?
     if !(protocol is .Str("2024-11-05") | .Str("2025-03-26") | .Str("2025-06-18") | .Str("2025-11-25")) {
