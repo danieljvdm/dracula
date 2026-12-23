@@ -1,0 +1,43 @@
+{
+  "name": "@dracula/cloudflare",
+  "version": "0.1.0",
+  "description": "Cloudflare Durable Objects SDK for Dracula (Blood wasm32 + JSPI durable agent engine)",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./codemode": {
+      "types": "./src/codemode.ts",
+      "default": "./src/codemode.ts"
+    },
+    "./shim": {
+      "types": "./src/shim.ts",
+      "default": "./src/shim.ts"
+    },
+    "./wasm-loader": {
+      "types": "./src/wasm-loader-worker.ts",
+      "workerd": "./src/wasm-loader-worker.ts",
+      "node": "./src/wasm-loader-node.ts",
+      "default": "./src/wasm-loader-worker.ts"
+    },
+    "./wasm": "./src/dracula.wasm"
+  },
+  "files": [
+    "src"
+  ],
+  "peerDependencies": {
+    "@earendil-works/chord": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-codemode": "*",
+    "@earendil-works/pi-schema": "*",
+    "agents": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-codemode": {
+      "optional": true
+    }
+  }
+}
