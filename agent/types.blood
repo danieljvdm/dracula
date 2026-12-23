@@ -157,7 +157,6 @@ pub enum Phase { Ready, ModelInFlight, Tools, Settled(Settlement) }
 
 @derive(std.Json, Eq)
 pub struct RunState {
-    pub version: u64 = 1
     pub id: str
     pub conversation_id: str
     pub key: str
@@ -176,7 +175,13 @@ pub struct RunState {
     pub parent: Option<ParentRun> = .None
     pub children: Vec<AttachedChild> = []
     pub child_usage: Usage = .{}
+    priv stored: Stored = .{}
 }
+
+/// What the store already holds of a run: the span of its stream that came
+/// before it, and how many of its own entries follow.
+@derive(Copy, std.Json, Eq)
+priv struct Stored { context: Span = .{}, entries: u64 = 0 }
 
 pub fn RunState.is_terminal(s: RunState) -> bool { s.phase is .Settled(_) }
 

@@ -85,7 +85,7 @@ pub fn Agent.create_automation(a: Agent, id: str, schedule: IntervalAutomation) 
         .Err(e) => fail e.clone()
     }
     let item = Automation { id: id.clone(), binding: a.clone(), schedule: schedule.clone(), next_at_ms: schedule.first_at_ms }
-    Store.commit([schedule_write(item, .None)])?
+    Store.commit(.{ writes: [schedule_write(item, .None)] })?
     item
 }
 
@@ -112,16 +112,17 @@ pub fn change_automation(id: str, revision: u64, change: AutomationChange) -> Au
     }
     if prior == item.state && !(change is .Update(_, _)) { return item }
     item.revision += 1
-    Store.commit([schedule_write(item, .Some(revision))])?
+    Store.commit(.{ writes: [schedule_write(item, .Some(revision))] })?
     item
 }
 
+priv fn occurrence_stream(id: str) -> str { "automation/$id" }
+
+/// The next occurrences of one automation, whose sequence numbers start at 1.
 pub fn occurrences(id: str, after: u64, limit: u64) -> Vec<Occurrence> needs { Store } fails { Error } {
     let out: Vec<Occurrence> = []
-    for row in Store.scan("occurrences", .Some(id.clone()))? {
-        if out.len() >= limit { break }
-        let entry = std.json.decode<Occurrence>(row.data) catch { std.json.Bad { .. } => fail .Storage("invalid occurrence") }
-        if entry.sequence > after { out.push(entry) }
+    for text in Store.entries(occurrence_stream(id), .{ start: after, end: std.u64.saturating_add(after, limit) })? {
+        out.push(std.json.decode<Occurrence>(text) catch { std.json.Bad { .. } => fail .Storage("invalid occurrence") })
     }
     out
 }
@@ -133,10 +134,9 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
     let ready: Vec<Automation> = []
     let active: Set<str> = []
     let busy: Set<str> = []
-    for row in Store.pending("runs")? {
-        let s = restore(row)?
-        if !s.is_terminal() || s.has_uncertainty() { let _ = busy.insert(s.conversation_id.clone()) }
-        if !s.is_terminal() { let _ = active.insert(s.id.clone()) }
+    for row in Store.scan("runs", .None)? {
+        let _ = busy.insert(row.group.clone())
+        if !(read_wake(row)?.phase is .Settled(_)) { let _ = active.insert(row.id.clone()) }
     }
     let count: u64 = 0
     for row in Store.scan("schedules", .None)? {
@@ -150,9 +150,7 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
         if x.next_at_ms != y.next_at_ms { x.next_at_ms.cmp(y.next_at_ms) } else { x.id.cmp(y.id) }
     }
     let report = FiringReport {}
-    let writes: Vec<Write> = []
-    if ready.is_empty() { return report }
-    let sequence = Store.scan("occurrences", .None)?.len()
+    let t = Transaction {}
     for i in 0..std.num.min(ready.len(), options.max_per_fire) {
         let item = ready[i].clone()
         let prior = item.revision
@@ -172,25 +170,25 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
             let outcome = OccurrenceOutcome.SkippedOverlap
             if !overlap {
                 if count >= options.max_in_flight { report.at_capacity = true; break }
-                let (id, inserts) = accept(item.binding, schedule.conversation_id, key, schedule.input, .None)?
-                if inserts.is_empty() { fail .Conflict }
-                for insert in move inserts { writes.push(insert) }
+                let before = t.writes.len()
+                let id = accept(item.binding, schedule.conversation_id, key, schedule.input, .None, mut t)?
+                if t.writes.len() == before { fail .Conflict }
                 let _ = busy.insert(schedule.conversation_id.clone())
                 item.last_run_id = .Some(id.clone())
                 outcome = .Admitted(id)
                 count += 1
             }
             item.next_at_ms = next
-            sequence += 1
-            let occurrence = Occurrence { sequence, automation_id: item.id.clone(), schedule_version: item.schedule_version,
+            let stream = occurrence_stream(item.id)
+            let length = Store.newest(stream, 0)?.end
+            let occurrence = Occurrence { sequence: length + 1, automation_id: item.id.clone(), schedule_version: item.schedule_version,
                 scheduled_at_ms: when, observed_at_ms: at, coalesced: skipped, outcome }
-            writes.push(.{ expected: .None, record: .{ collection: "occurrences", id: key, group: item.id.clone(),
-                revision: 0, data: std.json.encode(occurrence) } })
+            t.entries.push(.{ stream, at: length, data: std.json.encode(occurrence) })
             report.occurrences.push(occurrence)
         }
-        writes.push(schedule_write(item, .Some(prior)))
+        t.writes.push(schedule_write(item, .Some(prior)))
     }
-    if !writes.is_empty() { Store.commit(writes)? }
+    if !t.writes.is_empty() { Store.commit(t)? }
     report
 }
 

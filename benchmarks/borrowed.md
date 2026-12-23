@@ -90,5 +90,4 @@ Run these commands in Dracula with a sibling agent-rs checkout and an unused out
 ```sh
 python3 benchmarks/compare.py --before ea829f5 --out build/matched
 python3 benchmarks/wire.py --out build/matched/wire.json
-python3 tests/upgrade.py
 ```
