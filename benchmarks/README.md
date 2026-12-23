@@ -1,6 +1,6 @@
 # agent-rs and agent-blood latency
 
-**[See the optimized engine results](optimized.md)** for a three-way comparison with the original port and Rust. The figures below describe the first Blood implementation before optimization.
+The [latest measurements](borrowed.md) compare borrowed requests and inline execution with Rust and the [first optimization pass](optimized.md). The figures below describe the original Blood port.
 
 On this Mac, Rust completed all six in-memory workloads faster. For four sequential tool rounds on a new conversation, the median was 20.62 µs in Rust and 235.42 µs in Blood. The extra 215 µs is engine overhead with immediate replies. A remote model or tool would add its own latency.
 

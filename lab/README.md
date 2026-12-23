@@ -6,6 +6,10 @@ This workspace runs independently of [the current engine](../agent). It implemen
 
 From the repository root, use `make -C lab all`. The build uses `../bloodw` (Blood 0.0.19), a C compiler, SQLite and Python 3. The test-only dependency [verify](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/verify) is pinned in [package.lock](package.lock). The first build may need network access. Use `make -C lab bench` for just the component measurements. [Matched engine results](../benchmarks/optimized.md) cover the working port and Rust.
 
+## Implementation status
+
+The [working engine](../README.md#tool-arguments-and-borrowed-requests) now uses validated raw tool arguments, borrowed requests, per-drive size caching, linear budget and dispatch tokens, and inline local execution. See [the matched measurements](../benchmarks/borrowed.md). The journal, typed receipt service, schema derive and finite model below remain experimental. The working engine still owns a binding per run and writes versioned JSON checkpoints.
+
 ## What a run owns
 
 [An agent](core/kernel.blood) has a nonzero binding ID and a refined quota of 1–1,024. The constructor checks both once. The host must assign a new ID when behavior changes. The run stores the ID and quota and checks them on resume. In a full engine, the host would resolve an immutable binding that also identifies the tool set, schemas, provider and policy versions. No credentials belong in it.
