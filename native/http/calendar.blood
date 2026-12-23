@@ -269,9 +269,6 @@ pub layer GoogleCalendar(move scope: CalendarScope): agent.Tools needs { Calenda
             let _ = reminder_event(scope, r, "check") catch { _ => fail .Rejected("invalid reminder") }
         } else { let _ = agent.decode_args<ReadDate>(call.arguments)? }
     }
-    fn authorize(ctx: agent.ToolContext) -> bool {
-        calendar_tool(scope, ctx.call.name, ctx.version) || agent.Tools.authorize(ctx)
-    }
     fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.ToolError, std.json.Bad } {
         if !calendar_tool(scope, ctx.call.name, ctx.version) { return agent.Tools.execute(ctx)? }
         let done = if ctx.call.name == "read_calendar" { try read_calendar(scope, ctx) }
@@ -311,7 +308,7 @@ test "calendar filters events and requires approval for a one-minute private pop
         .{ name: "read_calendar", id: "1", arguments: agent.Arguments.parse(r#"{"date":"2026-01-01"}"#)? }
         .{ name: "create_reminder", id: "2", arguments: agent.arguments(Reminder { title: "Go", at: "2026-01-01T15:00:00Z" })? }
     ]
-    provide { agent.Store.Memory, std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Progress.Quiet,
+    provide { agent.Store.Memory, std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Authorizer.AllowAll, agent.Defaults,
               CalendarTransport.Fixture, agent.Tools.None, GoogleCalendar(move config),
               agent.Model.Scripted([.{ reply: .Tools(calls) }, .{ reply: .Final(.Null) }]) } {
         let id = a.submit("c", "k", .Null, .None)?

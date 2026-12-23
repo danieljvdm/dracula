@@ -1,7 +1,9 @@
 namespace agent
 
 /// Everything a run may do to the outside world. Nothing else in the engine has an effect.
-pub bundle Runtime = { Model, Tools, Memory, Progress, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+pub bundle Runtime = {
+    Model, Tools, Authorizer, Memory, Progress, Deadline, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+}
 
 /// A failure that ends the run and becomes its saved outcome. It stays inside the
 /// engine: `drive` and `resume` do not name it, so an unsettled one cannot compile.
@@ -175,7 +177,7 @@ priv fn settle(mut s: RunState, fault: Fault) {
 /// Claim and drive until the run settles or needs an external input or deadline.
 /// A failed commit is never retried with the speculative in-memory state.
 pub fn Agent.drive(a: Agent, id: str) -> RunState needs { Store, Runtime } fails { Error, StoreError } {
-    let s = status(id)?
+    let s = provide { StoreReader.FromStore } { status(id)? }
     if s.binding != a { fail .Incompatible }
     drive_durable(mut s)?
     s

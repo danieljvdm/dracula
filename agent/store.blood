@@ -50,6 +50,23 @@ pub service Store {
     fn commit(t: Transaction) fails { StoreError }
 }
 
+/// What a store holds, without the power to change it. Loading a run, listing what is due
+/// and recalling memory need only this.
+pub service StoreReader {
+    fn read(collection: str, id: str) -> Record fails { StoreError }
+    fn scan(collection: str, group: Option<str>) -> Vec<Record> fails { StoreError }
+    fn entries(stream: str, span: Span) -> Vec<str> fails { StoreError }
+    fn newest(stream: str, bytes: u64) -> Span fails { StoreError }
+}
+
+/// The reading half of the `Store` in scope.
+pub layer StoreReader.FromStore: StoreReader needs { Store } {
+    fn read(collection: str, id: str) -> Record fails { StoreError } { Store.read(collection, id)? }
+    fn scan(collection: str, group: Option<str>) -> Vec<Record> fails { StoreError } { Store.scan(collection, group)? }
+    fn entries(stream: str, span: Span) -> Vec<str> fails { StoreError } { Store.entries(stream, span)? }
+    fn newest(stream: str, bytes: u64) -> Span fails { StoreError } { Store.newest(stream, bytes)? }
+}
+
 priv struct Stream { name: str, entries: Vec<str> = [] }
 priv struct Tables { rows: Vec<Record> = [], streams: Vec<Stream> = [] }
 
@@ -319,9 +336,9 @@ priv fn persist_child(mut child: RunState, parent: ParentRun) needs { Store } fa
     fail .Stale
 }
 
-priv fn read_history(stream: str, span: Span) -> Vec<HistoryEntry> needs { Store } fails { StoreError } {
+priv fn read_history(stream: str, span: Span) -> Vec<HistoryEntry> needs { StoreReader } fails { StoreError } {
     let out: Vec<HistoryEntry> = []
-    for text in Store.entries(stream, span)? {
+    for text in StoreReader.entries(stream, span)? {
         out.push(std.json.decode<HistoryEntry>(text) catch {
             std.json.Bad { .. } => fail .Corrupt("unreadable history")
         })
@@ -329,8 +346,8 @@ priv fn read_history(stream: str, span: Span) -> Vec<HistoryEntry> needs { Store
     out
 }
 
-priv fn load(id: str, request: str, revision: u64, move c: Checkpoint) -> RunState needs { Store } fails { StoreError } {
-    let accepted = match (try Store.read("accepted", request)) {
+priv fn load(id: str, request: str, revision: u64, move c: Checkpoint) -> RunState needs { StoreReader } fails { StoreError } {
+    let accepted = match (try StoreReader.read("accepted", request)) {
         .Ok(row) => read_accepted(row)?
         .Err(.NotFound) => fail .Corrupt("missing run")
         .Err(e) => fail e.clone()
@@ -364,8 +381,8 @@ priv fn load(id: str, request: str, revision: u64, move c: Checkpoint) -> RunSta
     s
 }
 
-pub fn status(id: str) -> RunState needs { Store } fails { StoreError } {
-    let row = Store.read("runs", id)?
+pub fn status(id: str) -> RunState needs { StoreReader } fails { StoreError } {
+    let row = StoreReader.read("runs", id)?
     let c = read_checkpoint(row)?
     let request = request_id(row.group, c.key)
     let s = load(id, request, row.revision, move c)?
@@ -373,18 +390,18 @@ pub fn status(id: str) -> RunState needs { Store } fails { StoreError } {
     s
 }
 
-pub fn history(conversation_id: str) -> Vec<HistoryEntry> needs { Store } fails { StoreError } {
+pub fn history(conversation_id: str) -> Vec<HistoryEntry> needs { StoreReader } fails { StoreError } {
     read_history(conversation_stream(conversation_id), .{ end: std.u64.MAX })?
 }
 
-/// Add a new run to `t`, unless the same request was accepted before.
+/// Add a new run to `t`, unless the same request was accepted before. The caller commits it.
 priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, expires_at_ms: Option<u64>,
-    mut t: Transaction) -> str needs { Store, std.sys.Random } fails { Error, StoreError } {
+    mut t: Transaction) -> str needs { StoreReader, std.sys.Random } fails { Error, StoreError } {
     a.validate()?
     if key.is_empty() || key.len() > 1024 || conversation.is_empty() || conversation.len() > 1024 {
         fail .Input("conversation and request key must be 1..1024 bytes")
     }
-    match (try Store.read("accepted", request_id(conversation, key))) {
+    match (try StoreReader.read("accepted", request_id(conversation, key))) {
         .Ok(row) => {
             let earlier = read_accepted(row)?
             if earlier.input != input || earlier.binding != a || earlier.expires_at_ms != expires_at_ms { fail .Conflict }
@@ -393,10 +410,10 @@ priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, exp
         .Err(.NotFound) => ()
         .Err(e) => fail e.clone()
     }
-    if !Store.scan("runs", .Some(conversation.clone()))?.is_empty() { fail .Busy }
+    if !StoreReader.scan("runs", .Some(conversation.clone()))?.is_empty() { fail .Busy }
     let s = a.new_run(new_id()?, conversation, key, input, [], expires_at_ms)?
     // The context is sent as one JSON array, which adds two brackets.
-    let context = Store.newest(conversation_stream(conversation), a.limits.max_context_bytes - 2)?
+    let context = StoreReader.newest(conversation_stream(conversation), a.limits.max_context_bytes - 2)?
     if context.end > 0 && context.start == context.end { fail .Input("newest exchange exceeds context limit") }
     s.stored.context = context
     add_run(s, .None, mut t)
@@ -406,19 +423,19 @@ priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, exp
 pub fn Agent.submit(a: Agent, conversation: str, key: str, input: std.json.Value, expires_at_ms: Option<u64>)
     -> str needs { Store, std.sys.Random } fails { Error, StoreError } {
     let t = Transaction {}
-    let id = accept(a, conversation, key, input, expires_at_ms, mut t)?
+    let id = provide { StoreReader.FromStore } { accept(a, conversation, key, input, expires_at_ms, mut t)? }
     if !t.writes.is_empty() { Store.commit(t)? }
     id
 }
 
 pub fn resolve(id: str, call_id: str, resolution: Resolution) needs { Store } fails { Error, StoreError } {
-    let s = status(id)?
+    let s = provide { StoreReader.FromStore } { status(id)? }
     s.resolve(call_id, resolution)?
     persist(mut s)?
 }
 
 pub fn cancel(id: str) needs { Store } fails { StoreError } {
-    let s = status(id)?
+    let s = provide { StoreReader.FromStore } { status(id)? }
     if !s.is_terminal() {
         s.cancel()
         persist(mut s)?
@@ -426,13 +443,13 @@ pub fn cancel(id: str) needs { Store } fails { StoreError } {
 }
 
 pub fn steer(id: str, key: str, instruction: str) needs { Store, std.sys.Clock } fails { Error, StoreError } {
-    let s = status(id)?
+    let s = provide { StoreReader.FromStore } { status(id)? }
     if s.enqueue(key, instruction, now_ms())? { persist(mut s)? }
 }
 
-pub fn due(at_ms: u64) -> Vec<str> needs { Store } fails { StoreError } {
+pub fn due(at_ms: u64) -> Vec<str> needs { StoreReader } fails { StoreError } {
     let ids: Vec<str> = []
-    for row in Store.scan("runs", .None)? {
+    for row in StoreReader.scan("runs", .None)? {
         if read_wake(row)?.wake_at_ms is .Some(at) && at <= at_ms { ids.push(row.id.clone()) }
     }
     ids

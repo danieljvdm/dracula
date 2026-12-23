@@ -73,7 +73,7 @@ test "compaction is charged, carried forward and never rewrites history" {
     let c = Conversation.new("thread")
     c.history.push(.Input(.Str(old.clone())))
     provide { Model.Scripted([.{ reply: .Final(.Str("summary")) }, .{ reply: .Final(.Str("done")) }]),
-              Tools.None, Memory.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+              Tools.None, Memory.None, Authorizer.AllowAll, Defaults, std.sys.Host, std.tasks.PoolTasks } {
         assert a.run(mut c, .Str("next"))? == std.json.Value.Str("done")
         let .Some(s) = c.last_run else { fail Error.NotFound }
         assert s.usage.model_calls == 2

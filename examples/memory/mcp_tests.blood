@@ -1,7 +1,7 @@
 namespace examples
 
 test "MCP discovers, gates and invokes an explicit echo tool through stdio" {
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Progress.Quiet, agent.Store.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Authorizer.AllowAll, agent.Defaults, agent.Store.Memory } {
         let cmd = std.sys.command("python3")
         cmd.args = ["tests/mcp_server.py"]
         cmd.env = .Some(["PATH=/usr/bin:/bin:/opt/homebrew/bin"])

@@ -142,7 +142,7 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
 }
 
 // The provider's own words stay out of the checkpoint. Record which part failed.
-priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, std.tasks.Tasks, std.sys.Clock } fails { Fault } {
+priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, Deadline } fails { Fault } {
     let events = timed(request.timeout_ms, Model.is_local()) { try Model.stream(request) } catch {
         std.tasks.Timeout { .. } => fail .Provider("model timeout")
     }
@@ -156,7 +156,7 @@ priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, std.tasks
     }
 }
 
-priv fn cleanup_model(id: str, timeout: u64) needs { Model, std.tasks.Tasks, std.sys.Clock } fails { Fault } {
+priv fn cleanup_model(id: str, timeout: u64) needs { Model, Deadline } fails { Fault } {
     let cleaned = timed(timeout, Model.is_local()) { (try Model.cleanup(id)).is_ok() } catch {
         std.tasks.Timeout { .. } => fail .Provider("cleanup timeout")
     }
@@ -166,7 +166,7 @@ priv fn cleanup_model(id: str, timeout: u64) needs { Model, std.tasks.Tasks, std
 // Borrowing the intent proves that a checkpoint already recorded this call.
 priv fn request_events(s: RunState, intent: DispatchedIntent, selection: Selection, plan: TurnPlan, binding: Agent,
     move derived: Vec<std.json.Value>)
-    -> Vec<ModelEvent> needs { Model, std.tasks.Tasks, std.sys.Clock } fails { Fault } {
+    -> Vec<ModelEvent> needs { Model, Deadline } fails { Fault } {
     let prompt = HistoryEntry.Input(.Str(plan.prompt.clone()))
     let history: Vec<view HistoryEntry> = Vec.with_capacity(selection.indices.len() + 1)
     for i in selection.indices { history.push(entry_at(s, i)) }
@@ -179,7 +179,8 @@ priv fn request_events(s: RunState, intent: DispatchedIntent, selection: Selecti
     fetch(request)?
 }
 
-priv fn model_turn(mut s: RunState, mut sizes: Vec<u64>) needs { Runtime, Journal } fails { Fault, StoreError } {
+priv fn model_turn(mut s: RunState, mut sizes: Vec<u64>)
+    needs { Model, Tools, Memory, Progress, Journal, Deadline, std.sys.Clock } fails { Fault, StoreError } {
     if exhausted(s, true, 0) is .Some(reason) { fail .Stopped(reason) }
     let queued = std.mem.take(mut s.queued)
     for item in move queued { s.history.push(.Steering(item)) }

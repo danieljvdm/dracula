@@ -76,13 +76,13 @@ pub enum ToolOutput {
 /// Why a tool did not produce an output. `std.json.Bad` may also escape a tool,
 /// so `agent.decode_args` and `agent.json` need no translation.
 pub enum ToolError {
-    /// Refused before doing anything.
+    /// Refused before doing anything. The model sees an error and the run goes on.
     Rejected(str)
     /// Failed part way. The engine treats a mutation as uncertain.
     Failed(str)
 }
 
-/// validate is side-effect free. authorize runs again on each attempt, including retries.
+/// `validate` is side-effect free.
 ///
 /// A layer that `needs { Tools }` handles its own specs and hands the rest to the
 /// layer it wraps, so toolsets stack: `provide { Tools.None, First(..), Second(..) }`.
@@ -92,7 +92,6 @@ pub shareable service Tools {
     /// another answers `Tools.is_local()`.
     fn is_local() -> bool { false }
     fn validate(call: ToolCall, spec: ToolSpec) fails { ToolError, std.json.Bad }
-    fn authorize(context: ToolContext) -> bool
     fn execute(context: ToolContext) -> ToolOutput fails { ToolError, std.json.Bad }
     fn cleanup(context: ToolContext) fails { ToolError }
 }
@@ -101,9 +100,23 @@ pub shareable service Tools {
 pub layer Tools.None: Tools {
     fn is_local() -> bool { true }
     fn validate(_call: ToolCall, _spec: ToolSpec) fails { ToolError } { fail .Rejected("no layer provides this tool") }
-    fn authorize(_context: ToolContext) -> bool { false }
     fn execute(_context: ToolContext) -> ToolOutput fails { ToolError } { fail .Rejected("no layer provides this tool") }
     fn cleanup(_context: ToolContext) {}
+}
+
+/// Decides whether a call may run. One policy covers every toolset and child agent,
+/// and is asked again on each attempt, including retries. An approval asks a person;
+/// this asks the program.
+pub shareable service Authorizer {
+    /// As for `Tools.is_local`.
+    fn is_local() -> bool { false }
+    fn authorize(context: ToolContext) -> bool
+}
+
+/// Trusts the agent's own list of tools and its approvals.
+pub layer Authorizer.AllowAll: Authorizer {
+    fn is_local() -> bool { true }
+    fn authorize(_context: ToolContext) -> bool { true }
 }
 
 pub enum ProgressKind {
@@ -123,6 +136,9 @@ pub service Progress {
 pub layer Progress.Quiet: Progress {
     fn emit(_run_id: str, _kind: ProgressKind) {}
 }
+
+/// Layers most programs use as they are. They grant nothing and decide nothing.
+pub bundle Defaults = { Progress.Quiet, Deadline.Timer }
 
 priv fn valid_id(s: str) -> bool { !s.is_empty() && s.len() <= 256 }
 

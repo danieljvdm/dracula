@@ -145,9 +145,6 @@ pub layer Client(move server: Server): agent.Tools needs { std.sys.Process, agen
         if !serves(server, spec.version) { return agent.Tools.validate(call, spec)? }
         if !call.arguments.is_object() { fail .Rejected("MCP arguments must be an object") }
     }
-    fn authorize(ctx: agent.ToolContext) -> bool {
-        serves(server, ctx.version) || agent.Tools.authorize(ctx)
-    }
     fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.ToolError, std.json.Bad } {
         if !serves(server, ctx.version) { return agent.Tools.execute(ctx)? }
         let .Ok(child) = try start(server, ctx.timeout_ms) else { return .Failed(.Str("MCP server unavailable")) }

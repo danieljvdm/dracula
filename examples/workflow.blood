@@ -6,7 +6,6 @@ priv fn request(name: str) -> agent.ModelResponse {
 
 priv layer Workflow: agent.Tools needs { std.sys.Clock, std.sys.Stdio } {
     fn validate(_call: agent.ToolCall, _spec: agent.ToolSpec) {}
-    fn authorize(_ctx: agent.ToolContext) -> bool { true }
     fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.ToolError } {
         match ctx.call.name {
             "review" => .Complete(.Str("approved"))
@@ -43,7 +42,7 @@ pub fn main() fails { agent.Error, agent.StoreError, std.sys.IoError } {
         .{ reply: .Final(.Str("Recorded record-123")) }
     ]
     provide { std.sys.Host, std.tasks.PoolTasks, agent_native.SqliteDriver,
-              Workflow, agent.Model.Scripted(move script), agent.Memory.None, agent.Progress.Quiet } {
+              Workflow, agent.Model.Scripted(move script), agent.Memory.None, agent.Authorizer.AllowAll, agent.Defaults } {
         let args = std.os.args()
         if args.is_empty() {
             std.sys.Stdio.write_out("workflow DATABASE [approve | deny | reply TEXT | reconcile RECEIPT | cancel]\n")?

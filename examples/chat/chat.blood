@@ -2,7 +2,7 @@ namespace examples.chat
 
 pub fn main() fails { agent.Error, agent.StoreError, std.sys.IoError, std.json.Bad } {
     provide { std.sys.Host, std.tasks.PoolTasks, agent_native.HttpDriver, agent_native.Curl,
-              agent.Tools.None, agent.Memory.None, agent.Progress.Quiet } {
+              agent.Tools.None, agent.Memory.None, agent.Authorizer.AllowAll, agent.Defaults } {
         let args = std.os.args()
         if args.len() < 3 {
             std.sys.Stdio.write_out("chat [chat|responses|llama] MODEL PROMPT...\n")?

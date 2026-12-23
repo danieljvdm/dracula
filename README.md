@@ -20,7 +20,6 @@ priv layer Shop: agent.Tools {
     fn validate(call: agent.ToolCall, _spec: agent.ToolSpec) fails { std.json.Bad } {
         let _ = agent.decode_args<Refund>(call.arguments)?
     }
-    fn authorize(_ctx: agent.ToolContext) -> bool { true }
     fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { std.json.Bad } {
         let refund = agent.decode_args<Refund>(ctx.call.arguments)?
         // Call your payment provider here.
@@ -51,7 +50,7 @@ The run stops at the refund. Approve it and the agent carries on.
 
 ```rust
 pub fn main() fails { agent.Error, agent.StoreError, std.sys.IoError, std.json.Bad } {
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Progress.Quiet, Shop,
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Defaults, agent.Memory.None, agent.Authorizer.AllowAll, Shop,
               agent_native.HttpDriver, agent_native.Curl } {
         let route = agent.openai.Route { api: .Responses, base_url: "https://api.openai.com/v1" }
         let assistant = support(route.config("gpt-6.2-sol"))?
@@ -107,7 +106,7 @@ test "refunds wait for a person" {
     ]
     let assistant = support(.{ model: "scripted", route: "scripted" })?
 
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Progress.Quiet, Shop,
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Defaults, agent.Memory.None, agent.Authorizer.AllowAll, Shop,
               agent.Model.Scripted(move replies) } {
         let chat = agent.Conversation.new("alice")
         let _: Option<std.json.Value> = try assistant.run(mut chat, .Str("Refund order 42"))

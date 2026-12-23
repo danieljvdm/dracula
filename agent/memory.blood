@@ -35,7 +35,7 @@ pub layer Memory.None: Memory {
 }
 
 /// Approved sources saved in the store by `upsert_source`.
-pub layer Memory.Stored: Memory needs { Store } {
+pub layer Memory.Stored: Memory needs { StoreReader } {
     fn recall(conversation: str, policy: MemoryPolicy) -> Vec<std.json.Value> fails { StoreError } {
         policy.rank(conversation, [], 1.0)?
     }
@@ -84,16 +84,16 @@ priv fn lead(content: str, sentences: u64) -> str {
 }
 
 pub fn MemoryPolicy.retrieve(policy: MemoryPolicy, conversation: str, query: Vec<f64>)
-    -> Vec<std.json.Value> needs { Store } fails { Error, StoreError } {
+    -> Vec<std.json.Value> needs { StoreReader } fails { Error, StoreError } {
     if query.is_empty() { return policy.rank(conversation, query, 1.0)? }
     let .Some(scale) = norm(query) else { fail .Input("invalid embedding") }
     policy.rank(conversation, query, scale)?
 }
 
 priv fn MemoryPolicy.rank(policy: MemoryPolicy, conversation: str, query: Vec<f64>, scale: f64)
-    -> Vec<std.json.Value> needs { Store } fails { StoreError } {
+    -> Vec<std.json.Value> needs { StoreReader } fails { StoreError } {
     let ranked: Vec<Ranked> = []
-    for row in Store.scan("sources", .Some(conversation.clone()))? {
+    for row in StoreReader.scan("sources", .Some(conversation.clone()))? {
         let source = std.json.decode<Source>(row.data) catch { std.json.Bad { .. } => fail .Corrupt("invalid source") }
         if !source.approved || source.content.is_empty() || row.group != conversation { continue }
         let score: f64 = 0.0
@@ -130,7 +130,7 @@ priv fn recall(s: RunState, history_bytes: u64) -> Vec<std.json.Value> needs { M
 }
 
 test "retrieval ranks approved sources and honors scope and revocation" {
-    provide { Store.Memory } {
+    provide { Store.Memory, StoreReader.FromStore } {
         let source = Source { id: "z", approved: true, content: "Train. Then bus.", embedding: [1.0, 0.0] }
         let other = Source { id: "a", approved: true, content: "Plane.", embedding: [0.0, 1.0] }
         assert upsert_source("trip", source)? == 1

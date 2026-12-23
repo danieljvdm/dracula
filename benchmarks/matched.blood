@@ -9,7 +9,6 @@ priv layer Echo: agent.Tools {
     fn validate(call: agent.ToolCall, _spec: agent.ToolSpec) fails { std.json.Bad } {
         let _ = agent.decode_args<Args>(call.arguments)?
     }
-    fn authorize(_ctx: agent.ToolContext) -> bool { true }
     fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { std.json.Bad } {
         let args = agent.decode_args<Args>(ctx.call.arguments)?
         .Complete(.from_u64(args.n))
@@ -76,7 +75,7 @@ priv fn save_wal(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 pub fn main() fails { agent.Error, agent.StoreError, std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow } {
-    provide { std.sys.Host, std.tasks.PoolTasks, agent_native.SqliteDriver, agent.Memory.None, agent.Progress.Quiet, Echo } {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent_native.SqliteDriver, agent.Memory.None, agent.Authorizer.AllowAll, agent.Defaults, Echo } {
         let args = std.os.args()
         assert args.len() == 8
         assert std.tasks.Tasks.width() == 4
@@ -122,7 +121,7 @@ pub fn main() fails { agent.Error, agent.StoreError, std.sys.IoError, std.json.B
                         id
                     }
                     let start = std.sys.Clock.now()
-                    provide { agent_native.Sqlite(move path) } {
+                    provide { agent_native.Sqlite(move path), agent.StoreReader.FromStore } {
                         agent.resolve(id, "r0-0", .Approve(true))?
                         let driven = a.drive(id)?
                         let s = agent.status(id)?
@@ -132,7 +131,7 @@ pub fn main() fails { agent.Error, agent.StoreError, std.sys.IoError, std.json.B
                     }
                 } else {
                     assert mode == "sqlite" || (mode == "wal" && warm == 0 && reps == 1)
-                    provide { agent_native.Sqlite("${args[6]}/$i.sqlite") } {
+                    provide { agent_native.Sqlite("${args[6]}/$i.sqlite"), agent.StoreReader.FromStore } {
                         prime(primer, seed, count)?
                         if mode == "wal" { save_wal(args[6], "before")? }
                         let start = std.sys.Clock.now()

@@ -24,7 +24,7 @@ priv fn failure(s: agent.RunState) -> str {
 test "the client runs over any transport and settles each kind of failure without its details" {
     let route = Route { api: .Chat, base_url: "https://example.test/v1" }
     let a = agent.Agent { id: "a", config: route.config("fixture") }
-    provide { agent.Store.Memory, agent.Memory.None, agent.Tools.None, agent.Progress.Quiet,
+    provide { agent.Store.Memory, agent.Memory.None, agent.Tools.None, agent.Authorizer.AllowAll, agent.Defaults,
               std.sys.Host, std.tasks.PoolTasks, HttpClient.Fixture("secret") } {
         provide { Client(route.clone(), .Some("secret")) } {
             let s = a.drive(a.submit("c", "1", .Null, .None)?)?

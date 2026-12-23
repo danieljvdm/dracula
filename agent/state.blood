@@ -137,7 +137,7 @@ pub fn RunState.enqueue(mut s: RunState, key: str, instruction: str, at_ms: u64)
 }
 
 test "submission, fencing and durable steering" {
-    provide { Store.Memory, std.sys.Host } {
+    provide { Store.Memory, StoreReader.FromStore, std.sys.Host } {
         let a = Agent { id: "a" }
         let id = a.submit("c", "k", .Null, .None)?
         assert a.submit("c", "k", .Null, .None)? == id

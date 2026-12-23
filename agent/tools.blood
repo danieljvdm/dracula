@@ -1,15 +1,17 @@
 namespace agent
 
-priv fn authorized(ctx: ToolContext) -> bool needs { Tools, std.tasks.Tasks, std.sys.Clock } {
-    timed(ctx.timeout_ms, Tools.is_local()) { Tools.authorize(ctx) } catch { std.tasks.Timeout { .. } => false }
+priv fn authorized(ctx: ToolContext) -> bool needs { Authorizer, Deadline } {
+    timed(ctx.timeout_ms, Authorizer.is_local()) { Authorizer.authorize(ctx) } catch { std.tasks.Timeout { .. } => false }
 }
 
-// Once a tool has started, no failure proves that it did nothing. Every one
-// becomes an unknown outcome for the retry policy or a person to settle.
-priv fn outcome(ctx: ToolContext, cleanup_ms: u64) -> OperationStatus needs { Tools, std.tasks.Tasks, std.sys.Clock } {
+// Only `Rejected` says that a tool did nothing. After any other failure the outcome
+// is unknown, for the retry policy or a person to settle.
+priv fn outcome(ctx: ToolContext, cleanup_ms: u64) -> OperationStatus needs { Tools, Deadline } {
     let ran = timed<Option<ToolOutput>>(ctx.timeout_ms, Tools.is_local()) {
-        let output: Option<ToolOutput> = try Tools.execute(ctx)
-        output
+        try { Option.Some(Tools.execute(ctx)?) } catch {
+            ToolError.Rejected(_) => Option.Some(ToolOutput.Failed(.Str("tool refused the call")))
+            ToolError.Failed(_) | std.json.Bad { .. } => Option.None
+        }
     } catch { std.tasks.Timeout { .. } => .None }
     let cleaned = timed(cleanup_ms, Tools.is_local()) { (try Tools.cleanup(ctx)).is_ok() } catch {
         std.tasks.Timeout { .. } => false
@@ -57,7 +59,7 @@ priv fn tool_context(s: RunState, i: u64, timeout: u64) -> ToolContext from { s 
 
 // Borrowing the intent proves that a checkpoint already recorded this batch.
 priv fn dispatch_jobs(s: RunState, intent: DispatchedIntent, indices: Vec<u64>, elapsed: u64)
-    -> Vec<OperationStatus> needs { Tools, std.tasks.Tasks, std.sys.Clock } {
+    -> Vec<OperationStatus> needs { Tools, Deadline, std.tasks.Tasks } {
     let timeout = intent.charge.timeout - elapsed
     let cleanup_ms = s.binding.limits.cleanup_timeout_ms
     if indices.len() == 1 {

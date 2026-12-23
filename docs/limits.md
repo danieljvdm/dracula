@@ -19,11 +19,11 @@ What to know before you rely on Dracula. It is experimental, and no release has 
 ## Tool calls and recovery
 
 - Calls in a parallel segment run in bounded groups, and each group records its outcomes together once every member returns. Sequential calls and child agents never overlap with other calls, and children run one at a time.
-- A crash can leave several calls started without a result. Only `ReadOnly` and `Idempotent` calls repeat automatically, and `Idempotent` relies on the external system to deduplicate the key it is given. An uncertain `Never` call needs someone to say what happened, even after cancellation.
+- A crash can leave several calls started without a result. Only `ReadOnly` and `Idempotent` calls repeat automatically, and `Idempotent` relies on the external system to deduplicate the key it is given. A call that fails with `ToolError.Rejected` did nothing, so the model just sees an error. An uncertain `Never` call needs someone to say what happened, even after cancellation.
 
 ## Deadlines and budgets
 
-- Layers that declare `is_local` run inline, and a late result is rejected when they return. Other deadlines rely on cooperative Blood tasks and transport timeouts, so a handler that blocks can outlive its deadline.
+- Layers that declare `is_local` run inline, and a late result is rejected when they return. For the rest, `Deadline.Timer` relies on cooperative Blood tasks and transport timeouts, so a handler that blocks can outlive its deadline.
 - Waiting for an approval or an answer uses no active time. A crash keeps the time that was reserved, and usage a provider never reported cannot be recovered.
 
 ## Models

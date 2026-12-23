@@ -31,9 +31,10 @@ pub struct Poll {
 
 pub fn Host.poll(h: Host, limit: u64) -> Poll needs { Store, Runtime } fails { StoreError } {
     let report = Poll {}
-    for id in due(now_ms())? {
+    let ids = provide { StoreReader.FromStore } { due(now_ms())? }
+    for id in ids {
         if report.advanced.len() == limit { break }
-        let s = status(id)?
+        let s = provide { StoreReader.FromStore } { status(id)? }
         let .Ok(a) = try h.lookup(s.binding.id) else {
             report.incompatible.push(id.clone())
             continue

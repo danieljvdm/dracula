@@ -132,10 +132,10 @@ test "SQLite acceptance survives closing and reopening" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("agent.sqlite")?
         let a = agent.Agent { id: "assistant" }
-        let id = provide { Sqlite(path.clone()) } {
+        let id = provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             a.submit("conversation", "key", .Str("hello"), .None)?
         }
-        provide { Sqlite(path.clone()) } {
+        provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             assert agent.status(id)?.input == std.json.Value.Str("hello")
             assert a.submit("conversation", "key", .Str("hello"), .None)? == id
         }
@@ -147,7 +147,7 @@ test "SQLite lease excludes another writer and a failed transaction rolls back" 
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("records.sqlite")?
-        provide { Sqlite(path.clone()) } {
+        provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             assert (try open_db(path)) is .Err(.Unavailable(_))
             let row = agent.Record { collection: "items", group: "g", id: "1", revision: 0, data: "before" }
             let other = agent.Record { id: "2", ..row.clone() }
@@ -205,13 +205,12 @@ priv layer Team: agent.Model {
 
 priv layer Ask: agent.Tools {
     fn validate(_call: agent.ToolCall, _spec: agent.ToolSpec) {}
-    fn authorize(_ctx: agent.ToolContext) -> bool { true }
     fn execute(_ctx: agent.ToolContext) -> agent.ToolOutput { .Wait(.Input("which one?")) }
     fn cleanup(_ctx: agent.ToolContext) {}
 }
 
 test "SQLite restores a waiting child and the conversation around it" {
-    provide { std.sys.Host, SqliteDriver, std.tasks.PoolTasks, agent.Memory.None, agent.Progress.Quiet, Team, Ask } {
+    provide { std.sys.Host, SqliteDriver, std.tasks.PoolTasks, agent.Memory.None, agent.Authorizer.AllowAll, agent.Defaults, Team, Ask } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let path = tmp.join("child.sqlite")?
@@ -220,16 +219,16 @@ test "SQLite restores a waiting child and the conversation around it" {
         } }
         let a = agent.Agent { id: "planner" }
         a.delegate("delegate", "ask a worker", worker, false)?
-        let waiting = provide { Sqlite(path.clone()) } { a.drive(a.submit("c", "1", .Str("first"), .None)?)? }
+        let waiting = provide { Sqlite(path.clone()), agent.StoreReader.FromStore } { a.drive(a.submit("c", "1", .Str("first"), .None)?)? }
         let id = waiting.id.clone()
-        provide { Sqlite(path.clone()) } {
+        provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             assert agent.status(id)? == waiting
             agent.resolve_child(id, waiting.children[0].state.id, "call", .Input(.Str("this one")))?
         }
-        let done = provide { Sqlite(path.clone()) } { a.drive(id)? }
+        let done = provide { Sqlite(path.clone()), agent.StoreReader.FromStore } { a.drive(id)? }
         assert done.output()? == std.json.Value.Str("delegate")
         assert done.children[0].state.history.len() == 3
-        provide { Sqlite(path.clone()) } {
+        provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             assert agent.status(id)? == done && agent.history("c")? == done.history
             let next = agent.status(a.submit("c", "2", .Str("second"), .None)?)?
             assert next.prior_context == done.history && next.history == [agent.HistoryEntry.Input(.Str("second"))]
@@ -245,7 +244,7 @@ test "SQLite scan follows the done flag across writes and reopening" {
         let row = agent.Record { collection: "runs", group: "g", id: "1", revision: 0, data: "a" }
         let done = agent.Record { revision: 1, done: true, ..row.clone() }
         let again = agent.Record { revision: 2, ..row.clone() }
-        provide { Sqlite(path.clone()) } {
+        provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             agent.Store.commit(.{ writes: [.{ record: row.clone(), expected: .None },
                 .{ record: .{ id: "2", ..done.clone() }, expected: .None }] })?
             assert agent.Store.scan("runs", .None)? == [row.clone()]
@@ -253,7 +252,7 @@ test "SQLite scan follows the done flag across writes and reopening" {
             agent.Store.commit(.{ writes: [.{ record: done.clone(), expected: .Some(0) }] })?
             assert agent.Store.scan("runs", .None)?.is_empty()
         }
-        provide { Sqlite(path.clone()) } {
+        provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             assert agent.Store.scan("runs", .None)?.is_empty() && agent.Store.read("runs", "1")? == done
             agent.Store.commit(.{ writes: [.{ record: again.clone(), expected: .Some(1) }] })?
             assert agent.Store.scan("runs", .None)? == [again]
@@ -262,7 +261,7 @@ test "SQLite scan follows the done flag across writes and reopening" {
 }
 
 test "SQLite atomic automation advance, input history and large checkpoints" {
-    provide { std.sys.Host, SqliteDriver, agent.Tools.None, agent.Memory.None, agent.Progress.Quiet, std.tasks.PoolTasks,
+    provide { std.sys.Host, SqliteDriver, agent.Tools.None, agent.Memory.None, agent.Authorizer.AllowAll, agent.Defaults, std.tasks.PoolTasks,
               agent.Model.Scripted([.{ reply: .Final(.Null) }]) } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -271,11 +270,11 @@ test "SQLite atomic automation advance, input history and large checkpoints" {
         let h = agent.Host.start([a.clone()])?
         let text = ""
         for _ in 0..2000 { text.push("🛠") }
-        provide { Sqlite(path.clone()) } {
+        provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             let _ = a.create_automation("daily", .{ conversation_id: "c", input: .Str(text.clone()), first_at_ms: 1, interval_ms: 100 })?
             assert h.fire_automations(105, .{})?.occurrences.len() == 1
         }
-        provide { Sqlite(path.clone()) } {
+        provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             assert h.fire_automations(105, .{})?.occurrences.is_empty()
             assert agent.occurrences("daily", 0, 10)?.len() == 1
             let ids = h.poll(2)?.advanced
@@ -285,12 +284,12 @@ test "SQLite atomic automation advance, input history and large checkpoints" {
         }
         // The next occurrence carries a prior conversation. Reopen both
         // before its first claim and after writing its final checkpoint.
-        let second = provide { Sqlite(path.clone()) } {
+        let second = provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             let ids = h.poll(2)?.advanced
             assert ids.len() == 1
             ids[0].clone()
         }
-        provide { Sqlite(path.clone()) } {
+        provide { Sqlite(path.clone()), agent.StoreReader.FromStore } {
             let done = agent.status(second)?
             assert done.output()?.is_null() && done.usage.model_calls == 1
             assert done.prior_context.len() == 2 && done.prior_context[0] == .Input(.Str(text.clone()))

@@ -69,14 +69,15 @@ priv fn schedule_record(row: Record) -> Automation fails { StoreError } {
     item
 }
 
-pub fn automation(id: str) -> Automation needs { Store } fails { StoreError } {
-    schedule_record(Store.read("schedules", id)?)?
+pub fn automation(id: str) -> Automation needs { StoreReader } fails { StoreError } {
+    schedule_record(StoreReader.read("schedules", id)?)?
 }
 
 pub fn Agent.create_automation(a: Agent, id: str, schedule: IntervalAutomation) -> Automation needs { Store } fails { Error, StoreError } {
     if !valid_id(id) { fail .Input("invalid automation ID") }
     validate_schedule(a, schedule)?
-    match (try automation(id)) {
+    let saved = provide { StoreReader.FromStore } { try automation(id) }
+    match move saved {
         .Ok(existing) => {
             if existing.state is .Deleted || existing.binding != a || existing.schedule != schedule { fail .Conflict }
             return existing.clone()
@@ -90,7 +91,7 @@ pub fn Agent.create_automation(a: Agent, id: str, schedule: IntervalAutomation) 
 }
 
 pub fn change_automation(id: str, revision: u64, change: AutomationChange) -> Automation needs { Store } fails { Error, StoreError } {
-    let item = automation(id)?
+    let item = provide { StoreReader.FromStore } { automation(id)? }
     if revision != item.revision { fail .Stale }
     if item.state is .Deleted && !(change is .Delete) { fail .Conflict }
     let prior = item.state
@@ -119,9 +120,9 @@ pub fn change_automation(id: str, revision: u64, change: AutomationChange) -> Au
 priv fn occurrence_stream(id: str) -> str { "automation/$id" }
 
 /// The next occurrences of one automation, whose sequence numbers start at 1.
-pub fn occurrences(id: str, after: u64, limit: u64) -> Vec<Occurrence> needs { Store } fails { StoreError } {
+pub fn occurrences(id: str, after: u64, limit: u64) -> Vec<Occurrence> needs { StoreReader } fails { StoreError } {
     let out: Vec<Occurrence> = []
-    for text in Store.entries(occurrence_stream(id), .{ start: after, end: std.u64.saturating_add(after, limit) })? {
+    for text in StoreReader.entries(occurrence_stream(id), .{ start: after, end: std.u64.saturating_add(after, limit) })? {
         out.push(std.json.decode<Occurrence>(text) catch { std.json.Bad { .. } => fail .Corrupt("invalid occurrence") })
     }
     out
@@ -171,7 +172,9 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
             if !overlap {
                 if count >= options.max_in_flight { report.at_capacity = true; break }
                 let before = t.writes.len()
-                let id = accept(item.binding, schedule.conversation_id, key, schedule.input, .None, mut t)?
+                let id = provide { StoreReader.FromStore } {
+                    accept(item.binding, schedule.conversation_id, key, schedule.input, .None, mut t)?
+                }
                 if t.writes.len() == before { fail .Conflict }
                 let _ = busy.insert(schedule.conversation_id.clone())
                 item.last_run_id = .Some(id.clone())
@@ -193,8 +196,8 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
 }
 
 test "coalescing intervals, overlap, capacity, pause and stale management" {
-    provide { Store.Memory, std.sys.Host, Model.Scripted([.{ reply: .Final(.Bool(true)) }]),
-              Tools.None, Memory.None, Progress.Quiet, std.tasks.PoolTasks } {
+    provide { Store.Memory, StoreReader.FromStore, std.sys.Host, Model.Scripted([.{ reply: .Final(.Bool(true)) }]),
+              Tools.None, Memory.None, Authorizer.AllowAll, Defaults, std.tasks.PoolTasks } {
         let a = Agent { id: "worker" }
         let h = Host.start([a.clone()])?
         let schedule = IntervalAutomation { conversation_id: "c", input: .Null, first_at_ms: 100, interval_ms: 100 }
