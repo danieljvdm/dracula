@@ -4,7 +4,7 @@
 
 **Agents that stop, wait and pick up where they left off. Written in [Blood](https://blood-lang.org/).**
 
-[Examples](examples/) · [Port notes](PORT.md) · [Benchmarks](benchmarks/borrowed.md)
+[Examples](examples/) · [Behavior and limits](docs/limits.md) · [Benchmarks](benchmarks/borrowed.md)
 
 </div>
 
@@ -153,8 +153,7 @@ Package {
 Dracula is experimental, and Blood is pre-alpha. Live model providers haven't been tested, and saved runs are stored in plain text.
 
 - **Requirements:** Clang and Make on Apple Silicon or Linux. `make demo` fetches Blood and runs the calculator. The full test suite also needs Python 3, SQLite and libcurl development headers, and `otool` on macOS or `readelf` on Linux.
-- **Coming from [agent-rs](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820)?** The API and database format differ. See the [port notes](PORT.md).
-- **Upgrading?** Back up your database and check [storage compatibility](PORT.md#operational-boundaries).
+- **Upgrading?** Databases in an older format are refused, and there is no migration. See [storage](docs/limits.md#storage).
 - **Writing tools or adapters?** Read [tool arguments and borrowed requests](docs/tool-arguments.md).
 
 [MIT licensed](LICENSE).
