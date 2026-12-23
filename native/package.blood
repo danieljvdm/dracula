@@ -1,8 +1,0 @@
-Package {
-    name: "agent_native"
-    deps: [Dep { name: "agent" }]
-    ffi: Ffi {
-        symbols: ["ab_*"]
-        common: Link { c_sources: ["bindings.c"], libs: ["sqlite3", "curl"] }
-    }
-}

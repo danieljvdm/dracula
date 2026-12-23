@@ -6,7 +6,7 @@ all: check test integration
 check:
 	$(BLOOD) check
 	$(BLOOD) lint
-	$(CC) -Wall -Wextra -Werror -fsyntax-only native/bindings.c
+	$(CC) -Wall -Wextra -Werror -fsyntax-only native/*/bindings.c
 
 test:
 	$(BLOOD) test --engine native --release
@@ -21,6 +21,7 @@ build:
 	$(BLOOD) build examples.chat.main -o build/chat
 
 integration: build
+	python3 tests/linkage.py build/calculator build/workflow build/chat
 	test "$$(build/calculator)" = "2 + 3 = 5"
 	python3 tests/recovery.py build/workflow
 	python3 tests/providers.py build/chat

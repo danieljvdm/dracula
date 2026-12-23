@@ -25,7 +25,9 @@ def build(tmp, revision):
         # happens before the timing and allocation counters start.
         assert driver.count("agent.borrow_history(entries)") == 1
         driver = driver.replace("agent.borrow_history(entries)", "entries")
-    (dest / "examples/wire.blood").write_text(driver)
+    # The DOM baseline predates the separate in-memory example package.
+    examples = dest / ("examples" if revision == BASE else "examples/memory")
+    (examples / "wire.blood").write_text(driver)
     exe = dest / "wire"
     subprocess.run([ROOT / "bloodw", "build", "examples.wire.main", "--release", "--opt", "3",
                     "-o", exe], cwd=dest, check=True, timeout=120)

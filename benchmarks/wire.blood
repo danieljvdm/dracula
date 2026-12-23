@@ -1,4 +1,4 @@
-// Copied into examples/wire.blood in each isolated Blood checkout.
+// Copied into the in-memory examples in each isolated Blood checkout.
 namespace examples.wire
 
 @derive(std.Json)
