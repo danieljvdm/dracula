@@ -8,7 +8,7 @@ From the repository root, use `make -C lab all`. The build uses `../bloodw` (Blo
 
 ## Implementation status
 
-The [working engine](../README.md#tool-arguments-and-borrowed-requests) now uses validated raw tool arguments, borrowed requests, per-drive size caching, linear budget and dispatch tokens, and inline local execution. See [the matched measurements](../benchmarks/borrowed.md). The journal, typed receipt service, schema derive and finite model below remain experimental. The working engine still owns a binding per run and writes versioned JSON checkpoints.
+The [working engine](../docs/tool-arguments.md) now uses validated raw tool arguments, borrowed requests, per-drive size caching, linear budget and dispatch tokens, and inline local execution. See [the matched measurements](../benchmarks/borrowed.md). The journal, typed receipt service, schema derive and finite model below remain experimental. The working engine still owns a binding per run and writes versioned JSON checkpoints.
 
 ## What a run owns
 
