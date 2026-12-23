@@ -19,7 +19,6 @@ Dracula is a library for building agents in Blood. An agent asks a model what to
 - **Limits.** Runs have budgets for model calls, tool calls, tokens and time.
 - **More than one run.** Schedule recurring work and hand tasks to child agents.
 - **Your choice of model.** Adapters for OpenAI (Chat Completions and Responses) and llama.cpp, plus a scripted model for tests.
-- **Fast.** In [scripted benchmarks](benchmarks/borrowed.md) on one Apple M3 Ultra, Dracula had a lower median time than the Rust original in all 17 workloads. These measure the engine only, not model latency.
 
 Dracula is a port of [agent-rs 0.3.0](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820). The API and database format are different, so read the [port notes](PORT.md) before moving anything over.
 
