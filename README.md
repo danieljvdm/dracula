@@ -50,24 +50,30 @@ priv fn support(config: agent.ModelConfig) -> agent.Agent fails { std.json.Bad }
 The run stops at the refund. Approve it and the agent carries on.
 
 ```rust
-let route = agent.openai.Route { api: .Responses, base_url: "https://api.openai.com/v1" }
-let key = std.sys.Env.var("OPENAI_API_KEY") ?? ""
-let assistant = support(route.config("gpt-6.2-sol"))?
+pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Progress.Quiet, Shop,
+              agent_native.HttpDriver } {
+        let route = agent.openai.Route { api: .Responses, base_url: "https://api.openai.com/v1" }
+        let key = std.sys.Env.var("OPENAI_API_KEY") ?? ""
+        let assistant = support(route.config("gpt-6.2-sol"))?
 
-provide { agent_native.OpenAi(move route, move key) } {
-    let chat = agent.Conversation.new("alice")
+        provide { agent_native.OpenAi(move route, move key) } {
+            let chat = agent.Conversation.new("alice")
 
-    // The model asks for a refund, so the run stops here.
-    let first = try assistant.run(mut chat, .Str("Please refund order 42"))
-    if first is .Err(.Waiting) {
-        let .Some(run) = chat.last_run else { return }
-        let call = run.operations[0].call.id.clone()
+            // The model asks for a refund, so the run stops here.
+            let first = try assistant.run(mut chat, .Str("Please refund order 42"))
+            if first is .Err(.Waiting) {
+                let .Some(run) = chat.last_run else { return }
+                let call = run.operations[0].call.id.clone()
 
-        // Ask a human, then carry on where it left off.
-        chat.resolve(call, .Approve(true))?
-        let answer = assistant.resume(mut chat)?
-        std.sys.Stdio.write_out("${std.json.encode(answer)}\n")?
+                // Ask a human, then carry on where it left off.
+                chat.resolve(call, .Approve(true))?
+                let answer = assistant.resume(mut chat)?
+                std.sys.Stdio.write_out("${std.json.encode(answer)}\n")?
+            }
+        }
     }
+}
 ```
 
 ## Survive a restart
@@ -81,7 +87,7 @@ provide { agent_native.Sqlite("support.sqlite") } {
     let waiting = assistant.drive(id)? // saved, waiting for approval
 
     // Hours later, from any process:
-    agent.resolve(id, "c1", .Approve(true))?
+    agent.resolve(id, waiting.operations[0].call.id.clone(), .Approve(true))?
     let done = assistant.drive(id)?
 }
 ```
