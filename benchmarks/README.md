@@ -1,5 +1,7 @@
 # agent-rs and Dracula latency
 
+The [build and footprint benchmark](compile.md) covers clean and incremental compile time, executable size, memory, and startup.
+
 The [latest measurements](borrowed.md) compare borrowed requests and inline execution with Rust and the [first optimization pass](optimized.md). The figures below describe the original Blood port.
 
 On this Mac, Rust completed all six in-memory workloads faster. For four sequential tool rounds on a new conversation, the median was 20.62 µs in Rust and 235.42 µs in Blood. The extra 215 µs is engine overhead with immediate replies. A remote model or tool would add its own latency.
