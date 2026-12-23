@@ -1,0 +1,35 @@
+namespace kernel
+
+@deriver(kernel.derive_schema)
+pub trait Schema {
+    fn schema() -> str
+}
+
+// Intentionally narrow. Unsupported required field types fail the build.
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let fields = s.fields()
+    if fields.is_empty() { return .Refuse { field: "", reason: "expected a nonempty argument record" } }
+    let props = ""
+    let required = ""
+    for f in fields {
+        if !(f.default is .Required) || f.refined.is_some() {
+            return .Refuse { field: f.name.clone(), reason: "expected plain required field" }
+        }
+        let kind = match std.meta.ty_node(s, f.ty) {
+            .Scalar { kind: .U64 } => r#"{"type":"integer","minimum":0,"maximum":18446744073709551615}"#
+            .Bool => r#"{"type":"boolean"}"#
+            .Str => r#"{"type":"string"}"#
+            _ => return .Refuse { field: f.name.clone(), reason: "unsupported tool field" }
+        }
+        if !props.is_empty() { props.push(","); required.push(",") }
+        let key = std.json.encode(f.name)
+        props.push(key)
+        props.push(":")
+        props.push(kind)
+        required.push(key)
+    }
+    let schema = "{\"type\":\"object\",\"properties\":{$props},\"required\":[$required],\"additionalProperties\":false}"
+    let literal = std.meta.str_lit(mut b, schema)
+    std.meta.emit_one(b, "schema", .Default, literal)
+}

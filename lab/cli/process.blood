@@ -1,0 +1,38 @@
+namespace trial.process
+
+// The parent test kills us between observing the external effect and
+// recording the receipt. Recovery must never call this layer again.
+priv layer External: kernel.Tool needs { std.sys.Clock, std.sys.Stdio } {
+    fn invoke(call: kernel.Echo) -> u64 {
+        std.sys.Stdio.eprintln("effect ${call.n}")
+        std.sys.Clock.sleep(std.time.millis(4000))
+        call.n
+    }
+}
+
+pub fn main() fails { kernel.Error, std.sys.IoError } {
+    provide { std.sys.Host, ledger.Driver, kernel.Tool.Local } {
+        let args = std.os.args()
+        if args.len() != 2 { fail kernel.Error.Invalid }
+        let agent = kernel.Agent.new(42, 1)?
+        provide { ledger.Sqlite(args[0].clone()) } {
+            let h = match args[1] {
+                "create" => agent.submit(1, 9, 0, r#"{"n":42}"#)?
+                "dispatch" => {
+                    let _ = kernel.Journal.append(kernel.Journal.head(1)?, .Approve)?
+                    provide { External } { agent.drive(1)? }
+                }
+                "recover" => { provide { External } { agent.drive(1)? } }
+                "reconcile" => kernel.Journal.append(kernel.Journal.head(1)?, .Reconcile(42))?
+                "next" => {
+                    let second = agent.submit(2, 9, 2, r#"{"n":11}"#)?
+                    let _ = kernel.Journal.append(second, .Approve)?
+                    agent.drive(2)?
+                }
+                _ => fail kernel.Error.Invalid
+            }
+            assert kernel.replay(h.run)? == h
+            std.sys.Stdio.write_out(std.json.encode(h))?
+        }
+    }
+}

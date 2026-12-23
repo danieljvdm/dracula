@@ -1,0 +1,83 @@
+namespace runner
+
+@derive(Eq, Hash, Show)
+priv struct State {
+    head: kernel.Head
+    old: Option<kernel.Head> = .None
+    effects: u64 = 0
+    stale_write: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Action { Approve, Claim, Dispatch, Effect, Finish, Reconcile, Stale }
+@derive(Copy)
+priv struct Protocol {}
+
+impl verify.Named<Action> for Protocol {
+    fn action_name(_m: Self, a: Action) -> str { std.text.show(a) }
+}
+
+impl verify.Model<State, Action> for Protocol {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(.{ head: .{ run: 1, conversation: 1, binding: 1, prior_seq: 0, limit: 1 } })
+    }
+    fn actions(_m: Self, s: State, mut out: Vec<Action>) {
+        if s.old.is_some() { out.push(.Stale) }
+        match s.head.phase {
+            .Pending => out.push(.Approve)
+            .Ready => {
+                if s.head.generation < 2 { out.push(.Claim) }
+                if s.head.generation > 0 { out.push(.Dispatch) }
+            }
+            .Sent => {
+                // Crash before the effect or after it but before the receipt.
+                out.push(.Claim)
+                if s.effects == 0 { out.push(.Effect) } else { out.push(.Finish) }
+            }
+            .Unknown => out.push(.Reconcile)
+            .Done => ()
+        }
+    }
+    fn step(_m: Self, s: State, action: Action) -> Option<State> {
+        let next = s.clone()
+        if action is .Effect {
+            next.effects += 1
+            return .Some(next)
+        }
+        if action is .Stale {
+            let .Some(old) = s.old else { return .None }
+            let event = if old.phase is .Sent { kernel.Event.Complete(7) } else { kernel.Event.Dispatch }
+            next.stale_write = !((try kernel.fenced(s.head, old, event)) is .Err(.Stale))
+            next.old = .None
+            return .Some(next)
+        }
+        let event: kernel.Event = match action {
+            .Approve => .Approve
+            .Dispatch => .Dispatch
+            .Claim => .Claim
+            .Finish => .Complete(7)
+            .Reconcile => .Reconcile(7)
+            _ => return .None
+        }
+        if s.head.generation > 0 && s.head.phase is .Ready | .Sent { next.old = .Some(s.head) }
+        let .Ok(h) = try kernel.fenced(s.head, s.head, event) else { return .None }
+        next.head = h
+        .Some(next)
+    }
+    fn check(_m: Self, s: State, mut broken: Vec<verify.FailureId>) {
+        let h = s.head
+        let illegal = !(h.phase is .Ready && h.generation > 0) && (try kernel.apply(h, .Dispatch)).is_ok()
+        if illegal || s.stale_write || h.spent > h.limit || s.effects > h.spent.to_u64() || h.generation > h.revision ||
+            (h.phase is .Sent | .Unknown | .Done && h.spent != 1) ||
+            (h.phase is .Pending | .Ready && h.spent != 0) {
+            broken.push(verify.FailureId.invariant("journal", .Custom("stale write or invalid charge")))
+        }
+    }
+}
+
+test "finite recovery model exhausts every reachable state" {
+    let spec = verify.spec<Protocol, State, Action>(Protocol {})
+    let space = spec.explore(.{ name: "journal", deadlock: false })
+    assert space.is_exhausted()
+    assert space.states_len() == 32
+}

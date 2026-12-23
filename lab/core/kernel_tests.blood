@@ -1,0 +1,147 @@
+namespace kernel
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn parse_echo(raw: [u8]) -> u64 fails { Error } {
+    decode(validate(raw)?)?.n
+}
+
+test "cursor boundaries and static schema" {
+    assert parse_echo(r#"{"n":27}"#)? == 27
+    assert (try validate("[] {}")).is_err()
+    assert (try validate("")).is_err()
+    assert (try validate([34u8, 255u8, 34u8])).is_err()
+    assert (try parse_echo(r#"{"n":-1}"#)).is_err()
+    assert (try Agent.new(1, 0)).is_err()
+    assert (try Agent.new(1, 1025)).is_err()
+    assert echo_schema() == r#"{"type":"object","properties":{"n":{"type":"integer","minimum":0,"maximum":18446744073709551615}},"required":["n"],"additionalProperties":false}"#
+}
+
+@budget(max_heap_allocs: 1, max_buffer_copies: 0)
+priv fn context(entries: [HistoryEntry], mut dst: std.bytes.Bytes) fails { Error } {
+    render(entries, 2, 12, mut dst)?
+}
+
+test "request rendering borrows entries and reuses output" {
+    let entries: Vec<HistoryEntry> = [
+        HistoryEntry.new(1, std.bytes.of_str("1"))?,
+        HistoryEntry.new(2, std.bytes.of_str(" {\"x\":2}"))?,
+        HistoryEntry.new(3, std.bytes.of_str("3"))?
+    ]
+    let dst = std.bytes.Bytes.with_capacity(64)
+    render(entries, 1, 3, mut dst)?
+    context(entries, mut dst)?
+    assert dst.to_str()? == "[1, {\"x\":2}]"
+    render(entries, 3, 2, mut dst)?
+    assert dst.to_str()? == "[]"
+    render(entries, 3, 3, mut dst)?
+    assert dst.to_str()? == "[3]"
+    assert (try render(entries, 3, 1, mut dst)) is .Err(.Budget)
+    assert (try parse_echo(r#"{"n":2,"bad":3}"#)).is_err()
+}
+
+test "head encoding has a strict size and rejects extra bytes" {
+    let head = Agent.new(1, 1)?.start(1, 1, 0)?
+    let invalid = head
+    invalid.phase = .Ready
+    assert (try check_head(invalid)) is .Err(.Corrupt)
+    invalid.phase = .Sent
+    invalid.revision = 2
+    invalid.generation = 1
+    invalid.spent = 1
+    assert (try check_head(invalid)) is .Err(.Corrupt)
+    let bytes = pack(head)
+    assert bytes.len() <= 128
+    assert unpack<Head>(bytes.slice(0, bytes.len()))? == head
+    bytes.push(0u8)
+    assert (try unpack<Head>(bytes.slice(0, bytes.len()))).is_err()
+    assert (try unpack<Head>([65u8, 1u8, 128u8])).is_err()
+}
+
+test "approval, fencing, budget and replay" {
+    provide { Journal.InMemory, Tool.Local } {
+        let a = Agent.new(5, 1)?
+        let h = a.submit(1, 1, 0, r#"{"n":22}"#)?
+        provide { Journal.Approval(false) } {
+            assert (try Journal.append(h, .Approve)) is .Err(.Blocked)
+        }
+        let ready = Journal.append(h, .Approve)?
+        assert (try Journal.append(h, .Approve)) is .Err(.Stale)
+        provide { Journal.Budget(0) } {
+            assert (try a.drive(1)) is .Err(.Budget)
+        }
+        assert Journal.head(1)?.spent == 0
+        assert (try Journal.append(ready, .Claim)) is .Err(.Stale)
+        let done = a.drive(1)?
+        assert done.phase is .Done && done.result == 22 && done.spent == 1
+        assert replay(1)? == done
+        let second = a.submit(2, 1, 2, r#"{"n":7}"#)?
+        assert second.prior_seq == 2
+        assert (try a.submit(3, 1, 2, r#"{"n":7}"#)) is .Err(.Stale)
+        assert Journal.entry(1, 2)?.raw == std.bytes.of_str("22")
+    }
+}
+
+test "replay at every commit boundary delivers at most one effect" {
+    for boundary in 1..5 {
+        provide { Journal.InMemory, Trace.Memory, Tool.Local } {
+            provide { Tool.Record } {
+                let a = Agent.new(7, 1)?
+                let first = a.submit(1, 1, 0, r#"{"n":11}"#)?
+                let attempt = provide { Journal.CrashAfter(boundary) } {
+                    try {
+                        let _ = Journal.append(first, .Approve)?
+                        a.drive(1)?
+                    }
+                }
+                assert attempt is .Err(.Crashed)
+                let recovered = a.drive(1)?
+                if boundary == 3 {
+                    assert recovered.phase is .Unknown && Trace.values().is_empty()
+                    let _ = Journal.append(recovered, .Reconcile(0))?
+                } else {
+                    assert recovered.phase is .Done && Trace.values() == [11u64]
+                }
+                let last = a.drive(1)?
+                assert last == replay(1)? && last.spent == 1
+                assert Trace.values().len() <= 1
+            }
+        }
+    }
+}
+
+priv layer Journal.LoseResult: Journal needs { Journal } {
+    fn append(before: Head, event: Event) -> Head fails { Error } {
+        if event is .Complete(_) { fail .Crashed }
+        Journal.append(before, event)?
+    }
+    ..
+}
+
+test "lost receipt never repeats the effect" {
+    provide { Journal.InMemory, Trace.Memory, Tool.Local } {
+        let a = Agent.new(3, 1)?
+        let h = a.submit(6, 1, 0, r#"{"n":42}"#)?
+        let _ = Journal.append(h, .Approve)?
+        provide { Tool.Record } {
+            provide { Journal.LoseResult } { assert (try a.drive(6)) is .Err(.Crashed) }
+            let uncertain = a.drive(6)?
+            assert uncertain.phase is .Unknown && uncertain.spent == 1
+            let done = Journal.append(uncertain, .Reconcile(42))?
+            assert Trace.values() == [42u64] && done == replay(6)?
+        }
+    }
+}
+
+test "replay a completed call under a read-only grant for one run" {
+    provide { Journal.InMemory, Tool.Local } {
+        let a = Agent.new(5, 1)?
+        let h = a.submit(1, 1, 0, r#"{"n":87}"#)?
+        provide { Receipt.ForRun(1) } {
+            assert (try recorded(.{ n: 87 })) is .Err(.Blocked)
+            let _ = Journal.append(h, .Approve)?
+            let _ = a.drive(1)?
+            assert recorded(.{ n: 87 })? == 87
+            assert (try recorded(.{ n: 88 })) is .Err(.Stale)
+        }
+    }
+}

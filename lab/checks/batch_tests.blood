@@ -1,0 +1,9 @@
+namespace runner
+
+test "ordered batch and inline singleton" {
+    provide { std.tasks.PoolTasks, kernel.Tool.Local } {
+        let calls: Vec<kernel.Echo> = [.{ n: 2 }, .{ n: 7 }, .{ n: 1 }, .{ n: 4 }]
+        assert evaluate(calls, 2) == [2u64,7u64,1u64,4u64]
+        assert evaluate(calls[0..1], 2) == [2u64]
+    }
+}

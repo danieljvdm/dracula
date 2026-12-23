@@ -1,0 +1,111 @@
+namespace ledger
+
+pub bundle Driver = { Sql }
+
+priv extern service Sql {
+    fn open(path: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "lab_open"
+    fn close(db: std.ffi.MutPtr<u8>) = "lab_close"
+    fn tx(db: std.ffi.MutPtr<u8>, op: i32) -> i32 = "lab_tx"
+    fn read(db: std.ffi.MutPtr<u8>, kind: i32, id: u64, seq: u64, mut out: [u8]) -> i64 = "lab_read"
+    fn create(db: std.ffi.MutPtr<u8>, run: u64, conversation: u64, prior: u64,
+        state: [u8], input: [u8]) -> i32 = "lab_create"
+    fn append(db: std.ffi.MutPtr<u8>, run: u64, rev: u64, conversation: u64, seq: u64,
+        old: [u8], next: [u8], event: [u8], raw: [u8]) -> i32 = "lab_append"
+}
+
+priv fn open(path: str) -> std.ffi.MutPtr<u8> needs { Sql } fails { kernel.Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Invalid }
+        let .Some(db) = Sql.open(name) else { fail .Storage }
+        db
+    }
+}
+
+priv fn close_db(db: std.ffi.MutPtr<u8>) needs { Sql } { Sql.close(db) }
+
+priv linear struct Tx { db: std.ffi.MutPtr<u8> }
+
+priv fn begin(db: std.ffi.MutPtr<u8>) -> Tx needs { Sql } fails { kernel.Error } {
+    if Sql.tx(db, 0) != 0 { fail .Storage }
+    Tx { db }
+}
+
+priv fn finish(move tx: Tx, changed: i32) needs { Sql } fails { kernel.Error } {
+    let Tx { db } = move tx
+    if changed == 1 && Sql.tx(db, 1) == 0 { return }
+    let rolled_back = Sql.tx(db, 2) == 0
+    if changed == 0 && rolled_back { fail .Stale }
+    fail .Storage
+}
+
+priv fn load<T: bind.Pack>(db: std.ffi.MutPtr<u8>, kind: i32, id: u64, seq: u64)
+    -> T needs { Sql } fails { kernel.Error } {
+    let bytes: [u8; 512] = [0u8; 512]
+    let n = Sql.read(db, kind, id, seq, mut bytes)
+    if n == -2 { fail .Missing }
+    if n < 0 { fail .Storage }
+    if n > 512 { fail .Corrupt }
+    kernel.unpack<T>(bytes[0..n.to_u64()])?
+}
+
+pub layer Sqlite(move path: str): kernel.Journal needs { Sql } fails { kernel.Error } {
+    let db: std.ffi.MutPtr<u8> = open(path)?
+    defer close_db(db)
+    fn create(h: kernel.Head, input: kernel.Input) fails { kernel.Error } {
+        kernel.check_origin(h)?
+        let bytes = kernel.pack(h)
+        let tx = begin(db)?
+        let rc = Sql.create(db, h.run, h.conversation, h.prior_seq, bytes.slice(0, bytes.len()), input.bytes())
+        finish(move tx, rc)?
+    }
+    fn head(run: u64) -> kernel.Head fails { kernel.Error } {
+        let h = load<kernel.Head>(db, 0, run, 0)?
+        if h.run != run { fail .Corrupt }
+        kernel.check_head(h)?
+        h
+    }
+    fn origin(run: u64) -> kernel.Head fails { kernel.Error } {
+        let h = load<kernel.Head>(db, 1, run, 0)?
+        if h.run != run { fail .Corrupt }
+        kernel.check_origin(h)?
+        h
+    }
+    fn event(run: u64, revision: u64) -> kernel.Event fails { kernel.Error } {
+        load<kernel.Event>(db, 2, run, revision)?
+    }
+    fn append(before: kernel.Head, event: kernel.Event) -> kernel.Head fails { kernel.Error } {
+        kernel.check_head(before)?
+        let next = kernel.apply(before, event)?
+        let a = kernel.pack(before)
+        let b = kernel.pack(next)
+        let c = kernel.pack(event)
+        let dst = std.bytes.Bytes.new()
+        if next.phase is .Done { dst.push_u64(next.result) }
+        let tx = begin(db)?
+        let rc = Sql.append(db, next.run, next.revision.to_u64(), next.conversation, next.prior_seq + 2,
+            a.slice(0, a.len()), b.slice(0, b.len()), c.slice(0, c.len()), dst.view_of())
+        finish(move tx, rc)?
+        next
+    }
+    fn argument(conversation: u64, seq: u64) -> kernel.Echo fails { kernel.Error } {
+        let bytes: [u8; 256] = [0u8; 256]
+        let n = Sql.read(db, 3, conversation, seq, mut bytes)
+        if n < 0 { fail .Storage }
+        if n > 1048576 { fail .Corrupt }
+        if n <= 256 { return kernel.decode(kernel.validate(bytes[0..n.to_u64()])?)? }
+        let large: Vec<u8> = Vec.filled(n.to_u64(), 0)
+        if Sql.read(db, 3, conversation, seq, mut large) != n { fail .Storage }
+        kernel.decode(kernel.validate(large)?)?
+    }
+    fn entry(conversation: u64, seq: u64) -> kernel.HistoryEntry fails { kernel.Error } {
+        let bytes: Vec<u8> = Vec.filled(256, 0)
+        let n = Sql.read(db, 3, conversation, seq, mut bytes)
+        if n == -2 { fail .Missing }
+        if n < 0 { fail .Storage }
+        if n > 1048576 { fail .Corrupt }
+        let refill = n.to_u64() > bytes.len()
+        bytes.resize_u8(n.to_u64(), 0)
+        if refill && Sql.read(db, 3, conversation, seq, mut bytes) != n { fail .Storage }
+        kernel.HistoryEntry.new(seq, move bytes)?
+    }
+}

@@ -1,0 +1,166 @@
+namespace kernel
+
+// Create and append are atomic. append compares the entire old head, including
+// the generation and revision. Event 1 produces revision 1.
+pub service Journal {
+    fn create(h: Head, input: Input) fails { Error }
+    fn head(run: u64) -> Head fails { Error }
+    fn origin(run: u64) -> Head fails { Error }
+    fn append(before: Head, event: Event) -> Head fails { Error }
+    fn event(run: u64, revision: u64) -> Event fails { Error }
+    fn entry(conversation: u64, seq: u64) -> HistoryEntry fails { Error }
+    fn argument(conversation: u64, seq: u64) -> Echo fails { Error }
+}
+
+pub fn check_origin(h: Head) fails { Error } {
+    check_head(h)?
+    if h.revision != 0 || !(h.phase is .Pending) || h.result != 0 { fail .Invalid }
+}
+
+priv struct Run { first: Head, latest: Head, call: Echo, events: Vec<Event> }
+priv struct Log { conversation: u64, entry: HistoryEntry }
+priv struct Rows { runs: Vec<Run> = [], log: Vec<Log> = [] }
+
+priv fn insert(mut rows: Rows, h: Head, input: Input) fails { Error } {
+    check_origin(h)?
+    for run in rows.runs { if run.first.run == h.run { fail .Stale } }
+    let tip: u64 = 0
+    for row in rows.log { if row.conversation == h.conversation { tip = row.entry.seq } }
+    if tip != h.prior_seq { fail .Stale }
+    rows.runs.push(.{ first: h, latest: h, call: input.call, events: [] })
+    rows.log.push(.{ conversation: h.conversation, entry: .{ seq: tip + 1, raw: input.bytes().to_vec() } })
+}
+
+priv fn update(mut rows: Rows, h: Head, e: Event) -> Head fails { Error } {
+    for r in mut rows.runs {
+        if r.latest.run != h.run { continue }
+        let next = fenced(r.latest, h, e)?
+        r.latest = next
+        r.events.push(e)
+        if next.phase is .Done {
+            let dst = std.bytes.Bytes.new()
+            dst.push_u64(next.result)
+            rows.log.push(.{ conversation: h.conversation,
+                entry: .{ seq: h.prior_seq + 2, raw: std.bytes.Bytes.into_vec(move dst) } })
+        }
+        return next
+    }
+    fail .Missing
+}
+
+pub layer Journal.InMemory: Journal {
+    let rows: Mutex<Rows> = Mutex.new(Rows {})
+    fn create(h: Head, input: Input) fails { Error } {
+        let outcome = rows.with { mut state => try insert(mut state, h, input) }
+        if outcome is .Err(e) { fail e }
+    }
+    fn head(run: u64) -> Head fails { Error } {
+        let found: Option<Head> = rows.with { state =>
+            for r in state.runs { if r.latest.run == run { return Option.Some(r.latest) } }
+            Option.None
+        }
+        let .Some(h) = found else { fail .Missing }
+        h
+    }
+    fn origin(run: u64) -> Head fails { Error } {
+        let found: Option<Head> = rows.with { state =>
+            for r in state.runs { if r.first.run == run { return Option.Some(r.first) } }
+            Option.None
+        }
+        let .Some(h) = found else { fail .Missing }
+        h
+    }
+    fn append(before: Head, event: Event) -> Head fails { Error } {
+        let outcome = rows.with { mut state => try update(mut state, before, event) }
+        match move outcome { .Ok(h) => h, .Err(e) => fail e }
+    }
+    fn event(run: u64, revision: u64) -> Event fails { Error } {
+        let found: Option<Event> = rows.with { state =>
+            for r in state.runs {
+                if r.latest.run == run && revision > 0 && revision <= r.events.len() {
+                    return Option.Some(r.events[revision - 1])
+                }
+            }
+            Option.None
+        }
+        let .Some(e) = found else { fail .Missing }
+        e
+    }
+    fn argument(conversation: u64, seq: u64) -> Echo fails { Error } {
+        let found: Option<Echo> = rows.with { state =>
+            for r in state.runs {
+                if r.first.conversation == conversation && r.first.prior_seq + 1 == seq {
+                    return Option.Some(r.call)
+                }
+            }
+            Option.None
+        }
+        let .Some(call) = found else { fail .Missing }
+        call
+    }
+    fn entry(conversation: u64, seq: u64) -> HistoryEntry fails { Error } {
+        let found: Option<HistoryEntry> = rows.with { state =>
+            for row in state.log {
+                if row.conversation == conversation && row.entry.seq == seq { return Option.Some(row.entry.clone()) }
+            }
+            Option.None
+        }
+        let .Some(e) = move found else { fail .Missing }
+        e
+    }
+}
+
+// Composable policies can tighten the protocol, never widen it.
+pub layer Journal.Approval(granted: bool): Journal needs { Journal } {
+    fn append(before: Head, event: Event) -> Head fails { Error } {
+        if event is .Approve && !granted { fail .Blocked }
+        Journal.append(before, event)?
+    }
+    ..
+}
+
+pub layer Journal.Budget(limit: u64): Journal needs { Journal } {
+    fn append(before: Head, event: Event) -> Head fails { Error } {
+        if event is .Dispatch && before.spent.to_u64() >= limit { fail .Budget }
+        Journal.append(before, event)?
+    }
+    ..
+}
+
+// Simulates loss of the acknowledgement after revision n has committed.
+pub layer Journal.CrashAfter(n: u64): Journal needs { Journal } {
+    fn append(before: Head, event: Event) -> Head fails { Error } {
+        let next = Journal.append(before, event)?
+        if next.revision == n { fail .Crashed }
+        next
+    }
+    ..
+}
+
+pub fn replay(run: u64) -> Head needs { Journal } fails { Error } {
+    let h = Journal.origin(run)?
+    check_origin(h)?
+    let latest = Journal.head(run)?
+    for i in 0..latest.revision.to_u64() { h = apply(h, Journal.event(run, i + 1)?)? }
+    if h != latest { fail .Corrupt }
+    h
+}
+
+// The host pins the run. Replay clients get only this read capability.
+pub service Receipt {
+    fn read() -> (Echo, u64) fails { Error }
+}
+
+pub layer Receipt.ForRun(run: u64): Receipt needs { Journal } {
+    fn read() -> (Echo, u64) fails { Error } {
+        let h = replay(run)?
+        if !(h.phase is .Done) { fail .Blocked }
+        (Journal.argument(h.conversation, h.prior_seq + 1)?, h.result)
+    }
+}
+
+pub fn recorded(call: Echo) -> u64 needs { Receipt } fails { Error } {
+    let (expected, value) = Receipt.read()?
+    if expected.n != call.n { fail .Stale }
+    value
+}

@@ -1,0 +1,73 @@
+namespace trial
+
+// Matched components only. The production benchmarks exercise a larger API.
+@derive(std.Json)
+priv struct ResultRow {
+    name: str, iterations: u64, ns: u64, allocations: u64, copies: u64, bytes: u64
+}
+
+@inline(never)
+priv fn via_dom(raw: str) -> u64 fails { std.json.Bad } {
+    let v = std.json.Value.parse(raw)?
+    std.json.decode<kernel.Echo>(v.encode())?.n
+}
+
+@inline(never)
+priv fn direct(raw: str) -> u64 fails { kernel.Error } {
+    kernel.decode(kernel.validate(raw)?)?.n
+}
+
+@inline(never)
+priv fn text(h: kernel.Head) -> kernel.Head fails { std.json.Bad } {
+    std.json.decode<kernel.Head>(std.json.encode(h))?
+}
+
+@inline(never)
+priv fn binary(h: kernel.Head) -> kernel.Head fails { kernel.Error } {
+    let b = kernel.pack(h)
+    kernel.unpack<kernel.Head>(b.slice(0, b.len()))?
+}
+
+priv fn bench(name: str, n: u64, raw: str, h: kernel.Head)
+    -> ResultRow fails { kernel.Error, std.json.Bad } {
+    let checksum: u64 = 0
+    let bytes = match name {
+        "json" => std.json.encode(h).len()
+        "pack" => kernel.pack(h).len()
+        _ => raw.len()
+    }
+    let alloc = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let start = std.perf.now_ns()
+    match name {
+        "dom" => { for _ in 0..n { checksum += via_dom(raw)?.black_box() } }
+        "bytes" => { for _ in 0..n { checksum += direct(raw)?.black_box() } }
+        "json" => { for _ in 0..n { checksum += text(h)?.result.black_box() } }
+        "pack" => { for _ in 0..n { checksum += binary(h)?.result.black_box() } }
+        _ => fail kernel.Error.Invalid
+    }
+    let elapsed = std.perf.now_ns() - start
+    let used = std.perf.heap_allocs() - alloc
+    let copied = std.perf.buffer_copies() - copies
+    assert checksum == n * 42
+    .{ name: name.clone(), iterations: n, ns: elapsed, allocations: used, copies: copied, bytes }
+}
+
+pub fn main() fails { kernel.Error, std.json.Bad, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let raw = r#"{"n":42}"#
+        let h = kernel.Head { run: 17, conversation: 2, binding: 3, limit: 1, prior_seq: 1024,
+            revision: 4, generation: 1, spent: 1, phase: .Done, result: 42 }
+        assert direct(raw)? == via_dom(raw)? && text(h)? == h && binary(h)? == h
+        let rows: Vec<ResultRow> = []
+        let names: Vec<str> = ["dom", "bytes", "json", "pack"]
+        for i in 0..12 {
+            for j in 0..names.len() {
+                let k = if i % 2 == 0 { j } else { names.len() - 1 - j }
+                let _ = bench(names[k], 500, raw, h)?
+                rows.push(bench(names[k], 20000, raw, h)?)
+            }
+        }
+        std.sys.Stdio.write_out(std.json.encode(rows))?
+    }
+}

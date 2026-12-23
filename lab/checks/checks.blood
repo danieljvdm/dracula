@@ -1,0 +1,43 @@
+namespace runner
+
+// This is the pure tool batch scheduler, separate from durable dispatch.
+pub fn evaluate(calls: [kernel.Echo], width: kernel.Quota) -> Vec<u64>
+    needs { kernel.Tool, std.tasks.Tasks } {
+    let values: Vec<u64> = Vec.with_capacity(calls.len())
+    if calls.len() < 2 || width == 1 {
+        for c in calls { values.push(kernel.Tool.invoke(c)) }
+        return values
+    }
+    // 0.0.19 requires a literal scope limit. A smaller runtime
+    // quota further limits the number of calls in each window.
+    let lanes: u64 = width
+    let offset: u64 = 0
+    while offset < calls.len() {
+        let n = std.num.min(calls.len() - offset, std.num.min(4u64, lanes))
+        if n == 1 { values.push(kernel.Tool.invoke(calls[offset])); break }
+        scope(max_concurrency = 4) {
+            let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for i in offset..(offset + n) {
+                let task = fork { kernel.Tool.invoke(calls[i]) }
+                tasks.push_linear(move task)
+            }
+            Vec.drain_with(move tasks) { move job => values.push(std.tasks.Task.join_ok(move job)) }
+        }
+        offset += n
+    }
+    values
+}
+
+@derive(Copy)
+pub enum IoError { Deadline, Cancelled }
+
+// Only the I/O boundary pays for timing and cancellation. This simulated
+// transport can be driven entirely with virtual time.
+pub fn exchange(token: std.tasks.CancelToken, deadline_ns: u64, latency_ns: u64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { IoError } {
+    if token.is_cancelled() { fail .Cancelled }
+    let room = std.u64.saturating_sub(deadline_ns, std.sys.Clock.now())
+    if room == 0 { fail .Deadline }
+    if token.wait_timeout(std.num.min(room, latency_ns)) { fail .Cancelled }
+    if std.sys.Clock.now() >= deadline_ns { fail .Deadline }
+}

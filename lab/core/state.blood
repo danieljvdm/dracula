@@ -1,0 +1,100 @@
+namespace kernel
+
+@derive(Copy, Eq, Hash, Show, std.Json, bind.Pack)
+pub enum Phase { Pending, Ready, Sent, Unknown, Done }
+
+@derive(Copy, Eq, Hash, Show, std.Json, bind.Pack)
+pub struct Head {
+    pub run: u64, pub conversation: u64, pub prior_seq: u64
+    pub binding: u64, pub limit: u16
+    pub revision: u32 = 0, pub generation: u32 = 0
+    pub phase: Phase = .Pending, pub spent: u16 = 0, pub result: u64 = 0
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json, bind.Pack)
+pub enum Event { Approve, Claim, Dispatch, Complete(u64), Reconcile(u64) }
+
+pub fn Agent.start(a: Agent, run: u64, conversation: u64, prior: u64) -> Head fails { Error } {
+    let max_id = std.i64.MAX.to_u64()
+    if run == 0 || run > max_id || conversation == 0 || conversation > max_id ||
+        prior % 2 != 0 || prior > max_id - 2 { fail .Invalid }
+    let limit: u64 = a.limit
+    .{ run, conversation, prior_seq: prior, binding: a.binding, limit: limit.to_u16() }
+}
+
+pub fn check_head(h: Head) fails { Error } {
+    let max_id = std.i64.MAX.to_u64()
+    // Claims advance revision and generation together. Only approval,
+    // dispatch and completion advance the revision on its own.
+    let steps: u32 = match h.phase {
+        .Pending => 0
+        .Ready => 1
+        .Sent | .Unknown => 2
+        .Done => 3
+    }
+    if h.run == 0 || h.run > max_id || h.conversation == 0 || h.conversation > max_id ||
+        h.prior_seq > max_id - 2 || h.prior_seq % 2 != 0 || h.binding == 0 ||
+        h.limit == 0 || h.limit > 1024 || h.generation > h.revision ||
+        h.revision - h.generation != steps ||
+        (h.phase is .Pending && h.generation != 0) ||
+        (h.phase is .Unknown && h.generation < 2) ||
+        (!(h.phase is .Done) && h.result != 0) ||
+        (h.phase is .Pending | .Ready && h.spent != 0) ||
+        (h.phase is .Sent | .Unknown | .Done && (h.spent != 1 || h.generation == 0)) {
+        fail .Corrupt
+    }
+}
+
+pub fn apply(h: Head, event: Event) -> Head fails { Error } {
+    if h.revision == std.u32.MAX || h.generation > h.revision || h.spent > h.limit {
+        fail .Corrupt
+    }
+    let next = h
+    match event {
+        .Approve if h.phase is .Pending => next.phase = .Ready
+        .Claim if h.phase is .Ready | .Sent => {
+            next.generation += 1
+            if h.phase is .Sent { next.phase = .Unknown }
+        }
+        .Dispatch if h.phase is .Ready && h.generation > 0 => {
+            if h.spent >= h.limit { fail .Budget }
+            next.spent += 1
+            next.phase = .Sent
+        }
+        .Complete(value) if h.phase is .Sent => {
+            next.phase = .Done
+            next.result = value
+        }
+        .Reconcile(value) if h.phase is .Unknown => {
+            next.phase = .Done
+            next.result = value
+        }
+        _ => fail .Blocked
+    }
+    next.revision += 1
+    next
+}
+
+pub fn pack<T: bind.Pack>(v: T) -> buf<u8> {
+    let out = std.buf.new<u8>()
+    out.push(65u8)
+    out.push(1u8)
+    bind.Pack.pack(v, mut out)
+    out
+}
+
+pub fn unpack<T: bind.Pack>(bytes: [u8]) -> T fails { Error } {
+    if bytes.len() > 512 { fail .Corrupt }
+    let reader = bind.reader_with_budget(0, 4096, 16)
+    try {
+        bind.expect_header(bytes, mut reader, "A", 1)?
+        let v = bind.Pack.unpack<T>(bytes, mut reader)?
+        bind.finished(bytes, reader)?
+        v
+    } catch { std.Malformed { .. } => fail .Corrupt }
+}
+
+pub fn fenced(current: Head, expected: Head, event: Event) -> Head fails { Error } {
+    if current != expected { fail .Stale }
+    apply(current, event)?
+}

@@ -1,0 +1,85 @@
+namespace kernel
+
+// A capability-free, statically typed tool. No string lookup, scheduler or
+// dynamic model provider is involved in the single-call path.
+pub shareable service Tool {
+    fn invoke(call: Echo) -> u64
+}
+
+pub layer Tool.Local: Tool {
+    fn invoke(call: Echo) -> u64 { call.n }
+}
+
+pub shareable service Trace {
+    fn record(value: u64)
+    fn values() -> Vec<u64>
+}
+
+pub layer Trace.Memory: Trace {
+    let log: Mutex<Vec<u64>> = Mutex.new([])
+    fn record(value: u64) { log.with { mut items => items.push(value) } }
+    fn values() -> Vec<u64> { log.with { items => items.clone() } }
+}
+
+pub layer Tool.Record: Tool needs { Tool, Trace } {
+    fn invoke(call: Echo) -> u64 {
+        let result = Tool.invoke(call)
+        Trace.record(result)
+        result
+    }
+}
+
+pub linear struct Lease { priv current: Head }
+pub linear struct BudgetReservation { priv before: Head }
+pub linear struct DispatchedIntent { priv dispatched: Head }
+
+priv fn claim(h: Head) -> Lease needs { Journal } fails { Error } {
+    if !(h.phase is .Ready) { fail .Blocked }
+    Lease { current: Journal.append(h, .Claim)? }
+}
+
+priv fn reserve(move lease: Lease) -> BudgetReservation fails { Error } {
+    let Lease { current } = move lease
+    if current.spent >= current.limit { fail .Budget }
+    BudgetReservation { before: current }
+}
+
+priv fn dispatch(move reservation: BudgetReservation) -> DispatchedIntent needs { Journal } fails { Error } {
+    let BudgetReservation { before } = move reservation
+    let h = Journal.append(before, .Dispatch)?
+    DispatchedIntent { dispatched: h }
+}
+
+priv fn execute(move intent: DispatchedIntent, call: Echo) -> Head needs { Tool, Journal } fails { Error } {
+    let value = Tool.invoke(call)
+    let DispatchedIntent { dispatched } = move intent
+    Journal.append(dispatched, .Complete(value))?
+}
+
+// Keep the checked raw input and the matching decoded value together.
+// The memory journal can retain the scalar without reparsing at dispatch.
+@derive(Copy)
+pub struct Input { priv payload: Payload, priv call: Echo }
+
+pub fn Input.bytes(input: Input) -> [u8] { input.payload.bytes() }
+
+pub fn Agent.submit(a: Agent, run: u64, conversation: u64, prior: u64, raw: [u8]) -> Head
+    needs { Journal } fails { Error } {
+    let h = a.start(run, conversation, prior)?
+    let payload = validate(raw)?
+    Journal.create(h, Input { payload, call: decode(payload)? })?
+    h
+}
+
+// A lost outcome is never automatically dispatched again.
+pub fn Agent.drive(a: Agent, run: u64) -> Head needs { Journal, Tool } fails { Error } {
+    let h = Journal.head(run)?
+    if h.binding != a.binding || h.limit.to_u64() != a.limit { fail .Stale }
+    if h.phase is .Sent { return Journal.append(h, .Claim)? }
+    if !(h.phase is .Ready) { return h }
+    let args = Journal.argument(h.conversation, h.prior_seq + 1)?
+    let owner = claim(h)?
+    let charge = reserve(move owner)?
+    let intent = dispatch(move charge)?
+    execute(move intent, args)?
+}

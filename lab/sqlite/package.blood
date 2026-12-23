@@ -1,0 +1,5 @@
+Package {
+    name: "ledger"
+    deps: [Dep { name: "kernel" }]
+    ffi: Ffi { symbols: ["lab_*"], common: Link { c_sources: ["journal.c"], libs: ["sqlite3"] } }
+}

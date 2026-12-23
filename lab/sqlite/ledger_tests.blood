@@ -1,0 +1,40 @@
+namespace ledger
+
+test "reopen after intent, reject stale completion and reconcile without retry" {
+    provide { Driver, std.sys.Host, kernel.Tool.Local } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("test.db")?
+        let a = kernel.Agent.new(8, 1)?
+        let lost = provide { Sqlite(path.clone()) } {
+            let h = a.submit(1, 1, 0, r#"{"n":72}"#)?
+            let _ = kernel.Journal.append(h, .Approve)?
+            provide { kernel.Journal.CrashAfter(3) } {
+                assert (try a.drive(1)) is .Err(.Crashed)
+            }
+            kernel.Journal.head(1)?
+        }
+        assert lost.phase is .Sent && lost.spent == 1
+        provide { Sqlite(path.clone()) } {
+            let recovered = a.drive(1)?
+            assert recovered.phase is .Unknown && recovered.generation == 2
+            assert (try kernel.Journal.append(lost, .Complete(42))) is .Err(.Stale)
+            assert kernel.replay(1)? == recovered
+            let closed = kernel.Journal.append(recovered, .Reconcile(72))?
+            assert closed.phase is .Done && closed.result == 72
+            assert (try a.submit(2, 1, 0, r#"{"n":9}"#)) is .Err(.Stale)
+            let second = a.submit(2, 1, 2, r#"{"n":9}"#)?
+            let _ = kernel.Journal.append(second, .Approve)?
+            assert a.drive(2)?.result == 9
+        }
+        provide { Sqlite(path.clone()) } {
+            assert kernel.replay(2)? == kernel.Journal.head(2)?
+            assert kernel.replay(1)?.spent == 1
+            assert kernel.Journal.origin(2)?.prior_seq == 2
+            let prior = [kernel.Journal.entry(1, 1)?, kernel.Journal.entry(1, 2)?, kernel.Journal.entry(1, 3)?]
+            let dst = std.bytes.Bytes.new()
+            kernel.render(prior, 2, 256, mut dst)?
+            assert dst.to_str()? == r#"[{"n":72},72]"#
+        }
+    }
+}

@@ -1,0 +1,85 @@
+namespace kernel
+
+@derive(Copy)
+pub enum Error { Invalid, Stale, Blocked, Corrupt, Missing, Storage, Crashed, Budget }
+pub type Quota = u64 where self > 0 && self <= 1024
+
+@derive(Copy)
+pub struct Agent { priv binding: u64, priv limit: Quota }
+
+pub fn Agent.new(binding: u64, limit: u64) -> Agent fails { Error } {
+    if binding == 0 { fail .Invalid }
+    let .Some(quota) = Quota.check(limit) else { fail Error.Invalid }
+    .{ binding, limit: quota }
+}
+
+@derive(Copy)
+pub struct Payload { priv bytes: [u8] }
+
+pub fn validate(bytes: [u8]) -> Payload from { bytes } needs {} fails { Error } {
+    if bytes.len() > 1048576 || !std.bytes.is_valid_utf8(bytes) { fail .Invalid }
+    let cursor = std.json.Cursor.new(bytes)
+    cursor.skip_value() catch { std.json.Bad { .. } => fail .Invalid }
+    if !cursor.at_end() { fail .Invalid }
+    Payload { bytes }
+}
+
+pub fn Payload.size(p: Payload) -> u64 { p.bytes.len() }
+
+@derive(Copy, std.Json, Schema)
+@std.Json(deny_unknown_fields)
+pub struct Echo { pub n: u64 }
+
+pub fn decode(p: Payload) -> Echo needs {} fails { Error } {
+    std.json.decode_bytes<Echo>(p.bytes) catch { std.json.Bad { .. } => fail .Invalid }
+}
+
+pub fn echo_schema() -> str { Schema.schema<Echo>() }
+
+pub fn Payload.bytes(p: Payload) -> [u8] { p.bytes }
+
+pub struct HistoryEntry { pub seq: u64, priv raw: Vec<u8> }
+
+pub fn HistoryEntry.new(seq: u64, move raw: Vec<u8>) -> HistoryEntry fails { Error } {
+    let _ = validate(raw)?
+    .{ seq, raw }
+}
+
+pub fn select(entries: [HistoryEntry], through: u64, cap: u64) -> Vec<view HistoryEntry>
+    needs { std.mem.Arena } fails { Error } {
+    if cap < 2 { fail .Budget }
+    // k valid values need at least 2*k+1 bytes including commas and brackets.
+    let slots = std.slice.new<u64>(std.num.min(entries.len(), (cap - 1) / 2), 0)
+    let at = entries.len()
+    let count: u64 = 0
+    let room = cap - 2
+    while at != 0 {
+        at -= 1
+        if entries[at].seq > through { continue }
+        let cost = entries[at].raw.len() + if count == 0 { 0u64 } else { 1u64 }
+        if cost > room { break }
+        room -= cost
+        slots[count] = at
+        count += 1
+    }
+    let selected: Vec<view HistoryEntry> = Vec.with_capacity(count)
+    while count > 0 {
+        count -= 1
+        let item: view HistoryEntry = entries[slots[count]]
+        selected.push(item)
+    }
+    selected
+}
+
+pub fn render(entries: [HistoryEntry], through: u64, cap: u64, mut dst: std.bytes.Bytes) fails { Error } {
+    provide { std.mem.Arena } {
+        let selected = select(entries, through, cap)?
+        dst.clear()
+        dst.push_str("[")
+        for i in 0..selected.len() {
+            if i > 0 { dst.push_str(",") }
+            dst.push_bytes(selected[i].raw)
+        }
+        dst.push_str("]")
+    }
+}

@@ -1,0 +1,47 @@
+namespace runner
+
+test "virtual deadline and cancellation" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        scope {
+            let token = std.tasks.scope_token()
+            let start = std.sys.Clock.now()
+            let delay = 100u64 + seed % 100
+            exchange(token, start + 1000, delay)?
+            assert std.sys.Clock.now() == start + delay
+            assert (try exchange(token, start + 1000, 2000)) is .Err(.Deadline)
+            assert std.sys.Clock.now() == start + 1000
+            token.cancel()
+            assert (try exchange(token, start + 2000, 1)) is .Err(.Cancelled)
+        }
+    }
+}
+
+test "virtual deadline and durable intent after acknowledgement loss" (seed: u64) {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, kernel.Journal.InMemory,
+              kernel.Tool.Local, kernel.Trace.Memory } {
+        let a = kernel.Agent.new(3, 1)?
+        let h = a.submit(1, 2, 0, r#"{"n":9}"#)?
+        let boundary = 1 + seed % 4
+        provide { kernel.Tool.Record } {
+            let interrupted = provide { kernel.Journal.CrashAfter(boundary) } {
+                try {
+                    let _ = kernel.Journal.append(h, .Approve)?
+                    a.drive(1)?
+                }
+            }
+            assert interrupted is .Err(.Crashed)
+            scope {
+                let token = std.tasks.scope_token()
+                let deadline = std.sys.Clock.now() + 1000
+                assert (try exchange(token, deadline, 2000)) is .Err(.Deadline)
+            }
+            let recovered = a.drive(1)?
+            assert recovered == kernel.replay(1)? && recovered.spent == 1
+            if boundary == 3 {
+                assert recovered.phase is .Unknown && kernel.Trace.values().is_empty()
+            } else {
+                assert recovered.phase is .Done && kernel.Trace.values() == [9u64]
+            }
+        }
+    }
+}

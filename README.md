@@ -4,6 +4,8 @@ A resumable agent engine for [Blood](https://blood-lang.org/). An agent calls a 
 
 This is a port of the [agent-rs 0.3.0 library](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820). It has its own API and database format. See [port coverage](PORT.md) before migrating a workflow.
 
+See the [matched Rust and Blood benchmarks](benchmarks/optimized.md) for latency and SQLite log growth. The separate [Blood-native experiment](lab/README.md) explores borrowed JSON bytes, typed journals and crash recovery. It uses its own workspace and database format.
+
 ## Try it
 
 Use a recent Clang, Make, Python 3, SQLite 3 and libcurl development headers. The Xcode command line tools supply the native dependencies on Apple Silicon. On Ubuntu the corresponding packages include `clang`, `make`, `python3`, `libsqlite3-dev` and `libcurl4-openssl-dev`.

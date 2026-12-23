@@ -1,0 +1,6 @@
+Package {
+    name: "runner"
+    caps: [.Clock, .Scheduler]
+    deps: [Dep { name: "kernel" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
