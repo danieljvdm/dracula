@@ -3,21 +3,40 @@ namespace agent_native
 pub bundle HttpDriver = { Http }
 
 priv shareable extern service Http {
-    fn request(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64, reuse: i32, mut out: [u8]) -> i64 = "ab_request"
+    fn response(limit: u64) -> Option<std.ffi.MutPtr<u8>> = "ab_response"
+    fn close(buf: std.ffi.MutPtr<u8>) = "ab_release_response"
+    fn copy(buf: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "ab_copy_response"
+    fn request(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64,
+        reuse: i32, buf: std.ffi.MutPtr<u8>) -> i64 = "ab_request"
 }
 
 /// libcurl. HTTPS only, except to a loopback address, and never follows a redirect.
 pub layer Curl: agent.HttpClient needs { Http } {
     fn send(q: agent.HttpRequest) -> Vec<u8> fails { agent.HttpError } {
-        let bytes: Vec<u8> = Vec.filled(q.max_bytes, 0)
+        // Size the result after the transfer without replaying the request.
+        let .Some(buf) = Http.response(q.max_bytes) else { fail .Incomplete }
+        defer Http.close(buf)
         let n = provide { std.mem.Arena } {
             let url = std.ffi.CStr.from_str(q.url) catch { std.Malformed { .. } => fail .Invalid("invalid URL") }
             let key = std.ffi.CStr.from_str(q.bearer ?? "") catch { std.Malformed { .. } => fail .Invalid("invalid key") }
-            Http.request(url, key, q.body, q.timeout_ms, if q.repeatable { 1 } else { 0 }, mut bytes)
+            Http.request(url, key, q.body, q.timeout_ms, if q.repeatable { 1 } else { 0 }, buf)
         }
         if n <= -100 { fail .Status((-n).to_u64()) }
         if n < 0 || n.to_u64() > q.max_bytes { fail .Incomplete }
-        bytes.truncate(n.to_u64())
+        let bytes: Vec<u8> = Vec.filled(n.to_u64(), 0)
+        if Http.copy(buf, mut bytes) != 0 { fail .Incomplete }
         bytes
+    }
+}
+
+test "a rejected request does not allocate the response limit" {
+    // The unsupported scheme is rejected before any network I/O.
+    let q = agent.HttpRequest {
+        url: "invalid://localhost", body: "", timeout_ms: 100, max_bytes: 8 * 1024 * 1024
+    }
+    provide { HttpDriver, Curl } {
+        let before = std.perf.heap_bytes()
+        assert (try agent.HttpClient.send(q)) is .Err(.Incomplete)
+        assert std.perf.heap_bytes() - before < q.max_bytes
     }
 }

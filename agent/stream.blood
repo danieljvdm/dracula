@@ -188,12 +188,16 @@ priv fn responses(frames: Vec<str>, mut events: Vec<agent.ModelEvent>) fails { a
 pub fn stream(api: Api, schema: std.json.Value, wire: str) -> Vec<agent.ModelEvent> {
     let frames: Vec<str> = []
     let data = ""
-    for line in wire.lines() {
-        if line.trim().is_empty() {
-            if !data.is_empty() { frames.push(data.clone()); data = "" }
+    let at: u64 = 0
+    while at < wire.len() {
+        let start = at
+        let end = std.bytes.next_line(wire, mut at)
+        let line: view str = wire[start..end]
+        if line.trim_view().is_empty() {
+            if !data.is_empty() { frames.push(std.mem.take(mut data)) }
         } else if line.starts_with("data:") {
             if !data.is_empty() { data.push("\n") }
-            data.push(line[5..line.len()].trim())
+            data.push(line[5..line.len()].trim_view())
         }
     }
     if !data.is_empty() { frames.push(data) }
@@ -202,6 +206,23 @@ pub fn stream(api: Api, schema: std.json.Value, wire: str) -> Vec<agent.ModelEve
         else { try chat(frames, plain(api, schema), api is .Llama, mut events) }
     if result is .Err(_) { events.push(.Failure("invalid or incomplete provider stream")) }
     events
+}
+
+test "stream borrows large comments and joins data lines across CRLF" {
+    let comment = std.text.repeat("x", 256 * 1024)
+    let wire = ":$comment\r\n\r\n"
+    wire.push(r#"data: {"choices":[{"index":0,"delta":{"content":"blue 🦀"},"finish_reason":"stop"}]}"#)
+    wire.push("\r\n\r\n")
+    wire.push(r#"data: {"choices":[],"usage":
+data: {"prompt_tokens":2,"completion_tokens":3}}
+
+data: [DONE]"#)
+    let before = std.perf.heap_bytes()
+    let events = stream(.Llama, .Bool(true), wire)
+    assert std.perf.heap_bytes() - before < comment.len()
+    assert events.len() == 3 && events[0] is .TextDelta("blue 🦀")
+    assert events[1] is .Usage(u) && u.output == 3
+    assert events[2] is .Response(r) && r.reply is .Final(.Str("blue 🦀"))
 }
 
 test "streamed tool arguments are assembled by index" {

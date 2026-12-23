@@ -81,3 +81,13 @@ python3 benchmarks/compare.py --rust ../agent-rs --out build/benchmarks-1
 [compare.py](compare.py) archives each committed HEAD to a temporary directory and adds the [Rust](matched.rs) and [Blood](matched.blood) drivers to those copies. Local engine edits are excluded. One invocation runs eight blocks. To match the sample counts above, run twice with different output directories and pool the raw durations by case and engine.
 
 The output includes `run.json` with revisions, commands, driver hashes and case settings, build logs, `samples.jsonl` with individual nanosecond durations, `summary.json` with percentiles and block medians, and `wal.json` with the separate log measurements. A restarted log has an unknown byte count.
+
+## HTTP response memory
+
+On macOS, build the chat example in each checkout with `./bloodw build examples.chat.main --release --opt 3 -o chat`. Pass the two binaries to [provider_rss.py](provider_rss.py) in baseline, candidate order.
+
+```sh
+python3 benchmarks/provider_rss.py ../baseline/chat ./chat > provider-rss.jsonl
+```
+
+Each process completes two loopback turns with four workers. The 256-byte and 8 MiB streams return the same short answer. The 512 KiB stream returns 256 KiB of text in 1,024 deltas. An SSE comment fills the remaining bytes. The script checks both answers and records peak RSS from `/usr/bin/time -l` for seven alternating pairs per case after two warmup pairs.

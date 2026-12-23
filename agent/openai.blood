@@ -260,7 +260,7 @@ pub layer Client(move route: Route, move key: Option<str>): agent.Model needs { 
                 .Incomplete => fail .Unavailable("no complete response")
             }
         }
-        let wire = std.text.from_utf8_slice(bytes) catch {
+        let wire = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move bytes)) catch {
             std.Malformed { .. } => fail .Unavailable("invalid stream encoding")
         }
         stream(route.api, q.binding.output_schema, wire)
