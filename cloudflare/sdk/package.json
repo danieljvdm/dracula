@@ -13,6 +13,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./durable-object": {
+      "types": "./src/durable-object.ts",
+      "default": "./src/durable-object.ts"
+    },
     "./shim": {
       "types": "./src/shim.ts",
       "default": "./src/shim.ts"

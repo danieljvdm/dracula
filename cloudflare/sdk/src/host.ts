@@ -1,6 +1,7 @@
-// Minimal, zero-dependency Cloudflare Durable Object host controller for Blood `dracula.wasm`.
-// Owns only the Cloudflare platform boundary: DO alarm arming, credential-bearing model `fetch()`,
-// WebSocket progress broadcast, and plugin tool dispatch. All durable state lives in Blood.
+// Minimal, zero-dependency Cloudflare Durable Object host controller for Blood Wasm (`dracula.wasm`
+// or custom Blood-native Wasm modules). Owns only the platform boundary: DO alarm arming,
+// credential-bearing streaming model `fetch()`, Workers AI fallback, durable mid-drive steer queue,
+// and plugin tool dispatch. All agent state and scheduling live in Blood.
 import type { CompiledAgent } from "./config.ts";
 import {
   createDraculaRuntime,
@@ -12,19 +13,31 @@ import {
   type DraculaToolExecRequest,
   type DraculaToolExecResponse,
 } from "./shim.ts";
-import { loadDraculaWasm } from "./wasm-loader.ts";
 
 const dec = new TextDecoder();
 const DEFAULT_HEARTBEAT_MS = 60_000;
+const STEER_INBOX_KEY = "dracula_steer_inbox";
+const LAST_EXTRA_KEY = "dracula_last_extra";
 
-let sharedRuntimePromise: Promise<DraculaRuntime> | undefined;
+const runtimeByModule = new WeakMap<WebAssembly.Module, DraculaRuntime>();
 
-async function getRuntime(explicitWasm?: WebAssembly.Module): Promise<DraculaRuntime> {
-  if (explicitWasm) return createDraculaRuntime(explicitWasm);
-  if (!sharedRuntimePromise) {
-    sharedRuntimePromise = loadDraculaWasm().then((mod) => createDraculaRuntime(mod));
+export type DraculaWasmSource = WebAssembly.Module | (() => Promise<WebAssembly.Module>);
+
+export function getDraculaRuntimeStats(
+  wasm?: WebAssembly.Module,
+): { readonly pooled: number; readonly memory: readonly number[] } {
+  const rt = wasm ? runtimeByModule.get(wasm) : undefined;
+  return rt ? rt.stats() : { pooled: 0, memory: [] };
+}
+
+async function getRuntime(wasm: DraculaWasmSource): Promise<DraculaRuntime> {
+  const mod = typeof wasm === "function" ? await wasm() : wasm;
+  let rt = runtimeByModule.get(mod);
+  if (!rt) {
+    rt = createDraculaRuntime(mod);
+    runtimeByModule.set(mod, rt);
   }
-  return sharedRuntimePromise;
+  return rt;
 }
 
 export interface DraculaWakeSchedule {
@@ -51,38 +64,81 @@ export type DraculaSignalDelivery =
   | "NotFound"
   | { readonly Invalid: { readonly "0": string } };
 
+export interface DraculaModelFetchRequest {
+  readonly url: string;
+  readonly body: Uint8Array;
+  readonly timeoutMs: number;
+  readonly maxBytes: number;
+  readonly signal?: AbortSignal;
+  readonly onDelta: (kind: "text_delta" | "reasoning_delta", text: string) => void;
+}
+
+export interface DraculaHttpGetRequest {
+  readonly url: string;
+  readonly maxBytes: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface DraculaKvStorage {
+  get<T = unknown>(key: string): T | undefined;
+  put(key: string, value: unknown): void;
+}
+
+export interface DraculaHostStorage extends DraculaSqlStorage {
+  readonly kv?: DraculaKvStorage;
+  getAlarm?(): Promise<number | null>;
+  setAlarm?(scheduledTime: number): Promise<void>;
+  deleteAlarm?(): Promise<void>;
+}
+
+export interface DraculaSubmitParams {
+  readonly conversation: string;
+  readonly key: string;
+  readonly input: unknown;
+  readonly expiresAtMs?: number | null;
+  readonly traceparent?: string | null;
+  readonly whenBusy?: "reject" | "steer";
+  readonly drive?: boolean;
+  readonly clockOffsetMs?: number;
+  readonly extra?: unknown;
+}
+
 export interface DraculaHostOptions {
-  readonly storage: DraculaSqlStorage & {
-    getAlarm?(): Promise<number | null>;
-    setAlarm?(scheduledTime: number): Promise<void>;
-    deleteAlarm?(): Promise<void>;
-  };
-  readonly agent: CompiledAgent;
+  readonly storage: DraculaHostStorage;
+  readonly wasm: DraculaWasmSource;
+  readonly agent?: CompiledAgent;
   readonly apiKey?: () => string | undefined;
-  readonly wasm?: WebAssembly.Module;
   readonly heartbeatMs?: number;
   readonly now?: () => number;
-  readonly modelFetch?: (req: {
-    readonly url: string;
-    readonly body: Uint8Array;
-    readonly timeoutMs: number;
-    readonly maxBytes: number;
-    readonly signal?: AbortSignal;
-    readonly onDelta: (kind: "text_delta" | "reasoning_delta", text: string) => void;
-  }) => Promise<string | Uint8Array>;
+  readonly buildSubmitPayload?: (params: {
+    readonly conversation: string;
+    readonly key: string;
+    readonly input: unknown;
+    readonly expiresAtMs: number | null;
+    readonly traceparent: string | null;
+    readonly whenBusy: "reject" | "steer";
+    readonly extra?: unknown;
+  }) => Record<string, unknown>;
+  readonly buildDrivePayload?: (extra?: unknown) => Record<string, unknown>;
+  readonly modelFetch?: (req: DraculaModelFetchRequest) => Promise<string | Uint8Array>;
+  readonly httpGet?: (req: DraculaHttpGetRequest) => Promise<string>;
   readonly onEvent?: (runId: string, event: Record<string, unknown>) => void;
   readonly onSpan?: (span: DraculaSpanRecord) => void;
 }
 
-async function defaultModelFetch(
-  req: {
-    readonly url: string;
-    readonly body: Uint8Array;
-    readonly timeoutMs: number;
-    readonly maxBytes: number;
-    readonly signal?: AbortSignal;
-    readonly onDelta: (kind: "text_delta" | "reasoning_delta", text: string) => void;
-  },
+interface PendingSteer {
+  readonly id: string;
+  readonly key: string;
+  readonly instruction: string;
+}
+
+function sseFrame(payload: unknown): string {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+/** Stream an OpenAI-compatible chat/responses endpoint, forwarding live text & reasoning deltas. */
+export async function defaultModelFetch(
+  req: DraculaModelFetchRequest,
   apiKey?: string,
 ): Promise<string> {
   const headers: Record<string, string> = { "content-type": "application/json" };
@@ -130,12 +186,67 @@ async function defaultModelFetch(
   return full;
 }
 
+/** Adapt Cloudflare Workers AI (`env.AI`) into OpenAI SSE frames for Blood's parser. */
+export async function workersAiModelFetch(
+  ai: { run(model: string, input: Record<string, unknown>): Promise<unknown> } | undefined,
+  req: DraculaModelFetchRequest,
+): Promise<string> {
+  if (!ai) throw new Error("Workers AI binding missing and no external API key configured");
+  const parsed = JSON.parse(dec.decode(req.body)) as {
+    model: string;
+    messages: Array<{ role: string; content: unknown }>;
+    tools?: unknown[];
+  };
+  const res = (await ai.run(parsed.model, {
+    messages: parsed.messages,
+    ...(parsed.tools ? { tools: parsed.tools } : {}),
+  })) as {
+    response?: string;
+    tool_calls?: Array<{ name: string; arguments?: Record<string, unknown> }>;
+  };
+
+  let sse = "";
+  if (res.tool_calls?.length) {
+    for (let i = 0; i < res.tool_calls.length; i += 1) {
+      const c = res.tool_calls[i];
+      sse += sseFrame({
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: i,
+                  id: `wai_${Date.now()}_${i}`,
+                  type: "function",
+                  function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      });
+    }
+    sse += sseFrame({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+  } else {
+    const text = res.response ?? "";
+    if (text) req.onDelta("text_delta", text);
+    sse += sseFrame({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }] });
+    sse += sseFrame({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
+  }
+  sse += sseFrame({ choices: [], usage: { prompt_tokens: 0, completion_tokens: 0 } });
+  sse += "data: [DONE]\n\n";
+  return sse;
+}
+
 export class DraculaHost {
   private readonly opts: DraculaHostOptions;
   private runtimePromise?: Promise<DraculaRuntime>;
   private driving: Promise<void> | null = null;
   private driveAbort: AbortController | null = null;
   private activeRunId: string | null = null;
+  private memSteers: PendingSteer[] = [];
 
   constructor(opts: DraculaHostOptions) {
     this.opts = opts;
@@ -151,6 +262,48 @@ export class DraculaHost {
 
   private now(): number {
     return this.opts.now ? this.opts.now() : Date.now();
+  }
+
+  private loadPendingSteers(): PendingSteer[] {
+    if (this.opts.storage.kv) {
+      return this.opts.storage.kv.get<PendingSteer[]>(STEER_INBOX_KEY) ?? [];
+    }
+    return this.memSteers;
+  }
+
+  private savePendingSteers(list: PendingSteer[]): void {
+    if (this.opts.storage.kv) {
+      this.opts.storage.kv.put(STEER_INBOX_KEY, list);
+    } else {
+      this.memSteers = list;
+    }
+  }
+
+  private queueSteer(steer: PendingSteer): void {
+    const list = this.loadPendingSteers();
+    if (list.some((s) => s.id === steer.id && s.key === steer.key)) return;
+    this.savePendingSteers([...list, steer]);
+  }
+
+  private clearSteers(runId: string): void {
+    const list = this.loadPendingSteers();
+    if (list.length === 0) return;
+    this.savePendingSteers(list.filter((s) => s.id !== runId));
+  }
+
+  private async drainSteers(): Promise<boolean> {
+    const pending = this.loadPendingSteers();
+    if (pending.length === 0) return false;
+    this.savePendingSteers([]);
+    const rt = await this.getRuntime();
+    let applied = false;
+    for (const item of pending) {
+      try {
+        await rt(this.callbacks(), "steer", item);
+        applied = true;
+      } catch {}
+    }
+    return applied;
   }
 
   private callbacks(signal?: AbortSignal) {
@@ -185,25 +338,42 @@ export class DraculaHost {
         }
         return defaultModelFetch({ ...req, signal, onDelta }, this.opts.apiKey?.());
       },
-      toolExec: async (req: DraculaToolExecRequest): Promise<DraculaToolExecResponse> => {
-        for (const plugin of this.opts.agent.plugins) {
-          const check = await plugin.beforeTool?.(req);
-          if (check?.block) {
-            return { kind: "failed", value: `blocked: ${check.block}` };
+      httpGet: this.opts.httpGet
+        ? (req: { readonly url: string; readonly maxBytes: number }) =>
+            this.opts.httpGet!({ ...req, signal })
+        : undefined,
+      toolExec: this.opts.agent
+        ? async (req: DraculaToolExecRequest): Promise<DraculaToolExecResponse> => {
+            const agent = this.opts.agent!;
+            for (const plugin of agent.plugins) {
+              const check = await plugin.beforeTool?.(req);
+              if (check?.block) {
+                return { kind: "failed", value: `blocked: ${check.block}` };
+              }
+            }
+            const tool = agent.tools.get(req.name);
+            if (!tool) {
+              return { kind: "rejected", reason: `unknown tool: ${req.name}` };
+            }
+            return await tool.execute(req.arguments, req);
           }
-        }
-        const tool = this.opts.agent.tools.get(req.name);
-        if (!tool) {
-          return { kind: "rejected", reason: `unknown tool: ${req.name}` };
-        }
-        return await tool.execute(req.arguments, req);
-      },
+        : undefined,
     };
   }
 
-  async wake(): Promise<DraculaWakeSchedule> {
+  /** Invoke any op on the underlying Blood Wasm module through the shared pooled runtime. */
+  async call<T = unknown>(op: string, payload: unknown = {}, signal?: AbortSignal): Promise<T> {
     const rt = await this.getRuntime();
-    return rt<DraculaWakeSchedule>(this.callbacks(), "wake", {});
+    return rt<T>(this.callbacks(signal), op, payload);
+  }
+
+  async runtimeStats(): Promise<{ readonly pooled: number; readonly memory: readonly number[] }> {
+    const rt = await this.getRuntime();
+    return rt.stats();
+  }
+
+  async wake(): Promise<DraculaWakeSchedule> {
+    return this.call<DraculaWakeSchedule>("wake", {});
   }
 
   async arm(wake: DraculaWakeSchedule, clockOffsetMs = 0): Promise<void> {
@@ -221,12 +391,24 @@ export class DraculaHost {
     }
   }
 
-  private kickDrive(clockOffsetMs = 0): Promise<void> {
+  private buildDrivePayload(extra?: unknown): Record<string, unknown> {
+    const resolvedExtra = extra ?? this.opts.storage.kv?.get(LAST_EXTRA_KEY);
+    if (this.opts.buildDrivePayload) {
+      return this.opts.buildDrivePayload(resolvedExtra);
+    }
+    if (!this.opts.agent) {
+      throw new Error("DraculaHost requires either `agent` or `buildDrivePayload`");
+    }
+    return { agents: [this.opts.agent.binding], limit: 16 };
+  }
+
+  private kickDrive(clockOffsetMs = 0, extra?: unknown): Promise<void> {
+    if (extra !== undefined) this.opts.storage.kv?.put(LAST_EXTRA_KEY, extra);
     if (this.driving) return this.driving;
-    const task = this.driveLoop(clockOffsetMs)
+    const task = this.driveLoop(clockOffsetMs, extra)
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
-        if (!msg.includes("Stale")) throw err;
+        if (!msg.includes("Stale")) console.error("dracula drive error:", err);
       })
       .finally(() => {
         if (this.driving === task) this.driving = null;
@@ -236,71 +418,117 @@ export class DraculaHost {
     return task;
   }
 
-  private async driveLoop(clockOffsetMs: number): Promise<void> {
+  private async driveLoop(clockOffsetMs: number, extra?: unknown): Promise<void> {
     const rt = await this.getRuntime();
+    const payload = this.buildDrivePayload(extra);
     for (let pass = 0; pass < 8; pass += 1) {
+      await this.drainSteers();
       const abort = new AbortController();
       this.driveAbort = abort;
+      let wake: DraculaWakeSchedule;
       try {
         const res = await rt<{ readonly wake: DraculaWakeSchedule }>(
           this.callbacks(abort.signal),
           "drive_all",
-          { agents: [this.opts.agent.binding], limit: 16 },
+          payload,
         );
-        await this.arm(res.wake, clockOffsetMs);
-        return;
+        wake = res.wake;
       } catch (err) {
         const drac = (err as { dracula?: { Store?: { "0"?: string } } })?.dracula;
         if (drac?.Store?.["0"] === "Stale") {
-          const w = await this.wake();
-          await this.arm(w, clockOffsetMs);
-          if (!w.active) return;
+          wake = await this.wake();
+          await this.arm(wake, clockOffsetMs);
+          if (!wake.active) return;
           continue;
         }
         throw err;
       } finally {
         if (this.driveAbort === abort) this.driveAbort = null;
       }
+      if (await this.drainSteers()) {
+        const nextWake = await this.wake();
+        await this.arm(nextWake, clockOffsetMs);
+        if (nextWake.active) continue;
+        return;
+      }
+      await this.arm(wake, clockOffsetMs);
+      return;
     }
   }
 
-  async submit(params: {
-    readonly conversation: string;
-    readonly key: string;
-    readonly input: unknown;
-    readonly expiresAtMs?: number | null;
-    readonly traceparent?: string | null;
-    readonly drive?: boolean;
-    readonly clockOffsetMs?: number;
-  }): Promise<{ readonly id: string; readonly wake: DraculaWakeSchedule }> {
-    const rt = await this.getRuntime();
-    const res = await rt<{ readonly id: string; readonly wake: DraculaWakeSchedule }>(
-      this.callbacks(),
-      "submit",
-      {
-        agent: this.opts.agent.binding,
+  async submit(
+    params: DraculaSubmitParams,
+  ): Promise<{ readonly id: string; readonly wake: DraculaWakeSchedule; readonly steered: boolean }> {
+    const whenBusy = params.whenBusy ?? "reject";
+    const clockOffsetMs = params.clockOffsetMs ?? 0;
+    if (params.extra !== undefined) this.opts.storage.kv?.put(LAST_EXTRA_KEY, params.extra);
+
+    // If a turn is actively in flight and the caller wants to steer on busy, queue the steer
+    // cleanly against the active run without racing the in-flight model call's revision.
+    if (this.driving && whenBusy === "steer") {
+      const active = await this.call<{ readonly id: string | null }>("active_run", {
         conversation: params.conversation,
-        key: params.key,
-        input: params.input,
-        expires_at_ms: params.expiresAtMs ?? null,
-        traceparent: params.traceparent ?? null,
-      },
-    );
-    this.activeRunId = res.id;
-    await this.arm(res.wake, params.clockOffsetMs ?? 0);
-    if (params.drive !== false && res.wake.active) {
-      void this.kickDrive(params.clockOffsetMs ?? 0);
+      });
+      if (active.id) {
+        const instruction = typeof params.input === "string" ? params.input : JSON.stringify(params.input);
+        const steered = await this.steer(active.id, params.key, instruction);
+        return { id: active.id, wake: steered.wake, steered: true };
+      }
     }
-    return res;
+
+    await this.arm({ ...(await this.wake()), active: true }, clockOffsetMs);
+    const payload = this.opts.buildSubmitPayload
+      ? this.opts.buildSubmitPayload({
+          conversation: params.conversation,
+          key: params.key,
+          input: params.input,
+          expiresAtMs: params.expiresAtMs ?? null,
+          traceparent: params.traceparent ?? null,
+          whenBusy,
+          extra: params.extra,
+        })
+      : {
+          agent: this.opts.agent?.binding,
+          conversation: params.conversation,
+          key: params.key,
+          input: params.input,
+          expires_at_ms: params.expiresAtMs ?? null,
+          traceparent: params.traceparent ?? null,
+          when_busy: whenBusy,
+        };
+
+    const res = await this.call<{
+      readonly id: string;
+      readonly wake: DraculaWakeSchedule;
+      readonly steered?: boolean;
+    }>("submit", payload);
+    this.activeRunId = res.id;
+    await this.arm(res.wake, clockOffsetMs);
+    if (res.steered) {
+      const instruction = typeof params.input === "string" ? params.input : JSON.stringify(params.input);
+      this.opts.onEvent?.(res.id, { kind: "steer_queued", text: instruction });
+    }
+    if (params.drive !== false && res.wake.active) {
+      void this.kickDrive(clockOffsetMs, params.extra);
+    }
+    return { id: res.id, wake: res.wake, steered: Boolean(res.steered) };
   }
 
-  async steer(id: string, key: string, instruction: string): Promise<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }> {
-    const rt = await this.getRuntime();
-    const res = await rt<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }>(
-      this.callbacks(),
+  async steer(
+    id: string,
+    key: string,
+    instruction: string,
+  ): Promise<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }> {
+    if (this.driving) {
+      this.queueSteer({ id, key, instruction });
+      this.opts.onEvent?.(id, { kind: "steer_queued", text: instruction });
+      return this.status(id);
+    }
+    const res = await this.call<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }>(
       "steer",
       { id, key, instruction },
     );
+    this.opts.onEvent?.(id, { kind: "steer_queued", text: instruction });
     await this.arm(res.wake);
     return res;
   }
@@ -311,9 +539,8 @@ export class DraculaHost {
     resolution: Record<string, unknown>,
     clockOffsetMs = 0,
   ): Promise<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }> {
-    const rt = await this.getRuntime();
-    const res = await rt<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }>(
-      this.callbacks(),
+    await this.arm({ ...(await this.wake()), active: true }, clockOffsetMs);
+    const res = await this.call<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }>(
       "resolve",
       { id, call_id: callId, resolution },
     );
@@ -329,9 +556,7 @@ export class DraculaHost {
     value: unknown,
     clockOffsetMs = 0,
   ): Promise<{ readonly delivery: DraculaSignalDelivery; readonly wake: DraculaWakeSchedule }> {
-    const rt = await this.getRuntime();
-    const res = await rt<{ readonly delivery: DraculaSignalDelivery; readonly wake: DraculaWakeSchedule }>(
-      this.callbacks(),
+    const res = await this.call<{ readonly delivery: DraculaSignalDelivery; readonly wake: DraculaWakeSchedule }>(
       "deliver_signal",
       { id, name, key, value },
     );
@@ -341,29 +566,26 @@ export class DraculaHost {
   }
 
   async cancel(id: string): Promise<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }> {
-    const rt = await this.getRuntime();
-    const res = await rt<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }>(
-      this.callbacks(),
+    const res = await this.call<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }>(
       "cancel",
       { id },
     );
     this.driveAbort?.abort("cancelled");
+    this.clearSteers(id);
+    this.opts.onEvent?.(id, { kind: "cancelled" });
     await this.arm(res.wake);
     return res;
   }
 
   async status(id: string): Promise<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }> {
-    const rt = await this.getRuntime();
-    return rt<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }>(
-      this.callbacks(),
+    return this.call<{ readonly state: Record<string, unknown>; readonly wake: DraculaWakeSchedule }>(
       "status",
       { id },
     );
   }
 
   async history(conversation: string): Promise<readonly unknown[]> {
-    const rt = await this.getRuntime();
-    return rt<readonly unknown[]>(this.callbacks(), "history", { conversation });
+    return this.call<readonly unknown[]>("history", { conversation });
   }
 
   async onAlarm(clockOffsetMs = 0): Promise<void> {

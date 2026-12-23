@@ -11,6 +11,7 @@ priv struct SubmitReq {
     input: std.json.Value
     expires_at_ms: Option<u64> = .None
     traceparent: Option<str> = .None
+    when_busy: str = "reject"
 }
 
 @derive(std.Json)
@@ -31,6 +32,12 @@ priv struct DeliverSignalResp {
 priv struct SubmitResp {
     id: str
     wake: agent.WakeSchedule
+    steered: bool = false
+}
+
+@derive(std.Json)
+priv struct ActiveRunResp {
+    id: Option<str>
 }
 
 @derive(std.Json)
@@ -133,6 +140,20 @@ priv fn normalize_agent(mut a: agent.Agent) {
     }
 }
 
+priv fn find_active_run(conversation: str) -> Option<str>
+    needs { agent.StoreReader } fails { agent.StoreError } {
+    let rows = agent.StoreReader.scan("runs", .Some(conversation.clone()))?
+    if rows.is_empty() { return .None }
+    .Some(rows[rows.len() - 1].id.clone())
+}
+
+priv fn steer_instruction(input: std.json.Value) -> str {
+    match input {
+        .Str(s) => s.clone()
+        other => std.json.encode(other)
+    }
+}
+
 priv fn dispatch(op: str, payload: [u8]) -> str
     needs { agent.Store, agent.StoreReader, agent.Runtime }
     fails { agent.Error, agent.StoreError } {
@@ -143,9 +164,20 @@ priv fn dispatch(op: str, payload: [u8]) -> str
             .Some(tp) if !tp.trim().is_empty() => .Some(agent.TraceContext.parse_traceparent(tp)?)
             _ => .None
         }
-        let id = req.agent.submit_traced(req.conversation, req.key, req.input, req.expires_at_ms, trace)?
+        let id = req.agent.submit_traced(req.conversation, req.key, req.input, req.expires_at_ms, trace) catch {
+            agent.Error.Busy if req.when_busy == "steer" => {
+                let .Some(active_id) = find_active_run(req.conversation)? else { fail agent.Error.Busy }
+                agent.steer(active_id, req.key, steer_instruction(req.input))?
+                let w = agent.wake(agent.now_ms())?
+                return std.json.encode(SubmitResp { id: active_id, wake: w, steered: true })
+            }
+            _ => ?
+        }
         let w = agent.wake(agent.now_ms())?
-        std.json.encode(SubmitResp { id, wake: w })
+        std.json.encode(SubmitResp { id, wake: w, steered: false })
+    } else if op == "active_run" {
+        let req = decode_req<HistoryReq>(payload)?
+        std.json.encode(ActiveRunResp { id: find_active_run(req.conversation)? })
     } else if op == "deliver_signal" {
         let req = decode_req<DeliverSignalReq>(payload)?
         let delivery = agent.deliver_signal(req.id, req.name, req.key, req.value)?

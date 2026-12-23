@@ -1,3 +1,32 @@
+import {
+  DraculaHost as DraculaHostBase,
+  defaultModelFetch,
+  getDraculaRuntimeStats,
+  workersAiModelFetch,
+  type DraculaHostOptions as DraculaHostBaseOptions,
+  type DraculaHostStorage,
+  type DraculaHttpGetRequest,
+  type DraculaKvStorage,
+  type DraculaModelFetchRequest,
+  type DraculaSignalDelivery,
+  type DraculaSpanRecord,
+  type DraculaSubmitParams,
+  type DraculaWakeSchedule,
+  type DraculaWasmSource,
+} from "./host.ts";
+import { loadDraculaWasm } from "./wasm-loader.ts";
+
+export type DraculaHostOptions = Omit<DraculaHostBaseOptions, "wasm"> & {
+  readonly wasm?: DraculaWasmSource;
+};
+
+/** `DraculaHost` pre-wired with the bundled `dracula.wasm` module by default. */
+export class DraculaHost extends DraculaHostBase {
+  constructor(opts: DraculaHostOptions) {
+    super({ ...opts, wasm: opts.wasm ?? loadDraculaWasm });
+  }
+}
+
 export {
   defineAgent,
   defineModel,
@@ -17,12 +46,19 @@ export {
   type ToolRetryInput,
 } from "./config.ts";
 export {
-  DraculaHost,
-  type DraculaHostOptions,
+  defaultModelFetch,
+  getDraculaRuntimeStats,
+  workersAiModelFetch,
+  type DraculaHostStorage,
+  type DraculaHttpGetRequest,
+  type DraculaKvStorage,
+  type DraculaModelFetchRequest,
   type DraculaSignalDelivery,
   type DraculaSpanRecord,
+  type DraculaSubmitParams,
   type DraculaWakeSchedule,
-} from "./host.ts";
+  type DraculaWasmSource,
+};
 export {
   createDraculaRuntime,
   DraculaInvokeError,
@@ -39,4 +75,4 @@ export {
   type DraculaToolExecRequest,
   type DraculaToolExecResponse,
 } from "./shim.ts";
-export { loadDraculaWasm } from "./wasm-loader.ts";
+export { loadDraculaWasm };

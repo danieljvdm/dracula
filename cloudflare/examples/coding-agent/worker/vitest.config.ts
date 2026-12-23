@@ -5,7 +5,13 @@ export default defineConfig({
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
-      // Tests script the model, so the Workers AI binding needs no Cloudflare login.
+      miniflare: {
+        bindings: {
+          OPENAI_API_KEY: "test-key",
+          OPENAI_BASE_URL: "https://mock-llm.local/v1",
+          GITHUB_TOKEN: "test-token",
+        },
+      },
       remoteBindings: false,
     }),
   ],
