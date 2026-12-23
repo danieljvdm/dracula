@@ -1,0 +1,73 @@
+namespace dracula_ui
+
+@derive(Eq)
+priv enum TestMsg {
+    ToggleReasoning(str)
+    ToggleTool(str)
+    Approve(str, bool)
+}
+
+test "markdown_html renders GFM tables, fenced code blocks and lists" {
+    let src = "# Release\n\n| Name | Value |\n| --- | --- |\n| SQLite | 151 KiB |\n\n```blood\nlet x = 1\n```\n"
+    let html = markdown_html(src)
+    assert html.contains("<table")
+    assert html.contains("151 KiB")
+    assert html.contains("<code")
+    assert html.contains("let x = 1")
+}
+
+test "dracula_ui renders markdown, reasoning, tool badges, approval gates and sleep cards into ui.View" {
+    let palette = Palette.dark()
+    let v = ui.View.new<TestMsg>(256, 960.0, 720.0)
+    v.begin()
+
+    let msg = AgentMessage {
+        id: "turn-1"
+        role: .Assistant
+        streaming: true
+        reasoning: .Some(.{
+            text: "Checking repo metadata and open pull requests before proposing merge."
+            streaming: false
+            expanded: true
+        })
+        tools: [
+            .{
+                call_id: "c1"
+                name: "github_repo_info"
+                summary: "anomalyco/blood"
+                arguments_json: r#"{"owner":"anomalyco","repo":"blood"}"#
+                result_json: r#"{"stars":420}"#
+                status: .Complete
+                expanded: true
+            }
+            .{
+                call_id: "c2"
+                name: "merge_pr"
+                summary: "#42"
+                status: .Approval
+            }
+        ]
+        markdown: "## Summary\n\n- Checked **CI** and `tests`\n\n| Metric | Result |\n| --- | --- |\n| Latency | 77ms |\n\n> Ready for review.\n\n```sh\nmake all\n```"
+        approval: .Some(.{
+            call_id: "c2"
+            tool_name: "merge_pr"
+            arguments_json: r#"{"owner":"anomalyco","repo":"blood","pr_number":42}"#
+        })
+        sleep: .Some(.{
+            label: "Durable DO alarm"
+            wake_at_ms: 15_000
+            now_ms: 10_000
+        })
+    }
+
+    message_card(
+        mut v,
+        msg,
+        palette,
+        .Some(.ToggleReasoning("turn-1")),
+        { call_id => .Some(.ToggleTool(call_id.clone())) },
+        { call_id, yes => .Approve(call_id.clone(), yes) },
+    )
+    v.finish_build()
+    assert v.node_count() > 20
+}

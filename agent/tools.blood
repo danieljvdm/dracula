@@ -57,9 +57,30 @@ priv fn tool_context(s: RunState, i: u64, timeout: u64) -> ToolContext from { s 
        max_output_bytes: s.binding.limits.max_tool_output_bytes, timeout_ms: timeout }
 }
 
+/// How the engine runs a batch of parallel tool calls.
+pub shareable service Batch {
+    fn run(jobs: Vec<ToolContext>, cleanup_ms: u64) -> Vec<OperationStatus>
+}
+
+/// Runs tool batches concurrently using `std.tasks.par_map` with the `Tools` and `Deadline` in scope.
+pub layer Batch.Parallel: Batch needs { Tools, Deadline, std.tasks.Tasks } {
+    fn run(jobs: Vec<ToolContext>, cleanup_ms: u64) -> Vec<OperationStatus> {
+        std.tasks.par_map<ToolContext, OperationStatus>(jobs) { ctx => outcome(ctx, cleanup_ms) }
+    }
+}
+
+/// Runs each call in order on the caller with no task pool, for single-threaded hosts such as Wasm.
+pub layer Batch.Serial: Batch needs { Tools, Deadline } {
+    fn run(jobs: Vec<ToolContext>, cleanup_ms: u64) -> Vec<OperationStatus> {
+        let out: Vec<OperationStatus> = Vec.with_capacity(jobs.len())
+        for ctx in jobs { out.push(outcome(ctx, cleanup_ms)) }
+        out
+    }
+}
+
 // Borrowing the intent proves that a checkpoint already recorded this batch.
 priv fn dispatch_jobs(s: RunState, intent: DispatchedIntent, indices: Vec<u64>, elapsed: u64)
-    -> Vec<OperationStatus> needs { Tools, Deadline, std.tasks.Tasks } {
+    -> Vec<OperationStatus> needs { Tools, Deadline, Batch } {
     let timeout = intent.charge.timeout - elapsed
     let cleanup_ms = s.binding.limits.cleanup_timeout_ms
     if indices.len() == 1 {
@@ -67,7 +88,7 @@ priv fn dispatch_jobs(s: RunState, intent: DispatchedIntent, indices: Vec<u64>, 
     }
     let jobs: Vec<ToolContext> = Vec.with_capacity(indices.len())
     for i in indices { jobs.push(tool_context(s, i, timeout)) }
-    std.tasks.par_map<ToolContext, OperationStatus>(jobs) { ctx => outcome(ctx, cleanup_ms) }
+    Batch.run(jobs, cleanup_ms)
 }
 
 /// Commit the intents for a bounded window before starting any external work.

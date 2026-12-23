@@ -50,6 +50,8 @@ pub struct ModelConfig {
     pub temperature: Option<f64> = .None
     /// Non-secret identity of the provider and route.
     pub route: str = "scripted"
+    /// Optional reasoning effort hint (e.g. "low", "medium", "high").
+    pub reasoning_effort: Option<str> = .None
 }
 
 @derive(std.Json, Eq)
@@ -136,6 +138,7 @@ pub struct Operation {
     pub status: OperationStatus
 }
 
+@derive(std.Json, Eq)
 pub enum Resolution { Approve(bool), Input(std.json.Value), Reconcile(ToolResult) }
 
 @derive(Copy, std.Json, Eq)

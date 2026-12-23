@@ -447,6 +447,31 @@ pub fn steer(id: str, key: str, instruction: str) needs { Store, std.sys.Clock }
     if s.enqueue(key, instruction, now_ms())? { persist(mut s)? }
 }
 
+@derive(Copy, std.Json, Eq)
+pub struct WakeSchedule {
+    pub active: bool = false
+    pub at: Option<u64> = .None
+}
+
+/// Earliest future time any non-done run needs to wake, and whether any is already due at `at_ms`.
+pub fn wake(at_ms: u64) -> WakeSchedule needs { StoreReader } fails { StoreError } {
+    let active = false
+    let earliest: Option<u64> = .None
+    for row in StoreReader.scan("runs", .None)? {
+        if read_wake(row)?.wake_at_ms is .Some(at) {
+            if at <= at_ms {
+                active = true
+            } else {
+                earliest = match earliest {
+                    .Some(prev) => .Some(std.num.min(prev, at))
+                    .None => .Some(at)
+                }
+            }
+        }
+    }
+    .{ active, at: earliest }
+}
+
 pub fn due(at_ms: u64) -> Vec<str> needs { StoreReader } fails { StoreError } {
     let ids: Vec<str> = []
     for row in StoreReader.scan("runs", .None)? {

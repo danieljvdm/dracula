@@ -1,0 +1,22 @@
+{
+  "name": "dracula-lokl-lite",
+  "main": "./src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "ai": {
+    "binding": "AI"
+  },
+  "vars": {
+    "MODEL_ID": "deepseek/deepseek-v4.1-flash-1214",
+    "OPENAI_BASE_URL": "https://openrouter.ai/api/v1"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "AGENTS", "class_name": "ConversationDO" },
+      { "name": "ROUTER", "class_name": "RouterDO" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["ConversationDO", "RouterDO"] }
+  ]
+}

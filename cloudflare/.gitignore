@@ -1,0 +1,8 @@
+.build/
+worker/node_modules/
+worker/src/dracula.wasm
+bench/dracula/node_modules/
+bench/pi/node_modules/
+bench/dracula/.wrangler/
+bench/pi/.wrangler/
+worker/.wrangler/

@@ -1,0 +1,244 @@
+/// Host imports and Blood service layers for running Dracula inside a
+/// Cloudflare Durable Object (wasm32-unknown-unknown cdylib + JSPI shim).
+namespace cloudflare_host
+
+pub shareable extern service Sys {
+    /// Copies pending host bytes produced by the previous call into `out`.
+    fn take(mut out: [u8]) -> i32 = "dracula_take";
+    /// Byte length of any pending host payload or error message.
+    fn pending() -> i32 = "dracula_pending";
+    /// Hands the JSON response (`ok == 1`) or JSON error (`ok == 0`) back to JS.
+    fn reply(ok: u32, payload: [u8]) = "dracula_reply";
+
+    /// Sync DO SQLite store imports (no JSPI).
+    fn store_read(collection: [u8], id: [u8]) -> i32 = "dracula_store_read";
+    fn store_scan(collection: [u8], group: [u8], has_group: u32) -> i32 = "dracula_store_scan";
+    fn store_entries(stream: [u8], start: u64, end: u64) -> i32 = "dracula_store_entries";
+    fn store_newest(stream: [u8], bytes: u64) -> i32 = "dracula_store_newest";
+    /// Atomic `ctx.storage.transactionSync` CAS commit for writes + append-only entries.
+    /// Returns 0 ok, -3 stale, -2 error.
+    fn store_commit(tx_json: [u8]) -> i32 = "dracula_store_commit";
+
+    /// Sync wall clock (ms since Unix epoch) and monotonic clock (ns).
+    fn clock_wall_ms() -> u64 = "dracula_clock_wall_ms";
+    fn clock_mono_ns() -> u64 = "dracula_clock_mono_ns";
+    /// Sync `crypto.getRandomValues` directly into `out`.
+    fn random_bytes(mut out: [u8]) -> i32 = "dracula_random_bytes";
+
+    /// Sync progress push (forwarded to connected WebSockets / observers).
+    fn progress_emit(run_id: [u8], event_json: [u8]) = "dracula_progress_emit";
+
+    /// JSPI-suspending HTTP POST to the model endpoint. Credentials stay in JS.
+    fn model_fetch(url: [u8], body: [u8], timeout_ms: u64, max_bytes: u64) -> i32 = "dracula_model_fetch";
+    /// JSPI-suspending host tool dispatch.
+    fn tool_exec(req_json: [u8]) -> i32 = "dracula_tool_exec";
+}
+
+priv fn taken_bytes(n: i32) -> Vec<u8> needs { Sys } {
+    if n <= 0 { return [] }
+    let buf: Vec<u8> = std.Vec.filled<u8>(n.to_u64(), 0u8)
+    let _ = Sys.take(mut buf)
+    buf
+}
+
+priv fn taken_str(n: i32) -> str needs { Sys } {
+    std.text.from_utf8_lossy(taken_bytes(n))
+}
+
+priv fn host_error(fallback: str) -> str needs { Sys } {
+    let n = Sys.pending()
+    if n > 0 { taken_str(n) } else { fallback.clone() }
+}
+
+@derive(std.Json)
+priv struct WireWrite {
+    record: agent.Record
+    expected: Option<u64>
+}
+
+@derive(std.Json)
+priv struct WireEntry {
+    stream: str
+    at: u64
+    data: str
+}
+
+@derive(std.Json)
+priv struct WireTransaction {
+    writes: Vec<WireWrite>
+    entries: Vec<WireEntry>
+}
+
+pub layer Store.Worker: agent.Store needs { Sys } {
+    fn read(collection: str, id: str) -> agent.Record fails { agent.StoreError } {
+        let n = Sys.store_read(collection, id)
+        if n == -1 { fail .NotFound }
+        if n < 0 { fail .Unavailable(host_error("store read failed")) }
+        let text = taken_str(n)
+        std.json.decode<agent.Record>(text) catch {
+            std.json.Bad { .. } => fail .Corrupt("unreadable store record")
+        }
+    }
+
+    fn scan(collection: str, group: Option<str>) -> Vec<agent.Record> fails { agent.StoreError } {
+        let n = match group {
+            .Some(g) => Sys.store_scan(collection, g, 1u32)
+            .None => Sys.store_scan(collection, "", 0u32)
+        }
+        if n < 0 { fail .Unavailable(host_error("store scan failed")) }
+        let text = taken_str(n)
+        std.json.decode<Vec<agent.Record>>(text) catch {
+            std.json.Bad { .. } => fail .Corrupt("unreadable store scan")
+        }
+    }
+
+    fn entries(stream: str, span: agent.Span) -> Vec<str> fails { agent.StoreError } {
+        let n = Sys.store_entries(stream, span.start, span.end)
+        if n < 0 { fail .Unavailable(host_error("store entries failed")) }
+        let text = taken_str(n)
+        std.json.decode<Vec<str>>(text) catch {
+            std.json.Bad { .. } => fail .Corrupt("unreadable store entries")
+        }
+    }
+
+    fn newest(stream: str, bytes: u64) -> agent.Span fails { agent.StoreError } {
+        let n = Sys.store_newest(stream, bytes)
+        if n < 0 { fail .Unavailable(host_error("store newest failed")) }
+        let text = taken_str(n)
+        std.json.decode<agent.Span>(text) catch {
+            std.json.Bad { .. } => fail .Corrupt("unreadable store span")
+        }
+    }
+
+    fn commit(t: agent.Transaction) fails { agent.StoreError } {
+        let tx = WireTransaction {
+            writes: [WireWrite { record: w.record.clone(), expected: w.expected } for w in t.writes],
+            entries: [WireEntry { stream: e.stream.clone(), at: e.at, data: e.data.clone() } for e in t.entries],
+        }
+        let encoded = std.json.encode(tx)
+        let rc = Sys.store_commit(encoded)
+        if rc == 0 { return }
+        if rc == -3 { fail .Stale }
+        fail .Unavailable(host_error("store commit failed"))
+    }
+}
+
+pub layer Clock.Worker: std.sys.Clock needs { Sys } {
+    fn now() -> u64 { Sys.clock_mono_ns() }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: (Sys.clock_wall_ms() * 1_000_000u64).to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+pub layer Random.Worker: std.sys.Random needs { Sys } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let buf: Vec<u8> = std.Vec.filled<u8>(n, 0u8)
+        let rc = Sys.random_bytes(mut buf)
+        if rc < 0 { fail std.os.Errno { code: 5i32 } }
+        buf
+    }
+}
+
+@derive(std.Json)
+priv struct ProgressEnvelope {
+    kind: str
+    text: Option<str> = .None
+    count: Option<u64> = .None
+    revision: Option<u64> = .None
+}
+
+pub layer Progress.Worker: agent.Progress needs { Sys } {
+    fn emit(run_id: str, kind: agent.ProgressKind) {
+        let env = match kind {
+            .ModelStarted => ProgressEnvelope { kind: "model_started" }
+            .TextDelta(t) => ProgressEnvelope { kind: "text_delta", text: .Some(t.clone()) }
+            .ReasoningDelta(t) => ProgressEnvelope { kind: "reasoning_delta", text: .Some(t.clone()) }
+            .ToolsStarted(n) => ProgressEnvelope { kind: "tools_started", count: .Some(n) }
+            .Committed(rev) => ProgressEnvelope { kind: "committed", revision: .Some(rev) }
+            .Compacted => ProgressEnvelope { kind: "compacted" }
+            .Settled => ProgressEnvelope { kind: "settled" }
+        }
+        let encoded = std.json.encode(env)
+        Sys.progress_emit(run_id, encoded)
+    }
+}
+
+pub layer Model.Worker: agent.Model needs { Sys } {
+    fn is_local() -> bool { false }
+    fn stream(q: agent.ModelRequest) -> Vec<agent.ModelEvent> fails { agent.ModelError } {
+        let route = std.json.decode<agent.openai.Route>(q.binding.config.route) catch {
+            std.json.Bad { .. } => fail .Config("invalid OpenAI route")
+        }
+        let body = std.bytes.Bytes.with_capacity(1024)
+        agent.openai.body_into(route.api, q, mut body)?
+        let cap = std.num.min(std.u64.saturating_mul(q.binding.limits.max_response_bytes, 8u64), 64u64 * 1024u64 * 1024u64)
+        let n = Sys.model_fetch(route.endpoint(), body.view_of(), q.timeout_ms, cap)
+        if n < 0 { fail .Unavailable(host_error("model request failed")) }
+        let wire = taken_str(n)
+        agent.openai.stream(route.api, q.binding.output_schema, wire)
+    }
+    fn cleanup(_run_id: str) {}
+}
+
+@derive(std.Json)
+priv struct ToolExecReq {
+    run_id: str
+    call_id: str
+    name: str
+    version: str
+    idempotency_key: str
+    arguments: std.json.Value
+    timeout_ms: u64
+    max_output_bytes: u64
+}
+
+@derive(std.Json)
+priv struct ToolExecResp {
+    kind: str
+    value: Option<std.json.Value> = .None
+    at_ms: Option<u64> = .None
+    prompt: Option<str> = .None
+    reason: Option<str> = .None
+}
+
+pub layer Tools.Worker: agent.Tools needs { Sys } {
+    fn is_local() -> bool { false }
+    fn validate(_call: agent.ToolCall, _spec: agent.ToolSpec) fails { agent.ToolError, std.json.Bad } {}
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.ToolError, std.json.Bad } {
+        let args = ctx.call.arguments.value()?
+        let req = ToolExecReq {
+            run_id: ctx.run_id.to_owned(),
+            call_id: ctx.call.id.clone(),
+            name: ctx.call.name.clone(),
+            version: ctx.version.to_owned(),
+            idempotency_key: ctx.idempotency_key.to_owned(),
+            arguments: args,
+            timeout_ms: ctx.timeout_ms,
+            max_output_bytes: ctx.max_output_bytes,
+        }
+        let encoded = std.json.encode(req)
+        let n = Sys.tool_exec(encoded)
+        if n < 0 { fail .Failed(host_error("tool execution failed")) }
+        let text = taken_str(n)
+        let resp = std.json.decode<ToolExecResp>(text) catch {
+            std.json.Bad { .. } => fail .Failed("unreadable tool response")
+        }
+        if resp.kind == "complete" {
+            .Complete(resp.value ?? .Null)
+        } else if resp.kind == "failed" {
+            .Failed(resp.value ?? .Null)
+        } else if resp.kind == "rejected" {
+            fail .Rejected(resp.reason ?? "tool refused the call")
+        } else if resp.kind == "wait_until" {
+            let .Some(at) = resp.at_ms else { fail .Failed("missing wait_until at_ms") }
+            .Wait(.Until(at))
+        } else if resp.kind == "wait_input" {
+            .Wait(.Input(resp.prompt ?? ""))
+        } else {
+            fail .Failed("unknown tool response kind")
+        }
+    }
+    fn cleanup(_ctx: agent.ToolContext) {}
+}

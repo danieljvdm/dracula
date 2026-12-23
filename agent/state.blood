@@ -151,5 +151,47 @@ test "submission, fencing and durable steering" {
         cancel(id)?
         assert status(id)?.phase is .Settled(.Cancelled)
         assert due(0)?.is_empty()
+        assert wake(0)? == WakeSchedule { active: false, at: .None }
+    }
+}
+
+test "wake reports active and future schedules without loading history" {
+    provide { Store.Memory, StoreReader.FromStore, std.sys.Host } {
+        assert wake(100)? == WakeSchedule { active: false, at: .None }
+        let a = Agent { id: "a" }
+        let id = a.submit("c", "k", .Null, .None)?
+        assert wake(100)? == WakeSchedule { active: true, at: .None }
+        cancel(id)?
+        assert wake(100)? == WakeSchedule { active: false, at: .None }
+    }
+}
+
+priv layer Tools.Echo: Tools {
+    fn is_local() -> bool { true }
+    fn validate(_c: ToolCall, _s: ToolSpec) {}
+    fn execute(ctx: ToolContext) -> ToolOutput { .Complete(.Str(ctx.call.name.clone())) }
+    fn cleanup(_ctx: ToolContext) {}
+}
+
+test "single-threaded layers run tools without a task pool" {
+    let a = Agent {
+        id: "serial",
+        tools: [.{ name: "echo", version: "1" }, .{ name: "echo2", version: "1" }]
+    }
+    let calls: Vec<ToolCall> = [
+        ToolCall { id: "c1", name: "echo", arguments: Arguments.null() },
+        ToolCall { id: "c2", name: "echo2", arguments: Arguments.null() }
+    ]
+    let turns: Vec<ModelResponse> = [
+        ModelResponse { reply: .Tools(calls) },
+        ModelResponse { reply: .Final(.Str("ok")) }
+    ]
+    provide {
+        Store.Memory, StoreReader.FromStore, Model.Scripted(move turns), Tools.Echo,
+        Memory.None, Authorizer.AllowAll, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+    } {
+        let id = a.submit("c", "k", .Str("hi"), .None)?
+        let s = a.drive(id)?
+        assert s.output()? == .Str("ok")
     }
 }
