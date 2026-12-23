@@ -29,11 +29,49 @@ export interface ToolOutputLimits {
   readonly retain?: "head" | "tail";
 }
 
+export interface DraculaSpanAttr {
+  readonly key: string;
+  readonly value: string;
+}
+
+export interface DraculaSpanRecord {
+  readonly name: string;
+  readonly trace_id: string;
+  readonly span_id: string;
+  readonly parent_span_id?: string | null;
+  readonly start_ms: number;
+  readonly end_ms: number;
+  readonly ok: boolean;
+  readonly error?: string | null;
+  readonly attributes: readonly DraculaSpanAttr[];
+}
+
+export interface DraculaModelRetryPolicy {
+  readonly maxRetries: number;
+  readonly initialDelayMs?: number;
+  readonly maxDelayMs?: number;
+  readonly multiplier?: number;
+}
+
+export type DraculaSignalDelivery =
+  | "Delivered"
+  | "Duplicate"
+  | "Closed"
+  | "NotFound"
+  | { readonly Invalid: { readonly "0": string } };
+
+export interface ToolWaitSignal {
+  readonly name: string;
+  readonly key: string;
+  readonly deadlineMs?: number;
+}
+
 export interface ToolExecutionResult {
   readonly output: readonly (TextContent | ImageContent)[];
   readonly structuredOutput?: unknown;
   readonly details?: Record<string, unknown>;
   readonly isError?: boolean;
+  readonly waitSignal?: ToolWaitSignal;
 }
 
 export interface ToolExecutionContext {
@@ -119,6 +157,18 @@ export type ExtensionHook =
         | Promise<{ readonly block?: string } | undefined>
         | { readonly block?: string }
         | undefined;
+    }
+  | {
+      readonly kind: "afterTool";
+      readonly run: (
+        call: BeforeToolCall,
+        result: ToolExecutionResult,
+        api: ToolExecutionApi,
+      ) => Promise<ToolExecutionResult | undefined> | ToolExecutionResult | undefined;
+    }
+  | {
+      readonly kind: "afterFailedRun";
+      readonly run: (failure: LiveRunFailure) => Promise<void> | void;
     };
 
 export interface ExtensionNamespace {
@@ -250,6 +300,37 @@ export function section(
   render: () => string | undefined | Promise<string | undefined>,
 ): PromptSection {
   return { name, render };
+}
+
+/** Compose middleware around an existing tool registration (Blood `Tools.WithHooks` counterpart). */
+export function wrapTool<TParams = Record<string, unknown>>(
+  tool: ToolRegistration<TParams>,
+  wrapper: (
+    args: TParams,
+    api: ToolExecutionApi,
+    context: ToolExecutionContext,
+    next: () => Promise<ToolExecutionResult>,
+  ) => Promise<ToolExecutionResult>,
+): ToolRegistration<TParams> {
+  return {
+    ...tool,
+    execute(args, api, context) {
+      return wrapper(args, api, context, () => Promise.resolve(tool.execute(args, api, context)));
+    },
+  };
+}
+
+/** Compose a transform around an existing prompt section. */
+export function wrapSection(
+  target: PromptSection,
+  transform: (rendered: string | undefined) => string | undefined | Promise<string | undefined>,
+): PromptSection {
+  return {
+    name: target.name,
+    async render() {
+      return transform(await target.render());
+    },
+  };
 }
 
 export function createRegistry(): Registry {

@@ -36,9 +36,12 @@ import {
   type ChildScoutRequest,
   type ChildScoutResult,
   type ConversationView,
+  type DraculaModelRetryPolicy,
   type DraculaOperationResult,
   type DraculaPendingOperation,
   type DraculaReceipt,
+  type DraculaSignalDelivery,
+  type DraculaSpanRecord,
   type EntryModelMessage,
   type EntryRecord,
   type InputEntry,
@@ -99,9 +102,11 @@ export interface DraculaSetupResult {
   readonly models: Models;
   readonly registry: Registry;
   readonly compaction?: DraculaCompactionSettings;
+  readonly retry?: DraculaModelRetryPolicy;
   readonly progress?: DraculaProgressSettings;
   readonly streamTimeoutMs?: number;
   readonly cacheRetention?: "none" | "short" | "long";
+  readonly onSpan?: (span: DraculaSpanRecord) => void;
   readonly onReport?: (report: { readonly kind: string; readonly error: unknown }) => void;
 }
 
@@ -123,6 +128,7 @@ export interface DraculaSubmitOptions {
   readonly operationId?: string;
   readonly whenBusy?: "followUp" | "steer" | "reject";
   readonly entry?: InputEntry;
+  readonly traceparent?: string;
 }
 
 export interface DraculaRootUpdate {
@@ -1062,6 +1068,7 @@ export class DraculaHarness extends LifecycleCapability {
     readonly maxTurns: number;
     readonly tools: readonly { readonly tool: ToolRegistration; readonly group?: string }[];
     readonly compaction?: DraculaCompactionSettings;
+    readonly retry?: DraculaModelRetryPolicy;
     readonly contextWindowTokens?: number;
   }): Record<string, unknown> {
     const toolSpecs = params.tools.map(({ tool: t, group }) => ({
@@ -1123,6 +1130,14 @@ export class DraculaHarness extends LifecycleCapability {
         cleanup_timeout_ms: 1_000,
         active_budget_ms: 900_000,
       },
+      retry: params.retry
+        ? {
+            max_retries: Math.max(0, Math.trunc(params.retry.maxRetries)),
+            initial_delay_ms: Math.max(1, Math.trunc(params.retry.initialDelayMs ?? 500)),
+            max_delay_ms: Math.max(1, Math.trunc(params.retry.maxDelayMs ?? 30_000)),
+            multiplier: Math.max(1, Math.trunc(params.retry.multiplier ?? 2)),
+          }
+        : { max_retries: 0, initial_delay_ms: 500, max_delay_ms: 30_000, multiplier: 2 },
       tools: toolSpecs,
       subagents: [],
       context_window: contextWindow,
@@ -1316,8 +1331,16 @@ export class DraculaHarness extends LifecycleCapability {
       storage,
       now: () => Date.now(),
       monoNs: () => performance.now() * 1_000_000,
-      onProgress: (_runId: string, _event: unknown) => {
-        // Live streaming updates are pushed directly from the pi-ai stream loop below.
+      onProgress: (_runId: string, event: unknown) => {
+        if (
+          typeof event === "object" &&
+          event !== null &&
+          (event as { readonly kind?: string }).kind === "trace_span" &&
+          "span" in event &&
+          (event as { readonly span?: DraculaSpanRecord }).span
+        ) {
+          this.setupState?.onSpan?.((event as { readonly span: DraculaSpanRecord }).span);
+        }
       },
       modelFetch: async (req: {
         readonly url: string;
@@ -1594,6 +1617,28 @@ export class DraculaHarness extends LifecycleCapability {
           result = { output: [{ type: "text", text: message }], isError: true };
         }
 
+        for (const h of setup.registry.hooks()) {
+          if (h.kind === "afterTool") {
+            const next = await h.run(
+              { id: req.call_id, name: req.name, arguments: req.arguments },
+              result,
+              api,
+            );
+            if (next) {
+              result = next;
+            }
+          }
+        }
+
+        if (result.waitSignal) {
+          return {
+            kind: "wait_signal",
+            signal_name: result.waitSignal.name,
+            signal_key: result.waitSignal.key,
+            deadline_ms: result.waitSignal.deadlineMs ?? null,
+          };
+        }
+
         if (!isScout) {
           this.recordToolResultTranscript(
             sessionId,
@@ -1722,6 +1767,7 @@ export class DraculaHarness extends LifecycleCapability {
       maxTurns: cfg.maxTurns,
       tools,
       compaction: setup.compaction,
+      retry: setup.retry,
       contextWindowTokens: model?.contextWindow,
     });
   }
@@ -1921,6 +1967,11 @@ export class DraculaHarness extends LifecycleCapability {
           };
           this.setLastFailure(liveFailure);
           this.updateLive({ runFailure: liveFailure }, true);
+          for (const h of this.setupState?.registry.hooks() ?? []) {
+            if (h.kind === "afterFailedRun") {
+              await h.run(liveFailure);
+            }
+          }
           for (const opId of linkedOps) {
             this.settleOperation(opId, "unanswered", { reason: failure.reason });
           }
@@ -1968,6 +2019,7 @@ export class DraculaHarness extends LifecycleCapability {
     operationId: string,
     input: UserInput,
     entry?: InputEntry,
+    traceparent?: string,
   ): Promise<{ readonly runId: string; readonly wake: DraculaWakeSchedule }> {
     const runtime = await this.getRuntime();
     const agent = await this.buildCurrentRootAgent();
@@ -1991,6 +2043,7 @@ export class DraculaHarness extends LifecycleCapability {
         key: operationId,
         input: wireInput,
         expires_at_ms: null,
+        traceparent: traceparent ?? null,
       },
     );
 
@@ -2044,7 +2097,7 @@ export class DraculaHarness extends LifecycleCapability {
 
     const busy = await this.isBusy();
     if (!busy) {
-      await this.submitFreshRun(operationId, input, options.entry);
+      await this.submitFreshRun(operationId, input, options.entry, options.traceparent);
       void this.kickDrive();
       return { operationId, session, accepted: true };
     }
@@ -2230,6 +2283,26 @@ export class DraculaHarness extends LifecycleCapability {
 
     await this.scheduleWakeJob(await this.wake());
     return true;
+  }
+
+  /** Deliver a typed durable signal `(name, key)` to a paused run and wake it immediately. */
+  async deliverSignal(
+    runId: string,
+    name: string,
+    key: string,
+    value: unknown,
+  ): Promise<DraculaSignalDelivery> {
+    await this.ensureSetup();
+    const runtime = await this.getRuntime();
+    const res = await runtime<{
+      readonly delivery: DraculaSignalDelivery;
+      readonly wake: DraculaWakeSchedule;
+    }>(this.buildHostCallbacks(), "deliver_signal", { id: runId, name, key, value });
+    await this.scheduleWakeJob(res.wake);
+    if (res.wake.active) {
+      void this.kickDrive();
+    }
+    return res.delivery;
   }
 
   async waitIdle(): Promise<void> {
