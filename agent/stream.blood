@@ -1,0 +1,230 @@
+namespace agent.openai
+
+priv fn field(v: std.json.Value, name: str) -> std.json.Value fails { agent.Error } {
+    v.get(name) catch { NotFound { .. } => fail .Provider("missing provider field") }
+}
+
+priv fn text(v: std.json.Value, name: str) -> str fails { agent.Error } {
+    let .Some(s) = field(v, name)?.as_str() else { fail .Provider("expected text") }
+    s
+}
+
+priv fn number(v: std.json.Value, name: str) -> u64 fails { agent.Error } {
+    let .Some(n) = field(v, name)?.as_u64() else { fail .Provider("expected nonnegative integer") }
+    n
+}
+
+priv fn parse(s: str) -> std.json.Value fails { agent.Error } {
+    std.json.Value.parse(s) catch { std.json.Bad { .. } => fail .Provider("invalid provider JSON") }
+}
+
+priv fn final_reply(content: str, raw: bool) -> agent.Reply fails { agent.Error } {
+    if raw { return .Final(.Str(content.clone())) }
+    let envelope = parse(content)?
+    if envelope.len() != 1 { fail .ModelOutput("expected value envelope") }
+    .Final(field(envelope, "value")?)
+}
+
+priv struct Pending {
+    id: str = ""
+    name: str = ""
+    arguments: str = ""
+}
+
+priv fn assign(mut dest: str, v: std.json.Value, key: str) fails { agent.Error } {
+    if v.get_view(key) is .Some(item) && !item.is_null() {
+        let value = text(v, key)?
+        if !dest.is_empty() && dest != value { fail .Provider("tool identity changed") }
+        dest = value
+    }
+}
+
+priv fn append_calls(mut pending: Vec<Pending>, list: std.json.Value) fails { agent.Error } {
+    if !list.is_array() { fail .Provider("expected calls") }
+    for i in 0..list.len() {
+        let .Some(delta) = list.at_view(i) else { fail .Provider("invalid call delta") }
+        let idx = number(delta, "index")?
+        if idx >= 1024 { fail .Provider("call index too large") }
+        pending.reserve(std.u64.saturating_sub(idx + 1, pending.len()))
+        while pending.len() <= idx { pending.push(.{}) }
+        assign(mut pending[idx].id, delta, "id")?
+        if delta.get_view("type") is .Some(t) && !t.is_null() && t != string("function") {
+            fail .Provider("unsupported tool type")
+        }
+        if delta.get_view("function") is .Some(f) {
+            assign(mut pending[idx].name, f, "name")?
+            if f.get_view("arguments") is .Some(args) && !args.is_null() {
+                pending[idx].arguments.push(text(f, "arguments")?)
+            }
+        }
+    }
+}
+
+priv fn calls_reply(pending: Vec<Pending>) -> agent.Reply fails { agent.Error } {
+    let calls: Vec<agent.ToolCall> = []
+    let ids: Set<str> = []
+    for call in pending {
+        if call.id.is_empty() || call.name.is_empty() || !ids.insert(call.id.clone()) {
+            fail .Provider("missing or duplicate call identity")
+        }
+        calls.push(.{ id: call.id.clone(), name: call.name.clone(), arguments: parse(call.arguments)? })
+    }
+    .Tools(calls)
+}
+
+priv fn chat(frames: Vec<str>, raw: bool, local: bool, mut events: Vec<agent.ModelEvent>) fails { agent.Error } {
+    let content = ""
+    let pending: Vec<Pending> = []
+    let reason = ""
+    let usage: Option<agent.TokenUsage> = .None
+    let done = false
+    for payload in frames {
+        if done { fail .Provider("data after end") }
+        if payload == "[DONE]" { done = true; continue }
+        let v = parse(payload)?
+        if v.get_view("error").is_some() { fail .Provider("stream error") }
+        if v.get_view("usage") is .Some(u) && !u.is_null() {
+            let snapshot = agent.TokenUsage { input: number(u, "prompt_tokens")?, output: number(u, "completion_tokens")? }
+            events.push(.Usage(snapshot))
+            usage = .Some(snapshot)
+        }
+        let choices = field(v, "choices")?
+        if !choices.is_array() || choices.len() > 1 { fail .Provider("expected one choice") }
+        if choices.len() == 0 { continue }
+        if !reason.is_empty() { fail .Provider("choice after finish") }
+        let .Some(choice) = choices.at_view(0) else { fail .Provider("missing choice") }
+        if number(choice, "index")? != 0 { fail .Provider("unexpected choice index") }
+        let delta = field(choice, "delta")?
+        if delta.get_view("refusal") is .Some(refusal) && !refusal.is_null() { fail .Provider("refusal") }
+        if delta.get_view("content") is .Some(part) && !part.is_null() {
+            let piece = text(delta, "content")?
+            content.push(piece)
+            events.push(.TextDelta(piece))
+        }
+        if local && delta.get_view("reasoning_content") is .Some(part) && !part.is_null() {
+            events.push(.ReasoningDelta(text(delta, "reasoning_content")?))
+        }
+        if delta.get_view("tool_calls") is .Some(calls) && !calls.is_null() { append_calls(mut pending, calls)? }
+        if choice.get_view("finish_reason") is .Some(finish) && !finish.is_null() { reason = text(choice, "finish_reason")? }
+    }
+    let .Some(u) = usage else { fail .Provider("missing usage") }
+    if !done { fail .Provider("missing stream end") }
+    let reply = if reason == "stop" && pending.is_empty() { final_reply(content, raw)? }
+        else if reason == "tool_calls" && !pending.is_empty() { calls_reply(pending)? }
+        else { fail .Provider("incomplete response") }
+    events.push(.Response(.{ reply, usage: u }))
+}
+
+priv fn responses(frames: Vec<str>, mut events: Vec<agent.ModelEvent>) fails { agent.Error } {
+    let done = false
+    let streamed = ""
+    let arguments: Map<u64, str> = Map.new()
+    for payload in frames {
+        if done { fail .Provider("data after response") }
+        let v = parse(payload)?
+        let kind = text(v, "type")?
+        match kind {
+            "response.created" | "response.in_progress" | "response.output_item.added" |
+            "response.output_item.done" | "response.content_part.added" | "response.content_part.done" |
+            "response.output_text.done" | "response.function_call_arguments.done" => ()
+            "response.output_text.delta" => {
+                let piece = text(v, "delta")?
+                streamed.push(piece)
+                events.push(.TextDelta(piece))
+            }
+            "response.function_call_arguments.delta" => {
+                let index = number(v, "output_index")?
+                let value = arguments.remove(index) ?? ""
+                value.push(text(v, "delta")?)
+                arguments.insert(index, value)
+            }
+            "response.completed" => {
+                let response = field(v, "response")?
+                if text(response, "status")? != "completed" { fail .Provider("incomplete response") }
+                let totals = field(response, "usage")?
+                let usage = agent.TokenUsage { input: number(totals, "input_tokens")?, output: number(totals, "output_tokens")? }
+                events.push(.Usage(usage))
+                let output = field(response, "output")?
+                if !output.is_array() || output.len() == 0 { fail .Provider("missing output") }
+                let pending: Vec<Pending> = []
+                let content = ""
+                for i in 0..output.len() {
+                    let .Some(item) = output.at_view(i) else { fail .Provider("invalid output") }
+                    if text(item, "status")? != "completed" { fail .Provider("unfinished item") }
+                    match text(item, "type")? {
+                        "message" => {
+                            if text(item, "role")? != "assistant" { fail .Provider("unexpected role") }
+                            let parts = field(item, "content")?
+                            for j in 0..parts.len() {
+                                let .Some(part) = parts.at_view(j) else { fail .Provider("invalid content") }
+                                if text(part, "type")? != "output_text" { fail .Provider("unsupported content") }
+                                content.push(text(part, "text")?)
+                            }
+                        }
+                        "function_call" => {
+                            let args = text(item, "arguments")?
+                            if arguments.remove(i) is .Some(prior) && prior != args { fail .Provider("arguments changed") }
+                            pending.push(.{ id: text(item, "call_id")?, name: text(item, "name")?, arguments: args })
+                        }
+                        _ => fail .Provider("unsupported output item")
+                    }
+                }
+                if !arguments.is_empty() || (!streamed.is_empty() && streamed != content) { fail .Provider("stream mismatch") }
+                let reply = if pending.is_empty() { final_reply(content, false)? } else { calls_reply(pending)? }
+                events.push(.Response(.{ reply, usage }))
+                done = true
+            }
+            _ => fail .Provider("unsupported response event")
+        }
+    }
+    if !done { fail .Provider("incomplete response") }
+}
+
+/// Decode bounded server-sent events. Retain usage even on malformed later frames.
+pub fn stream(api: Api, schema: std.json.Value, wire: str) -> Vec<agent.ModelEvent> {
+    let frames: Vec<str> = []
+    let data = ""
+    for line in wire.lines() {
+        if line.trim().is_empty() {
+            if !data.is_empty() { frames.push(data.clone()); data = "" }
+        } else if line.starts_with("data:") {
+            if !data.is_empty() { data.push("\n") }
+            data.push(line[5..line.len()].trim())
+        }
+    }
+    if !data.is_empty() { frames.push(data) }
+    let events: Vec<agent.ModelEvent> = []
+    let result = if api is .Responses { try responses(frames, mut events) }
+        else { try chat(frames, plain(api, schema), api is .Llama, mut events) }
+    if result is .Err(_) { events.push(.Failure("invalid or incomplete provider stream")) }
+    events
+}
+
+test "streamed tool arguments are assembled by index" {
+    let wire = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"add","arguments":"{"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":3}}
+
+data: [DONE]
+
+"#
+    let events = stream(.Chat, .Bool(true), wire)
+    let .Response(r) = events[1] else { fail agent.Error.NotFound }
+    assert r.usage.input == 2 && r.usage.output == 3
+    assert r.reply is .Tools(calls) && calls[0].arguments.is_object()
+    let broken = stream(.Chat, .Bool(true), wire.replace("data: [DONE]", ""))
+    assert broken[0] is .Usage(_) && broken[1] is .Failure(_)
+}
+
+test "Responses checks final text against deltas" {
+    let wire = r#"data: {"type":"response.output_text.delta","delta":"{\"value\":1}"}
+
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":2},"output":[{"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"{\"value\":1}"}]}]}}
+
+"#
+    let events = stream(.Responses, .Bool(true), wire)
+    assert events[2] is .Response(r) && r.reply is .Final(v) && v.as_u64() == .Some(1)
+    assert stream(.Responses, .Bool(true), wire.replace("assistant", "user"))[2] is .Failure(_)
+}

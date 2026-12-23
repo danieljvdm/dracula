@@ -1,0 +1,119 @@
+namespace agent
+
+priv fn execute_tool(ctx: ToolContext) -> ToolOutput needs { Tools, std.tasks.Tasks } fails { Error } {
+    with_timeout(std.time.millis(ctx.timeout_ms.to_i64())) {
+        Tools.execute(ctx)?
+    } catch {
+        std.tasks.Timeout { .. } => fail .Tool("tool timeout")
+        _ => fail .Tool("tool execution failed")
+    }
+}
+
+priv fn cleanup_tool(ctx: ToolContext, timeout: u64) needs { Tools, std.tasks.Tasks } fails { Error } {
+    with_timeout(std.time.millis(timeout.to_i64())) {
+        Tools.cleanup(ctx)?
+    } catch {
+        std.tasks.Timeout { .. } => fail .Tool("cleanup timeout")
+        _ => fail .Tool("tool cleanup failed")
+    }
+}
+
+priv fn outcome(ctx: ToolContext, cleanup_ms: u64) -> OperationStatus needs { Tools, std.tasks.Tasks } {
+    let result = try execute_tool(ctx)
+    if (try cleanup_tool(ctx, cleanup_ms)).is_err() { return .Unknown("cleanup failed") }
+    let .Ok(output) = result else { return .Unknown("execution failed") }
+    let cap = ctx.max_output_bytes
+    let is_error = output is .Failed(_)
+    match output {
+        .Wait(wait) => {
+            if std.json.encode(wait).len() > cap { return .Unknown("wait too large") }
+            .Waiting(wait.clone())
+        }
+        .Complete(value) | .Failed(value) => {
+            if !bounded(value) || value.encode().len() > cap { return .Unknown("tool output exceeds limit") }
+            .Complete(.{ call_id: ctx.call.id.clone(), value: value.clone(), is_error })
+        }
+    }
+}
+
+priv fn finish_batch(mut s: RunState) fails { Error } {
+    let results: Vec<ToolResult> = []
+    for op in s.operations {
+        let .Complete(result) = op.status else { fail .Storage("incomplete operation") }
+        results.push(result.clone())
+    }
+    let .Some(r) = s.pending_response else { fail .Storage("missing tool turn") }
+    s.history.push(.Exchange { response: r.clone(), results })
+    s.operations.clear()
+    s.pending_response = .None
+    s.phase = .Ready
+}
+
+/// Commit the intents for a bounded window before starting any external work.
+priv fn tool_batch(mut s: RunState) needs { Runtime, Store } fails { Error } {
+    let now = now_ms()
+    let l = s.binding.limits.clone()
+    let count: u64 = 0
+    let indices: Vec<u64> = []
+    let barrier = false
+    for i in 0..s.operations.len() {
+        let op = s.operations[i]
+        if op.status is .Child(id) {
+            let child_id = id.clone()
+            advance_child(mut s, i, child_id)?
+            return
+        }
+        if op.status is .Waiting(.Until(t)) && t <= now {
+            s.operations[i].status = .Complete(.{ call_id: op.call.id.clone(), value: .Null })
+            continue
+        }
+        if op.status is .Complete(_) { continue }
+        if !(op.status is .Pending) { return }
+        count += 1
+        if op.spec.execution is .Sequential {
+            if !barrier && indices.is_empty() { indices.push(i) }
+            barrier = true
+        }
+        if !barrier && indices.len() < l.max_parallel_tools { indices.push(i) }
+    }
+    if count == 0 { finish_batch(mut s)?; return }
+    if exhausted(s, false, count) is .Some(reason) { fail .Stopped(reason) }
+    if worker_for(s.binding, s.operations[indices[0]].call.name) is .Some(worker) {
+        admit_child(mut s, indices[0], worker)?
+        return
+    }
+    let (amount, timeout) = reserve(mut s)
+    let jobs: Vec<ToolContext> = []
+    for i in indices {
+        let op = s.operations[i]
+        let ctx = ToolContext {
+            run_id: s.id.clone(), call: op.call.clone(), idempotency_key: op.idempotency_key.clone(), version: op.spec.version.clone(),
+            max_output_bytes: l.max_tool_output_bytes, timeout_ms: timeout
+        }
+        if !Tools.authorize(ctx) {
+            s.usage.active_ms -= amount
+            fail .Unauthorized
+        }
+        jobs.push(ctx)
+    }
+    for i in indices { s.operations[i].status = .Dispatched }
+    s.usage.tool_calls += jobs.len()
+    checkpoint(mut s)?
+    Progress.emit(s.id, .ToolsStarted(jobs.len()))
+    let started = std.sys.Clock.now()
+    let statuses = std.tasks.par_map<ToolContext, OperationStatus>(jobs) { ctx => outcome(ctx, l.cleanup_timeout_ms) }
+    refund(mut s, amount, started)
+    for j in 0..indices.len() {
+        let i = indices[j]
+        let op = s.operations[i]
+        if statuses[j] is .Unknown(message) && op.spec.retry is .ReadOnly {
+            let limit = std.u64.saturating_sub(l.max_tool_output_bytes, 2) / 6
+            let end = message.floor_char_boundary(std.num.min(limit, message.len()))
+            s.operations[i].status = .Complete(.{
+                call_id: op.call.id.clone(), value: .Str(message[0..end].clone()), is_error: true
+            })
+        } else {
+            s.operations[i].status = statuses[j].clone()
+        }
+    }
+}

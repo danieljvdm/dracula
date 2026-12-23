@@ -1,0 +1,209 @@
+namespace agent
+
+@derive(std.Json, Eq)
+pub enum Error {
+    Config(str)
+    Input(str)
+    Conflict
+    Busy
+    NotFound
+    NotWaiting
+    Incompatible
+    Stale
+    Storage(str)
+    Provider(str)
+    ModelOutput(str)
+    Tool(str)
+    Unauthorized
+    Waiting
+    Stopped(StopReason)
+    Cancelled
+    Failed(str)
+}
+
+@derive(std.Json, Eq)
+pub struct Limits {
+    pub max_model_calls: u64 = 32
+    pub max_tool_calls: u64 = 128
+    pub max_tokens: u64 = 100_000
+    pub max_parallel_tools: u64 = 4
+    pub max_response_bytes: u64 = 1_048_576
+    pub max_tool_output_bytes: u64 = 262_144
+    pub max_context_bytes: u64 = 2_097_152
+    pub operation_timeout_ms: u64 = 30_000
+    pub cleanup_timeout_ms: u64 = 1_000
+    pub active_budget_ms: u64 = 600_000
+}
+
+@derive(Copy, std.Json, Eq)
+pub struct Usage {
+    pub model_calls: u64 = 0
+    pub tool_calls: u64 = 0
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub active_ms: u64 = 0
+}
+
+@derive(Copy, std.Json, Eq)
+pub struct TokenUsage { pub input: u64 = 0, pub output: u64 = 0 }
+
+@derive(std.Json, Eq)
+pub struct ModelConfig {
+    pub model: str = "scripted"
+    pub temperature: Option<f64> = .None
+    /// Non-secret identity of the provider and route.
+    pub route: str = "scripted"
+}
+
+@derive(std.Json, Eq)
+pub enum RetryPolicy { Never, ReadOnly, Idempotent(str) }
+
+@derive(Copy, std.Json, Eq)
+pub enum Execution { Parallel, Sequential }
+
+@derive(std.Json, Eq)
+pub struct ToolSpec {
+    pub name: str
+    pub version: str
+    pub description: str = ""
+    pub input_schema: std.json.Value = .Bool(true)
+    pub retry: RetryPolicy = .Never
+    pub execution: Execution = .Parallel
+    pub requires_approval: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct Agent {
+    pub id: str
+    pub instructions: str = ""
+    pub config: ModelConfig = .{}
+    pub limits: Limits = .{}
+    pub tools: Vec<ToolSpec> = []
+    pub subagents: Vec<Subagent> = []
+    pub context_window: Option<ContextWindow> = .None
+    pub memory: Option<MemoryPolicy> = .None
+    pub input_schema: std.json.Value = .Bool(true)
+    pub output_schema: std.json.Value = .Bool(true)
+}
+
+@derive(std.Json, Eq)
+pub struct ToolCall { pub id: str, pub name: str, pub arguments: std.json.Value }
+
+@derive(std.Json, Eq)
+pub struct ToolResult {
+    pub call_id: str
+    pub value: std.json.Value
+    pub is_error: bool = false
+}
+
+// A final JSON null is different from a turn with no final answer.
+@derive(std.Json, Eq)
+pub enum Reply { Final(std.json.Value), Tools(Vec<ToolCall>) }
+
+@derive(std.Json, Eq)
+pub struct ModelResponse {
+    pub reply: Reply
+    pub usage: TokenUsage = .{}
+}
+
+@derive(std.Json, Eq)
+pub struct SteeringInput { pub id: str, pub instruction: str }
+
+@derive(std.Json, Eq)
+pub enum HistoryEntry {
+    Input(std.json.Value)
+    Steering(SteeringInput)
+    Exchange { response: ModelResponse, results: Vec<ToolResult> }
+    Compaction { summary: str, kept: u64 }
+}
+
+@derive(std.Json, Eq)
+pub enum WaitRequest { Input(str), Until(u64) }
+
+@derive(std.Json, Eq)
+pub enum OperationStatus {
+    Pending
+    Approval
+    Dispatched
+    Child(str)
+    Waiting(WaitRequest)
+    Complete(ToolResult)
+    Unknown(str)
+}
+
+@derive(std.Json, Eq)
+pub struct Operation {
+    pub call: ToolCall
+    pub spec: ToolSpec
+    pub idempotency_key: str
+    pub status: OperationStatus
+}
+
+pub enum Resolution { Approve(bool), Input(std.json.Value), Reconcile(ToolResult) }
+
+@derive(Copy, std.Json, Eq)
+pub enum StopReason { ModelCalls, ToolCalls, Tokens, ActiveBudget, Expired }
+
+@derive(std.Json, Eq)
+pub enum Settlement {
+    Completed(std.json.Value)
+    Stopped(StopReason)
+    Failed(str)
+    Cancelled
+}
+
+@derive(std.Json, Eq)
+pub enum Phase { Ready, ModelInFlight, Tools, Settled(Settlement) }
+
+@derive(std.Json, Eq)
+pub struct RunState {
+    pub version: u64 = 1
+    pub id: str
+    pub conversation_id: str
+    pub key: str
+    pub binding: Agent
+    pub input: std.json.Value
+    pub expires_at_ms: Option<u64> = .None
+    pub generation: u64 = 0
+    pub revision: u64 = 0
+    pub phase: Phase = .Ready
+    pub usage: Usage = .{}
+    pub prior_context: Vec<HistoryEntry> = []
+    pub history: Vec<HistoryEntry> = []
+    pub pending_response: Option<ModelResponse> = .None
+    pub operations: Vec<Operation> = []
+    pub queued: Vec<SteeringInput> = []
+    pub parent: Option<ParentRun> = .None
+    pub children: Vec<AttachedChild> = []
+    pub child_usage: Usage = .{}
+}
+
+pub fn RunState.is_terminal(s: RunState) -> bool { s.phase is .Settled(_) }
+
+pub fn RunState.output(s: RunState) -> std.json.Value fails { Error } {
+    match s.phase {
+        .Settled(.Completed(v)) => v.clone()
+        .Settled(.Stopped(reason)) => fail .Stopped(reason)
+        .Settled(.Failed(message)) => fail .Failed(message.clone())
+        .Settled(.Cancelled) => fail .Cancelled
+        _ => fail .Waiting
+    }
+}
+
+pub fn json<T: std.Json>(v: T) -> std.json.Value fails { Error } {
+    std.json.Value.parse(std.json.encode(v)) catch { std.json.Bad { .. } => fail .Input("invalid JSON") }
+}
+
+pub fn decode<T: std.Json>(v: std.json.Value) -> T fails { Error } {
+    std.json.decode<T>(v.encode()) catch { std.json.Bad { .. } => fail .Input("unexpected JSON shape") }
+}
+
+test "checkpoint roundtrip preserves a final null" {
+    let s = RunState {
+        id: "r", conversation_id: "c", key: "k", binding: .{ id: "a" }, input: .Null
+        phase: .Settled(.Completed(.Null))
+    }
+    let restored = std.json.decode<RunState>(std.json.encode(s))?
+    assert restored == s
+    assert restored.output()?.is_null()
+}

@@ -1,0 +1,164 @@
+namespace agent
+
+@derive(std.Json, Eq)
+pub struct Subagent { pub name: str, pub worker: Agent }
+
+@derive(std.Json, Eq)
+pub struct ParentRun { pub run_id: str, pub call_id: str }
+
+@derive(std.Json, Eq)
+pub struct AttachedChild { pub call_id: str, pub state: RunState }
+
+@derive(std.Json, Eq)
+pub struct ChildResult {
+    pub parent_run_id: str
+    pub child_run_id: str
+    pub usage: Usage
+    pub outcome: Settlement
+}
+
+/// Register a direct child as a sequential tool. A child is never independently scheduled.
+pub fn Agent.delegate(mut a: Agent, name: str, description: str, worker: Agent, approval: bool) fails { Error } {
+    if !worker.subagents.is_empty() || !valid_id(name) { fail .Config("invalid or nested delegation") }
+    worker.validate()?
+    for tool in a.tools { if tool.name == name { fail .Config("duplicate tool") } }
+    a.tools.push(.{
+        name: name.clone(), version: worker.id.clone(), description: description.clone(),
+        input_schema: worker.input_schema.clone(), requires_approval: approval, execution: .Sequential
+    })
+    a.subagents.push(.{ name: name.clone(), worker: worker.clone() })
+}
+
+priv fn worker_for(a: Agent, name: str) -> Option<Agent> {
+    for sub in a.subagents { if sub.name == name { return .Some(sub.worker.clone()) } }
+    .None
+}
+
+priv fn allocation(limits: Limits) -> Usage {
+    .{ model_calls: limits.max_model_calls, tool_calls: limits.max_tool_calls,
+       output_tokens: limits.max_tokens, active_ms: limits.active_budget_ms }
+}
+
+priv fn replace_usage(mut u: Usage, old: Usage, next: Usage) {
+    u.model_calls = std.u64.saturating_add(u.model_calls - old.model_calls, next.model_calls)
+    u.tool_calls = std.u64.saturating_add(u.tool_calls - old.tool_calls, next.tool_calls)
+    u.input_tokens = std.u64.saturating_add(u.input_tokens - old.input_tokens, next.input_tokens)
+    u.output_tokens = std.u64.saturating_add(u.output_tokens - old.output_tokens, next.output_tokens)
+    u.active_ms = std.u64.saturating_add(u.active_ms - old.active_ms, next.active_ms)
+}
+
+priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { std.sys.Random, Tools } fails { Error } {
+    let op = root.operations[index].clone()
+    let limit = root.binding.limits.clone()
+    let ctx = ToolContext { run_id: root.id.clone(), call: op.call.clone(), idempotency_key: op.idempotency_key.clone(), version: op.spec.version.clone(),
+        max_output_bytes: limit.max_tool_output_bytes, timeout_ms: limit.operation_timeout_ms }
+    if !Tools.authorize(ctx) { fail .Unauthorized }
+    root.usage.tool_calls += 1
+    let u = root.usage
+    let reserve = allocation(worker.limits)
+    if reserve.tool_calls > limit.max_tool_calls - u.tool_calls ||
+        reserve.model_calls > limit.max_model_calls - u.model_calls ||
+        reserve.output_tokens > limit.max_tokens - u.input_tokens - u.output_tokens ||
+        reserve.active_ms > limit.active_budget_ms - u.active_ms {
+        root.operations[index].status = .Complete(.{ call_id: op.call.id.clone(), value: .Str("child budget unavailable"), is_error: true })
+        return
+    }
+    let id = new_id()?
+    let child = worker.new_run(id, "child:${root.id}:${op.call.id}", op.call.id, op.call.arguments, [], root.expires_at_ms)?
+    child.parent = .Some(.{ run_id: root.id.clone(), call_id: op.call.id.clone() })
+    child.generation = root.generation
+    root.children.push(.{ call_id: op.call.id.clone(), state: child })
+    root.operations[index].status = .Child(id)
+    replace_usage(mut root.usage, .{}, reserve)
+    replace_usage(mut root.child_usage, .{}, reserve)
+}
+
+pub fn AttachedChild.result(c: AttachedChild) -> ChildResult fails { Error } {
+    let .Settled(outcome) = c.state.phase else { fail .NotWaiting }
+    let .Some(parent) = c.state.parent else { fail .Incompatible }
+    .{ parent_run_id: parent.run_id.clone(), child_run_id: c.state.id.clone(), usage: c.state.usage, outcome: outcome.clone() }
+}
+
+priv fn finish_child(mut root: RunState, index: u64, c: AttachedChild) fails { Error } {
+    let result = c.result()?
+    let reserve = allocation(c.state.binding.limits)
+    replace_usage(mut root.usage, reserve, c.state.usage)
+    replace_usage(mut root.child_usage, reserve, c.state.usage)
+    let value = json(result)?
+    let failed = !(result.outcome is .Completed(_))
+    if !bounded(value) || value.encode().len() > root.binding.limits.max_tool_output_bytes {
+        value = .Null
+        failed = true
+    }
+    root.operations[index].status = .Complete(.{ call_id: c.call_id.clone(), value, is_error: failed })
+}
+
+// Child intent commits are fenced by the parent's generation and current child revision.
+// The caller reloads the advanced root before recording the child's outcome.
+priv fn child_checkpoint(mut child: RunState, parent: ParentRun) needs { Store } fails { Error } {
+    let root = status(parent.run_id)?
+    if root.generation != child.generation || !(root.phase is .Tools) { fail .Stale }
+    for i in 0..root.children.len() {
+        let previous = root.children[i]
+        if previous.state.id != child.id { continue }
+        if previous.state.revision != child.revision || previous.call_id != parent.call_id { fail .Stale }
+        child.revision += 1
+        root.children[i].state = child.clone()
+        persist(mut root)?
+        return
+    }
+    fail .Stale
+}
+
+priv fn advance_child(mut root: RunState, index: u64, id: str) needs { Runtime, Store } fails { Error } {
+    for i in 0..root.children.len() {
+        if root.children[i].state.id != id { continue }
+        let child = root.children[i].state.clone()
+        let before = child.revision
+        child.generation = root.generation
+        let result = try step(mut child)
+        if child.revision != before {
+            let updated = status(root.id)?
+            if updated.generation != root.generation || updated.revision != root.revision + 1 { fail .Stale }
+            root.revision = updated.revision
+        }
+        if result is .Err(e) { handle_error(mut child, e)? }
+        child.revision += 1
+        root.children[i].state = child.clone()
+        if child.is_terminal() {
+            let attached = root.children[i].clone()
+            finish_child(mut root, index, attached)?
+        }
+        return
+    }
+    fail .Storage("missing child")
+}
+
+pub fn RunState.resolve_child(mut s: RunState, child_id: str, call_id: str, r: Resolution) fails { Error } {
+    for c in mut s.children {
+        if c.state.id == child_id {
+            c.state.resolve(call_id, r)?
+            c.state.revision += 1
+            return
+        }
+    }
+    fail .NotFound
+}
+
+pub fn resolve_child(id: str, child_id: str, call_id: str, r: Resolution) needs { Store } fails { Error } {
+    let root = status(id)?
+    root.resolve_child(child_id, call_id, r)?
+    persist(mut root)?
+}
+
+priv fn cancel_children(mut root: RunState) {
+    for i in 0..root.children.len() {
+        if root.children[i].state.is_terminal() { continue }
+        root.children[i].state.cancel()
+        root.children[i].state.revision += 1
+        let reserve = allocation(root.children[i].state.binding.limits)
+        let actual = root.children[i].state.usage
+        replace_usage(mut root.usage, reserve, actual)
+        replace_usage(mut root.child_usage, reserve, actual)
+    }
+}

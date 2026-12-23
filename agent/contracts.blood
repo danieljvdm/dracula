@@ -1,0 +1,199 @@
+namespace agent
+
+pub struct ModelRequest {
+    pub run_id: str
+    pub binding: Agent
+    pub history: Vec<HistoryEntry>
+    pub derived_context: Vec<std.json.Value> = []
+    pub turn: u64
+    pub remaining_tokens: u64
+    pub timeout_ms: u64
+    pub allow_tool_calls: bool = true
+}
+
+pub enum ModelEvent {
+    TextDelta(str)
+    ReasoningDelta(str)
+    Usage(TokenUsage)
+    Response(ModelResponse)
+    Failure(str)
+}
+
+pub shareable service Model {
+    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { Error }
+    fn cleanup(run_id: str) fails { Error }
+}
+
+pub layer Model.Scripted(move turns: Vec<ModelResponse>): Model {
+    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { Error } {
+        if request.turn == 0 { fail .Provider("invalid turn") }
+        let .Some(response) = turns.get_cloned(request.turn - 1) else { fail .Provider("script exhausted") }
+        [.Response(response)]
+    }
+    fn cleanup(_run_id: str) {}
+}
+
+pub layer Model.Events(move turns: Vec<Vec<ModelEvent>>): Model {
+    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { Error } {
+        if request.turn == 0 { fail .Provider("invalid turn") }
+        let .Some(events) = turns.get_cloned(request.turn - 1) else { fail .Provider("script exhausted") }
+        events
+    }
+    fn cleanup(_run_id: str) {}
+}
+
+pub struct ToolContext {
+    pub version: str
+    pub run_id: str
+    pub call: ToolCall
+    pub idempotency_key: str
+    pub max_output_bytes: u64
+    pub timeout_ms: u64
+}
+
+pub enum ToolOutput {
+    Complete(std.json.Value)
+    Failed(std.json.Value)
+    Wait(WaitRequest)
+}
+
+/// validate is side-effect free. authorize runs again on each attempt, including retries.
+pub shareable service Tools {
+    fn validate(call: ToolCall) fails { Error }
+    fn authorize(context: ToolContext) -> bool
+    fn execute(context: ToolContext) -> ToolOutput fails { Error }
+    fn cleanup(context: ToolContext) fails { Error }
+}
+
+pub layer Tools.None: Tools {
+    fn validate(_call: ToolCall) fails { Error } { fail .ModelOutput("no tools registered") }
+    fn authorize(_context: ToolContext) -> bool { false }
+    fn execute(_context: ToolContext) -> ToolOutput fails { Error } { fail .Unauthorized }
+    fn cleanup(_context: ToolContext) {}
+}
+
+pub enum ProgressKind {
+    ModelStarted
+    TextDelta(str)
+    ReasoningDelta(str)
+    ToolsStarted(u64)
+    Committed(u64)
+    Compacted
+    Settled
+}
+
+pub service Progress {
+    fn emit(run_id: str, kind: ProgressKind)
+}
+
+pub layer Progress.Quiet: Progress {
+    fn emit(_run_id: str, _kind: ProgressKind) {}
+}
+
+priv fn valid_id(s: str) -> bool { !s.is_empty() && s.len() <= 256 }
+
+priv fn bounded(v: std.json.Value) -> bool {
+    (try std.json.decode_value_bytes(v.encode(), 64)).is_ok()
+}
+
+pub fn Agent.validate(a: Agent) fails { Error } {
+    if !valid_id(a.id) || a.config.model.is_empty() || a.config.route.is_empty() {
+        fail .Config("invalid agent or model identity")
+    }
+    if a.config.temperature is .Some(t) && !std.f64.is_finite(t) {
+        fail .Config("temperature must be finite")
+    }
+    if a.context_window is .Some(w) { w.validate()? }
+    if a.memory is .Some(m) && (m.max_bytes > a.limits.max_context_bytes || m.max_items > 128) {
+        fail .Config("invalid memory cap")
+    }
+    let l = a.limits.clone()
+    if l.max_parallel_tools == 0 || l.max_response_bytes == 0 || l.max_tool_output_bytes == 0 ||
+        l.max_context_bytes < 2 || l.operation_timeout_ms == 0 || l.cleanup_timeout_ms == 0 ||
+        l.operation_timeout_ms > 9_223_372_036_854 || l.cleanup_timeout_ms > 9_223_372_036_854 {
+        fail .Config("invalid parallelism, byte limits or timeouts")
+    }
+    if !bounded(a.input_schema) || !bounded(a.output_schema) { fail .Config("schema too deep") }
+    let delegates: Set<str> = []
+    for sub in a.subagents {
+        if !sub.worker.subagents.is_empty() || !delegates.insert(sub.name.clone()) { fail .Config("invalid child") }
+        sub.worker.validate()?
+        let matched = for tool in a.tools {
+            if tool.name == sub.name && tool.input_schema == sub.worker.input_schema &&
+                tool.execution is .Sequential { break true }
+        } else { false }
+        if !matched { fail .Config("missing child contract") }
+    }
+    let names: Set<str> = []
+    for spec in a.tools {
+        if !valid_id(spec.name) || spec.version.is_empty() || !names.insert(spec.name.clone()) {
+            fail .Config("tool names must be unique, bounded and versioned")
+        }
+        if spec.retry is .Idempotent(contract) && contract.is_empty() {
+            fail .Config("idempotent tools require a contract")
+        }
+        if !bounded(spec.input_schema) { fail .Config("tool schema too deep") }
+    }
+}
+
+// Validate the common JSON Schema subset locally. Typed tools can impose any additional
+// shape or semantic checks in Tools.validate before the first intent is recorded.
+pub fn matches_schema(v: std.json.Value, schema: std.json.Value) -> bool {
+    if schema is .Bool(b) { return b }
+    if !schema.is_object() { return false }
+    if schema.get_view("type") is .Some(t) {
+        let ok = match t.as_str() {
+            .Some("null") => v.is_null()
+            .Some("string") => v.is_str()
+            .Some("number") => v.is_number()
+            .Some("integer") => v.as_i64().is_some() || v.as_u64().is_some()
+            .Some("boolean") => v.is_bool()
+            .Some("object") => v.is_object()
+            .Some("array") => v.is_array()
+            _ => false
+        }
+        if !ok { return false }
+    }
+    if schema.get_view("const") is .Some(c) && c != v { return false }
+    if schema.get_view("enum") is .Some(choices) {
+        let found = false
+        for i in 0..choices.len() {
+            if choices.at_view(i) is .Some(choice) && choice == v { found = true }
+        }
+        if !found { return false }
+    }
+    if v.is_array() && schema.get_view("items") is .Some(items) {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(x) && !matches_schema(x, items) { return false }
+        }
+    }
+    if v is .Object { keys, values } {
+        if schema.get_view("required") is .Some(req) {
+            for i in 0..req.len() {
+                let .Some(field) = req.at_view(i) else { return false }
+                let .Some(name) = field.as_str() else { return false }
+                if v.get_view(name).is_none() { return false }
+            }
+        }
+        for i in 0..keys.len() {
+            if schema.get_view("properties") is .Some(props) && props.get_view(keys[i]) is .Some(prop) {
+                if !matches_schema(values[i], prop) { return false }
+            } else if schema.get_view("additionalProperties") is .Some(extra) && !matches_schema(values[i], extra) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "validation and scripted turns" {
+    let a = Agent { id: "a" }
+    a.validate()?
+    let schema = std.json.Value.parse(r#"{"type":"object","required":["x"],"properties":{"x":{"type":"integer"}},"additionalProperties":false}"#)?
+    assert matches_schema(std.json.Value.parse(r#"{"x":1}"#)?, schema)
+    assert !matches_schema(std.json.Value.parse(r#"{"x":"wrong"}"#)?, schema)
+    provide { Model.Scripted([.{ reply: .Final(.Null) }]) } {
+        let events = Model.stream(.{ run_id: "r", binding: a, history: [], turn: 1, remaining_tokens: 20, timeout_ms: 100 })?
+        assert events.len() == 1
+    }
+}

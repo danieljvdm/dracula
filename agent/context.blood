@@ -1,0 +1,85 @@
+namespace agent
+
+@derive(Copy, std.Json, Eq)
+pub struct ContextWindow {
+    pub tokens: u64
+    pub reserve_tokens: u64
+    pub keep_recent_tokens: u64
+    pub summary_tokens: u64
+}
+
+pub fn ContextWindow.new(tokens: u64) -> ContextWindow {
+    let fraction = tokens / 100 * 15 + tokens % 100 * 15 / 100
+    .{
+        tokens, reserve_tokens: std.num.clamp(fraction, std.num.min(tokens / 4, 4096), 32768),
+        keep_recent_tokens: std.num.min(fraction, 20_000), summary_tokens: std.num.min(tokens / 20, 4096)
+    }
+}
+
+pub fn ContextWindow.validate(w: ContextWindow) fails { Error } {
+    if w.tokens < 1024 || w.summary_tokens == 0 || w.keep_recent_tokens == 0 ||
+        w.summary_tokens > w.reserve_tokens / 2 ||
+        std.u64.saturating_add(w.reserve_tokens, std.u64.saturating_add(w.keep_recent_tokens, w.summary_tokens)) >= w.tokens {
+        fail .Config("invalid context window")
+    }
+}
+
+priv struct TurnPlan { tokens: u64, compact: bool = false, kept: u64 = 0, prompt: str = "" }
+
+priv fn plan_turn(s: RunState, history: Vec<HistoryEntry>, derived: Vec<std.json.Value>) -> TurnPlan fails { Error } {
+    let left = s.binding.limits.max_tokens - s.usage.input_tokens - s.usage.output_tokens
+    let .Some(w) = s.binding.context_window else { return .{ tokens: left } }
+    let overhead = s.binding.instructions.len() + std.json.encode(s.binding.tools).len() +
+        s.binding.output_schema.encode().len() + std.json.encode(derived).len()
+    let bytes = std.json.encode(history).len()
+    let estimate = (overhead + bytes + 2) / 3
+    let plan = TurnPlan { tokens: std.num.min(left, std.u64.saturating_sub(w.tokens, estimate)) }
+    if estimate >= w.tokens - w.reserve_tokens && s.usage.model_calls + 1 < s.binding.limits.max_model_calls &&
+        !(s.history[s.history.len() - 1] is .Compaction { .. }) {
+        let at = history.len()
+        let cost: u64 = 0
+        while at > 0 {
+            if history[at - 1] is .Compaction { .. } { break }
+            let n = std.json.encode(history[at - 1]).len() + 1
+            if cost > 0 && (cost + n) / 3 > w.keep_recent_tokens { break }
+            at -= 1
+            cost += n
+        }
+        if at > 0 && cost < bytes - bytes / 4 {
+            plan.compact = true
+            plan.kept = history.len() - at
+            plan.tokens = std.num.min(w.summary_tokens, left)
+            plan.prompt = "Summarize the earlier conversation in at most ${w.summary_tokens} tokens. Keep user goals, constraints, decisions, tool results and unfinished work. Return only a text summary."
+        }
+    }
+    if plan.tokens == 0 { fail .Input("prompt exceeds model window") }
+    plan
+}
+
+priv fn record_summary(mut s: RunState, response: ModelResponse, plan: TurnPlan) fails { Error } {
+    let .Final(.Str(text)) = response.reply else { fail .ModelOutput("summary must be text") }
+    if text.trim().is_empty() || text.len() > std.u64.saturating_mul(plan.tokens, 6) {
+        fail .ModelOutput("invalid summary length")
+    }
+    s.history.push(.Compaction { summary: text.clone(), kept: plan.kept })
+    s.phase = .Ready
+}
+
+test "compaction is charged, carried forward and never rewrites history" {
+    let a = Agent { id: "window", context_window: .Some(ContextWindow.new(1024)) }
+    let old = ""
+    for _ in 0..250 { old.push("earlier!  ") }
+    let c = Conversation.new("thread")
+    c.history.push(.Input(.Str(old.clone())))
+    provide { Model.Scripted([.{ reply: .Final(.Str("summary")) }, .{ reply: .Final(.Str("done")) }]),
+              Tools.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        assert a.run(mut c, .Str("next"))? == std.json.Value.Str("done")
+        let .Some(s) = c.last_run else { fail Error.NotFound }
+        assert s.usage.model_calls == 2
+        assert c.history[0] == HistoryEntry.Input(.Str(old.clone()))
+        let next = a.new_run("r", "thread", "new", .Null, c.history, .None)?
+        let context = next.context()?
+        assert context[0] is .Compaction { summary, .. } && summary == "summary"
+        assert !context.contains(.Input(.Str(old.clone())))
+    }
+}

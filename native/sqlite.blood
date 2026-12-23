@@ -1,0 +1,90 @@
+namespace agent_native
+
+pub bundle SqliteDriver = { Sql }
+
+priv extern service Sql {
+    fn open(path: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "ab_open"
+    fn close(db: std.ffi.MutPtr<u8>) = "ab_close"
+    fn read(db: std.ffi.MutPtr<u8>, collection: [u8], key: [u8], mode: i32, mut out: [u8]) -> i64 = "ab_read"
+    fn transaction(db: std.ffi.MutPtr<u8>, op: i32) -> i32 = "ab_transaction"
+    fn write(db: std.ffi.MutPtr<u8>, collection: [u8], id: [u8], group: [u8], revision: u64,
+        body: [u8], expected: i64) -> i32 = "ab_write"
+}
+
+priv fn open_db(path: str) -> std.ffi.MutPtr<u8> needs { Sql } fails { agent.Error } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail .Storage("invalid path") }
+        let .Some(db) = Sql.open(name) else { fail .Storage("could not open SQLite or acquire its lease") }
+        db
+    }
+}
+
+priv fn close_db(db: std.ffi.MutPtr<u8>) needs { Sql } {
+    Sql.close(db)
+}
+
+priv fn query(db: std.ffi.MutPtr<u8>, collection: str, key: str, mode: i32)
+    -> Vec<agent.Record> needs { Sql } fails { agent.Error } {
+    let bytes: Vec<u8> = Vec.filled(4096, 0)
+    let n = Sql.read(db, collection, key, mode, mut bytes)
+    if n < 0 { fail .Storage("SQLite query failed") }
+    let size = n.to_u64()
+    if size > bytes.len() {
+        bytes.resize_u8(size, 0)
+        if Sql.read(db, collection, key, mode, mut bytes) != n { fail .Storage("inconsistent read") }
+    }
+    std.json.decode_bytes<Vec<agent.Record>>(bytes[0..size]) catch {
+        std.json.Bad { .. } => fail .Storage("invalid record")
+    }
+}
+
+priv fn transaction(db: std.ffi.MutPtr<u8>, writes: Vec<agent.Write>) needs { Sql } fails { agent.Error } {
+    if Sql.transaction(db, 0) != 0 { fail .Storage("SQLite begin failed") }
+    errdefer { let _ = Sql.transaction(db, 2) }
+    for i in 0..writes.len() {
+        let row = writes[i].record
+        for j in 0..i {
+            if row.collection == writes[j].record.collection && row.id == writes[j].record.id { fail .Stale }
+        }
+        let expected: i64 = -1
+        if writes[i].expected is .Some(n) {
+            if n > std.i64.MAX.to_u64() { fail .Storage("revision exhausted") }
+            expected = n.to_i64()
+        }
+        let changed = Sql.write(db, row.collection, row.id, row.group, row.revision, std.json.encode(row), expected)
+        if changed == 0 { fail .Stale }
+        if changed != 1 { fail .Storage("SQLite write failed") }
+    }
+    if Sql.transaction(db, 1) != 0 { fail .Storage("SQLite commit failed") }
+}
+
+pub layer Sqlite(move path: str): agent.Store needs { Sql } fails { agent.Error } {
+    let db: std.ffi.MutPtr<u8> = open_db(path)?
+    defer close_db(db)
+    fn read(collection: str, id: str) -> agent.Record fails { agent.Error } {
+        let rows = query(db, collection, id, 0)?
+        if rows.is_empty() { fail .NotFound }
+        rows[0].clone()
+    }
+    fn scan(collection: str, group: Option<str>) -> Vec<agent.Record> fails { agent.Error } {
+        if group is .Some(key) { return query(db, collection, key, 1)? }
+        query(db, collection, "", 2)?
+    }
+    fn commit(writes: Vec<agent.Write>) fails { agent.Error } { transaction(db, writes)? }
+}
+
+test "SQLite acceptance survives closing and reopening" {
+    provide { std.sys.Host, SqliteDriver } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("agent.sqlite")?
+        let a = agent.Agent { id: "assistant" }
+        let id = provide { Sqlite(path.clone()) } {
+            a.submit("conversation", "key", .Str("hello"), .None)?
+        }
+        provide { Sqlite(path.clone()) } {
+            assert agent.status(id)?.input == std.json.Value.Str("hello")
+            assert a.submit("conversation", "key", .Str("hello"), .None)? == id
+        }
+    }
+}

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Use a verified, repository-local compiler. Never modify a user's global toolchain.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+version=0.0.19
+dir="$root/.toolchain/$version"
+if test -x "$dir/blood" && test -s "$dir/std-store/sysroot.k2"; then
+    exec "$dir/blood" "$@"
+fi
+if command -v blood >/dev/null && blood --version | grep -Fq "blood $version "; then
+    exec blood "$@"
+fi
+case "$(uname -sm)" in
+    "Darwin arm64") platform=macos-arm64
+        digest=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+    "Linux x86_64") platform=linux-x86_64
+        digest=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
+    "Linux aarch64") platform=linux-arm64
+        digest=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90 ;;
+    *) echo "Install Blood $version for this platform" >&2; exit 1 ;;
+esac
+mkdir -p "$root/.toolchain"
+stage=$(mktemp -d "$root/.toolchain/setup.XXXXXXXX")
+(
+    cd "$stage"
+    archive="blood-$version-$platform.tar.gz"
+    curl --fail --silent --show-error --location --proto '=https' --max-time 300 \
+        "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "$archive"
+    if command -v sha256sum >/dev/null; then
+        echo "$digest  $archive" | sha256sum -c - >&2
+    else
+        echo "$digest  $archive" | shasum -a 256 -c - >&2
+    fi
+    mkdir release
+    tar -xzf "$archive" -C release
+    test -x release/blood && test -s release/std-store/sysroot.k2
+    if ! test -d "$dir"; then mv release "$dir"; fi
+    unlink "$archive"
+)
+rmdir "$stage"
+exec "$dir/blood" "$@"

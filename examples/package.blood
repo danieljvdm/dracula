@@ -1,0 +1,4 @@
+Package {
+    name: "examples"
+    deps: [Dep { name: "agent" }, Dep { name: "agent_native", allow_ffi: true }]
+}

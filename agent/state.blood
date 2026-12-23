@@ -1,0 +1,155 @@
+namespace agent
+
+pub fn Agent.new_run(a: Agent, id: str, conversation_id: str, key: str, input: std.json.Value,
+    previous: Vec<HistoryEntry>, expires_at_ms: Option<u64>) -> RunState fails { Error } {
+    a.validate()?
+    if !valid_id(id) || conversation_id.is_empty() || conversation_id.len() > 1024 ||
+        !bounded(input) || !matches_schema(input, a.input_schema) {
+        fail .Input("invalid run, conversation or input")
+    }
+    let first = HistoryEntry.Input(input.clone())
+    let cap = a.limits.max_context_bytes
+    if std.json.encode(first).len() + 2 > cap { fail .Input("input exceeds context limit") }
+    let start = previous.len()
+    let used: u64 = 2
+    while start > 0 {
+        let size = std.json.encode(previous[start - 1]).len()
+        if size > cap - used { break }
+        start -= 1
+        used += size
+        if used == cap { break }
+        used += 1
+    }
+    if start > 0 && start == previous.len() { fail .Input("newest exchange exceeds context limit") }
+    .{
+        id: id.clone(), conversation_id: conversation_id.clone(), key: key.clone(),
+        binding: a.clone(), input: input.clone(), expires_at_ms,
+        prior_context: previous.slice(start, previous.len()), history: [first]
+    }
+}
+
+pub fn RunState.has_uncertainty(s: RunState) -> bool {
+    for c in s.children { if c.state.has_uncertainty() { return true } }
+    for op in s.operations { if op.status is .Unknown(_) | .Dispatched { return true } }
+    false
+}
+
+pub fn RunState.needs_recovery(s: RunState) -> bool {
+    if s.is_terminal() { return false }
+    for c in s.children { if c.state.needs_recovery() { return true } }
+    for op in s.operations { if op.status is .Dispatched { return true } }
+    false
+}
+
+pub fn RunState.wake_at(s: RunState) -> Option<u64> {
+    if s.is_terminal() { return .None }
+    let latest: u64 = 0
+    if s.phase is .Tools {
+        for op in s.operations {
+            match op.status {
+                .Approval | .Unknown(_) | .Waiting(.Input(_)) => return s.expires_at_ms
+                .Child(id) => {
+                    for c in s.children {
+                        if c.state.id == id {
+                            let .Some(at) = c.state.wake_at() else { return s.expires_at_ms }
+                            latest = std.num.max(latest, at)
+                        }
+                    }
+                }
+                .Waiting(.Until(at)) => latest = std.num.max(latest, at)
+                _ => ()
+            }
+        }
+    }
+    .Some(std.num.min(latest, s.expires_at_ms ?? std.u64.MAX))
+}
+
+pub fn RunState.is_runnable(s: RunState, at_ms: u64) -> bool {
+    s.wake_at() is .Some(at) && at <= at_ms
+}
+
+pub fn RunState.resolve(mut s: RunState, id: str, r: Resolution) fails { Error } {
+    let settled = s.is_terminal()
+    let cap = s.binding.limits.max_tool_output_bytes
+    for op in mut s.operations {
+        if op.call.id != id { continue }
+        match r {
+            .Approve(yes) if !settled && op.status is .Approval => {
+                if yes { op.status = .Pending }
+                else {
+                    let denied = std.json.Value.parse(r#"{"error":"approval denied"}"#) ?? .Null
+                    op.status = .Complete(.{ call_id: id.clone(), value: denied, is_error: true })
+                }
+            }
+            .Input(value) if !settled && op.status is .Waiting(.Input(_)) => {
+                if !bounded(value) || value.encode().len() > cap { fail .Input("reply exceeds limit") }
+                op.status = .Complete(.{ call_id: id.clone(), value: value.clone() })
+            }
+            .Reconcile(result) if op.status is .Unknown(_) => {
+                if result.call_id != id || !bounded(result.value) || result.value.encode().len() > cap {
+                    fail .Input("invalid reconciliation")
+                }
+                op.status = .Complete(result.clone())
+            }
+            _ => fail .NotWaiting
+        }
+        return
+    }
+    fail .NotWaiting
+}
+
+pub fn RunState.cancel(mut s: RunState) {
+    if s.is_terminal() { return }
+    for op in mut s.operations {
+        if op.status is .Dispatched { op.status = .Unknown("cancelled during dispatch") }
+    }
+    cancel_children(mut s)
+    s.phase = .Settled(.Cancelled)
+}
+
+pub fn RunState.enqueue(mut s: RunState, key: str, instruction: str, at_ms: u64) -> bool fails { Error } {
+    if instruction.is_empty() || key.is_empty() || key.len() > 1024 { fail .Input("invalid steering input") }
+    let item = SteeringInput { id: key.clone(), instruction: instruction.clone() }
+    let pinned: Vec<HistoryEntry> = [.Input(s.input.clone())]
+    for entry in s.history {
+        if entry is .Steering(prior) {
+            if prior.id == key {
+                if prior != item { fail .Conflict }
+                return false
+            }
+            pinned.push(entry.clone())
+        }
+    }
+    for prior in s.queued {
+        if prior.id == key {
+            if prior != item { fail .Conflict }
+            return false
+        }
+        pinned.push(.Steering(prior.clone()))
+    }
+    if s.is_terminal() || (s.expires_at_ms is .Some(t) && t <= at_ms) { fail .NotWaiting }
+    pinned.push(.Steering(item.clone()))
+    if pinned.len() > 129 || std.json.encode(pinned).len() > s.binding.limits.max_context_bytes {
+        fail .Input("steering exceeds context limit")
+    }
+    s.queued.push(item)
+    true
+}
+
+test "submission, fencing and durable steering" {
+    provide { Store.Memory, std.sys.Host } {
+        let a = Agent { id: "a" }
+        let id = a.submit("c", "k", .Null, .None)?
+        assert a.submit("c", "k", .Null, .None)? == id
+        assert (try a.submit("c", "k", .Bool(false), .None)).is_err()
+        assert (try a.submit("c", "k2", .Null, .None)).is_err()
+        let old = status(id)?
+        steer(id, "note", "update")?
+        steer(id, "note", "update")?
+        assert status(id)?.queued.len() == 1
+        assert (try persist(mut old)).is_err()
+        cancel(id)?
+        assert status(id)?.phase is .Settled(.Cancelled)
+        assert due(0)?.is_empty()
+    }
+}

@@ -1,0 +1,70 @@
+namespace examples.workflow
+
+priv fn request(name: str) -> agent.ModelResponse {
+    .{ reply: .Tools([.{ id: name.clone(), name: name.clone(), arguments: .Null }]) }
+}
+
+priv layer Workflow: agent.Tools needs { std.sys.Clock, std.sys.Stdio } {
+    fn validate(_call: agent.ToolCall) {}
+    fn authorize(_ctx: agent.ToolContext) -> bool { true }
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
+        match ctx.call.name {
+            "review" => .Complete(.Str("approved"))
+            "details" => .Wait(.Input("What should be recorded?"))
+            "later" => .Wait(.Until(agent.now_ms() + 25))
+            "record" => {
+                // The test kills this process after the effect, before its acknowledgement.
+                std.sys.Stdio.write_out("recorded record-123\n") catch {
+                    std.sys.IoError { .. } => fail .Tool("cannot report effect")
+                }
+                std.sys.Clock.sleep(std.time.millis(500))
+                .Complete(.Str("record-123"))
+            }
+            _ => fail .Tool("unknown operation")
+        }
+    }
+    fn cleanup(_ctx: agent.ToolContext) {}
+}
+
+/// Run each step as a new process against the same file.
+pub fn main() fails { agent.Error, std.sys.IoError } {
+    let a = agent.Agent {
+        id: "personal-task-v1"
+        instructions: "Review and record a task."
+        tools: [
+            .{ name: "review", version: "1", requires_approval: true, retry: .ReadOnly }
+            .{ name: "details", version: "1", retry: .ReadOnly }
+            .{ name: "later", version: "1", retry: .ReadOnly }
+            .{ name: "record", version: "1", retry: .Never }
+        ]
+    }
+    let script: Vec<agent.ModelResponse> = [
+        request("review"), request("details"), request("later"), request("record"),
+        .{ reply: .Final(.Str("Recorded record-123")) }
+    ]
+    provide { std.sys.Host, std.tasks.PoolTasks, agent_native.SqliteDriver,
+              Workflow, agent.Model.Scripted(move script), agent.Progress.Quiet } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.write_out("workflow DATABASE [approve | deny | reply TEXT | reconcile RECEIPT | cancel]\n")?
+            return
+        }
+        provide { agent_native.Sqlite(args[0].clone()) } {
+            let id = a.submit("personal", "request-1", .Str("Record a reminder"), .None)?
+            if args.len() > 1 {
+                match args[1] {
+                    "approve" => agent.resolve(id, "review", .Approve(true))?
+                    "deny" => agent.resolve(id, "review", .Approve(false))?
+                    "reply" if args.len() == 3 => agent.resolve(id, "details", .Input(.Str(args[2].clone())))?
+                    "reconcile" if args.len() == 3 => agent.resolve(id, "record", .Reconcile(.{
+                        call_id: "record", value: .Str(args[2].clone())
+                    }))?
+                    "cancel" => agent.cancel(id)?
+                    _ => fail .Input("invalid workflow arguments")
+                }
+            }
+            let s = a.drive(id)?
+            std.sys.Stdio.write_out("${std.json.encode(s)}\n")?
+        }
+    }
+}

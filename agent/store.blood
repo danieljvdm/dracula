@@ -1,0 +1,184 @@
+namespace agent
+
+/// An ordered, versioned record. A missing expected revision means insert only.
+/// A store must hold one writer lease and apply all writes in one transaction.
+@derive(std.Json, Eq)
+pub struct Record {
+    pub collection: str
+    pub id: str
+    pub group: str
+    pub revision: u64
+    pub data: str
+}
+
+@derive(std.Json)
+pub struct Write { pub record: Record, pub expected: Option<u64> }
+
+pub service Store {
+    fn read(collection: str, id: str) -> Record fails { Error }
+    fn scan(collection: str, group: Option<str>) -> Vec<Record> fails { Error }
+    fn commit(writes: Vec<Write>) fails { Error }
+}
+
+priv fn apply(mut rows: Vec<Record>, writes: Vec<Write>) fails { Error } {
+    // Check the complete transaction before changing the first record.
+    let slots: Vec<u64> = []
+    for i in 0..writes.len() {
+        let w = writes[i]
+        for j in 0..i {
+            if writes[j].record.collection == w.record.collection && writes[j].record.id == w.record.id {
+                fail .Stale
+            }
+        }
+        let slot = std.u64.MAX
+        for j in 0..rows.len() {
+            if rows[j].collection == w.record.collection && rows[j].id == w.record.id {
+                slot = j
+                break
+            }
+        }
+        if w.expected is .Some(rev) {
+            if slot == std.u64.MAX || rows[slot].revision != rev { fail .Stale }
+        } else if slot != std.u64.MAX { fail .Stale }
+        slots.push(slot)
+    }
+    for i in 0..writes.len() {
+        if slots[i] == std.u64.MAX { rows.push(writes[i].record.clone()) }
+        else { rows[slots[i]] = writes[i].record.clone() }
+    }
+}
+
+pub layer Store.Memory: Store {
+    let rows: Mutex<Vec<Record>> = Mutex.new([])
+    fn read(collection: str, id: str) -> Record fails { Error } {
+        let row: Option<Record> = rows.with { mut data =>
+            for r in data {
+                if r.collection == collection && r.id == id { return Option.Some(r.clone()) }
+            }
+            Option.None
+        }
+        let .Some(r) = row else { fail .NotFound }
+        r
+    }
+    fn scan(collection: str, group: Option<str>) -> Vec<Record> {
+        rows.with { mut data =>
+            let out: Vec<Record> = []
+            for r in data {
+                if r.collection != collection { continue }
+                if group is .Some(key) && r.group != key { continue }
+                out.push(r.clone())
+            }
+            out
+        }
+    }
+    fn commit(writes: Vec<Write>) fails { Error } {
+        let result = rows.with { mut data => try apply(mut data, writes) }
+        if result is .Err(e) { fail e }
+    }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64()
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { Error } {
+    let uuid = std.Uuid.v4() catch { std.os.Errno { .. } => fail .Storage("random source unavailable") }
+    uuid.text()
+}
+
+priv fn run_write(s: RunState, expected: Option<u64>) -> Write {
+    .{ record: .{
+        collection: "runs", id: s.id.clone(), group: s.conversation_id.clone(),
+        revision: s.revision, data: std.json.encode(s)
+    }, expected }
+}
+
+priv fn restore(r: Record) -> RunState fails { Error } {
+    let s = std.json.decode<RunState>(r.data) catch {
+        std.json.Bad { .. } => fail .Storage("unreadable checkpoint")
+    }
+    if s.version != 1 { fail .Incompatible }
+    if s.id != r.id || s.conversation_id != r.group || s.revision != r.revision ||
+        s.history.is_empty() || s.history[0] != HistoryEntry.Input(s.input.clone()) {
+        fail .Storage("inconsistent checkpoint")
+    }
+    s
+}
+
+priv fn persist(mut s: RunState) needs { Store } fails { Error } {
+    let revision = s.revision
+    if revision == std.u64.MAX { fail .Storage("revision exhausted") }
+    s.revision += 1
+    Store.commit([run_write(s, .Some(revision))])?
+}
+
+pub fn status(id: str) -> RunState needs { Store } fails { Error } {
+    restore(Store.read("runs", id)?)?
+}
+
+pub fn history(conversation_id: str) -> Vec<HistoryEntry> needs { Store } fails { Error } {
+    let entries: Vec<HistoryEntry> = []
+    for r in Store.scan("runs", .Some(conversation_id.clone()))? {
+        let s = restore(r)?
+        for entry in s.history { entries.push(entry.clone()) }
+    }
+    entries
+}
+
+priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, expires_at_ms: Option<u64>)
+    -> (str, Option<Write>) needs { Store, std.sys.Random } fails { Error } {
+    a.validate()?
+    if key.is_empty() || key.len() > 1024 || conversation.is_empty() || conversation.len() > 1024 {
+        fail .Input("conversation and request key must be 1..1024 bytes")
+    }
+    let previous: Vec<HistoryEntry> = []
+    let busy = false
+    for row in Store.scan("runs", .Some(conversation.clone()))? {
+        let s = restore(row)?
+        if s.key == key {
+            if s.input != input || s.binding != a || s.expires_at_ms != expires_at_ms { fail .Conflict }
+            return (s.id.clone(), .None)
+        }
+        if !s.is_terminal() || s.has_uncertainty() { busy = true }
+        for entry in s.history { previous.push(entry.clone()) }
+    }
+    if busy { fail .Busy }
+    let id = new_id()?
+    let state = a.new_run(id, conversation, key, input, previous, expires_at_ms)?
+    (id, .Some(run_write(state, .None)))
+}
+
+pub fn Agent.submit(a: Agent, conversation: str, key: str, input: std.json.Value, expires_at_ms: Option<u64>)
+    -> str needs { Store, std.sys.Random } fails { Error } {
+    let (id, write) = accept(a, conversation, key, input, expires_at_ms)?
+    if write is .Some(w) { Store.commit([w.clone()])? }
+    id
+}
+
+pub fn resolve(id: str, call_id: str, resolution: Resolution) needs { Store } fails { Error } {
+    let s = status(id)?
+    s.resolve(call_id, resolution)?
+    persist(mut s)?
+}
+
+pub fn cancel(id: str) needs { Store } fails { Error } {
+    let s = status(id)?
+    if !s.is_terminal() {
+        s.cancel()
+        persist(mut s)?
+    }
+}
+
+pub fn steer(id: str, key: str, instruction: str) needs { Store, std.sys.Clock } fails { Error } {
+    let s = status(id)?
+    if s.enqueue(key, instruction, now_ms())? { persist(mut s)? }
+}
+
+pub fn due(at_ms: u64) -> Vec<str> needs { Store } fails { Error } {
+    let ids: Vec<str> = []
+    for row in Store.scan("runs", .None)? {
+        let s = restore(row)?
+        if s.is_runnable(at_ms) || s.needs_recovery() { ids.push(s.id.clone()) }
+    }
+    ids
+}

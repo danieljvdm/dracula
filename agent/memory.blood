@@ -1,0 +1,124 @@
+namespace agent
+
+/// Vectors are supplied by the application. Memory is always conversation scoped.
+@derive(Copy, std.Json, Eq)
+pub struct MemoryPolicy {
+    pub max_bytes: u64 = 4096
+    pub max_items: u64 = 8
+    pub sentences: u64 = 2
+}
+
+@derive(std.Json, Eq)
+pub struct Source {
+    pub id: str
+    pub content: str
+    pub approved: bool = false
+    pub embedding: Vec<f64> = []
+}
+
+@derive(std.Json)
+priv struct Reference {
+    source_id: str
+    conversation_id: str
+    revision: u64
+    content: str
+}
+
+priv fn norm(v: Vec<f64>) -> f64 fails { Error } {
+    let square: f64 = 0.0
+    for n in v { square += n * n }
+    if !std.f64.is_finite(square) || square == 0.0 { fail .Input("invalid embedding") }
+    std.f64.sqrt(square)
+}
+
+pub fn upsert_source(conversation: str, source: Source) -> u64 needs { Store } fails { Error } {
+    if !valid_id(source.id) || conversation.is_empty() { fail .Input("invalid source identity") }
+    if !source.embedding.is_empty() { let _ = norm(source.embedding)? }
+    let pair: Vec<str> = [conversation.clone(), source.id.clone()]
+    let id = std.json.encode(pair)
+    let data = std.json.encode(source)
+    let expected: Option<u64> = .None
+    match (try Store.read("sources", id)) {
+        .Ok(previous) => {
+            if previous.data == data { return previous.revision }
+            expected = .Some(previous.revision)
+        }
+        .Err(.NotFound) => ()
+        .Err(e) => fail e.clone()
+    }
+    let revision = (expected ?? 0) + 1
+    Store.commit([.{ expected, record: .{ collection: "sources", id, group: conversation.clone(), revision, data } }])?
+    revision
+}
+
+priv struct Ranked { score: f64, item: Reference }
+
+priv fn lead(content: str, sentences: u64) -> str {
+    if sentences == 0 { return content.clone() }
+    let remaining = sentences
+    for i in 0..content.len() {
+        let b = content.byte(i)
+        if b == '.' || b == '?' || b == '!' {
+            remaining -= 1
+            if remaining == 0 { return content[0..i + 1].clone() }
+        }
+    }
+    content.clone()
+}
+
+pub fn MemoryPolicy.retrieve(policy: MemoryPolicy, conversation: str, query: Vec<f64>)
+    -> Vec<std.json.Value> needs { Store } fails { Error } {
+    let ranked: Vec<Ranked> = []
+    let scale = if query.is_empty() { 1.0 } else { norm(query)? }
+    for row in Store.scan("sources", .Some(conversation.clone()))? {
+        let source = std.json.decode<Source>(row.data) catch { std.json.Bad { .. } => fail .Storage("invalid source") }
+        if !source.approved || source.content.is_empty() || row.group != conversation { continue }
+        let score: f64 = 0.0
+        if !query.is_empty() {
+            if source.embedding.len() != query.len() { continue }
+            let length = norm(source.embedding)?
+            for i in 0..query.len() { score += (query[i] / scale) * (source.embedding[i] / length) }
+        }
+        ranked.push(.{ score, item: .{ source_id: source.id.clone(), conversation_id: conversation.clone(),
+            revision: row.revision, content: lead(source.content, policy.sentences) } })
+    }
+    ranked.sort_by { x, y =>
+        if x.score > y.score { Ordering.Less }
+        else if x.score < y.score { Ordering.Greater }
+        else { x.item.source_id.cmp(y.item.source_id) }
+    }
+    let used: u64 = 1
+    let out: Vec<std.json.Value> = []
+    for hit in ranked {
+        if out.len() >= policy.max_items { break }
+        let item = json(hit.item)?
+        let size = item.encode().len() + 1
+        if used + size > policy.max_bytes { continue }
+        used += size
+        out.push(item)
+    }
+    out
+}
+
+priv fn recall(s: RunState, entries: Vec<HistoryEntry>) -> Vec<std.json.Value> needs { Store } fails { Error } {
+    let .Some(p) = s.binding.memory else { return [] }
+    let room = std.u64.saturating_sub(s.binding.limits.max_context_bytes, std.json.encode(entries).len())
+    let policy = MemoryPolicy { max_bytes: std.num.min(room, p.max_bytes), ..p }
+    policy.retrieve(s.conversation_id, [])?
+}
+
+test "retrieval ranks approved sources and honors scope and revocation" {
+    provide { Store.Memory } {
+        let source = Source { id: "z", approved: true, content: "Train. Then bus.", embedding: [1.0, 0.0] }
+        let other = Source { id: "a", approved: true, content: "Plane.", embedding: [0.0, 1.0] }
+        assert upsert_source("trip", source)? == 1
+        assert upsert_source("trip", source)? == 1
+        let _ = upsert_source("trip", other)?
+        let policy = MemoryPolicy { max_items: 1, sentences: 1 }
+        let items = policy.retrieve("trip", [1.0, 0.0])?
+        assert items[0].get("content")? == std.json.Value.Str("Train.")
+        assert policy.retrieve("private", [])?.is_empty()
+        assert upsert_source("trip", Source { approved: false, ..source.clone() })? == 2
+        assert policy.retrieve("trip", [1.0, 0.0])?[0].get("content")? == std.json.Value.Str("Plane.")
+    }
+}

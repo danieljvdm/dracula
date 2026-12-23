@@ -1,0 +1,33 @@
+namespace examples
+
+@derive(Copy, std.Json)
+priv struct Add { a: i64, b: i64 }
+
+priv layer Calculator: agent.Tools {
+    fn validate(call: agent.ToolCall) fails { agent.Error } {
+        let _ = agent.decode<Add>(call.arguments)?
+    }
+    fn authorize(_ctx: agent.ToolContext) -> bool { true }
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
+        let args = agent.decode<Add>(ctx.call.arguments)?
+        .Complete(agent.json(std.i64.saturating_add(args.a, args.b))?)
+    }
+    fn cleanup(_ctx: agent.ToolContext) {}
+}
+
+pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad } {
+    let calculator = agent.Agent {
+        id: "calculator-v1"
+        tools: [.{
+            name: "add", version: "1", description: "Add two integers.", retry: .ReadOnly
+            input_schema: std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}"#)?
+        }]
+    }
+    let calls: Vec<agent.ToolCall> = [.{ id: "call-1", name: "add", arguments: agent.json(Add { a: 2, b: 3 })? }]
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Progress.Quiet, Calculator,
+              agent.Model.Scripted([.{ reply: .Tools(calls) }, .{ reply: .Final(.Str("2 + 3 = 5")) }]) } {
+        let c = agent.Conversation.new("math")
+        let answer = calculator.run_typed<str, str>(mut c, "What is 2 + 3?")?
+        std.sys.Stdio.write_out("$answer\n")?
+    }
+}

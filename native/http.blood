@@ -1,0 +1,34 @@
+namespace agent_native
+
+pub bundle HttpDriver = { Http }
+
+priv shareable extern service Http {
+    fn post(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64, mut out: [u8]) -> i64 = "ab_post"
+}
+
+pub layer OpenAi(move route: agent.openai.Route, move key: str): agent.Model needs { Http } {
+    fn stream(q: agent.ModelRequest) -> Vec<agent.ModelEvent> fails { agent.Error } {
+        if q.binding.config.route != std.json.encode(route) { fail .Incompatible }
+        if !(route.api is .Llama) && key.is_empty() { fail .Config("missing key") }
+        let body = agent.openai.body(route.api, q)?
+        let max = q.binding.limits.max_response_bytes
+        // Bound SSE framing overhead as well as the decoded engine payload.
+        let cap = std.num.min(std.u64.saturating_mul(max, 8), 64 * 1024 * 1024)
+        let buf: Vec<u8> = Vec.filled(cap, 0)
+        let n = provide { std.mem.Arena } {
+            let url = std.ffi.CStr.from_str(route.endpoint()) catch {
+                std.Malformed { .. } => fail .Config("invalid endpoint")
+            }
+            let token = std.ffi.CStr.from_str(key) catch {
+                std.Malformed { .. } => fail .Config("invalid key")
+            }
+            Http.post(url, token, body, q.timeout_ms, mut buf)
+        }
+        if n < 0 || n.to_u64() > cap { fail .Provider("request failed or exceeded wire limit") }
+        let wire = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch {
+            std.Malformed { .. } => fail .Provider("invalid stream encoding")
+        }
+        agent.openai.stream(route.api, q.binding.output_schema, wire)
+    }
+    fn cleanup(_id: str) {}
+}

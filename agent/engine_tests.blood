@@ -1,0 +1,281 @@
+namespace agent
+
+@derive(Copy, std.Json)
+priv struct Add { a: i64, b: i64 }
+
+priv layer Tools.Demo: Tools {
+    fn validate(call: ToolCall) fails { Error } {
+        if call.name == "add" { let _ = decode<Add>(call.arguments)? }
+    }
+    fn authorize(ctx: ToolContext) -> bool { ctx.call.name != "forbidden" }
+    fn execute(ctx: ToolContext) -> ToolOutput fails { Error } {
+        match ctx.call.name {
+            "add" => {
+                let args = decode<Add>(ctx.call.arguments)?
+                .Complete(json(std.i64.saturating_add(args.a, args.b))?)
+            }
+            "ask" => .Wait(.Input("Which one?"))
+            "later" => .Wait(.Until(100))
+            "error" => .Failed(.Str("bad request"))
+            "lost" => fail .Tool("lost reply")
+            _ => .Complete(.Str(ctx.idempotency_key.clone()))
+        }
+    }
+    fn cleanup(_ctx: ToolContext) {}
+}
+
+priv fn answer(text: str) -> ModelResponse { .{ reply: .Final(.Str(text.clone())) } }
+
+priv fn call(id: str, name: str) -> ToolCall { .{ id: id.clone(), name: name.clone(), arguments: .Null } }
+
+priv fn batch(move calls: Vec<ToolCall>) -> ModelResponse { .{ reply: .Tools(calls) } }
+
+test "calculator and conversation" {
+    let a = Agent { id: "calculator-v1", tools: [.{ name: "add", version: "1" }] }
+    let add = ToolCall { id: "call-1", name: "add", arguments: json(Add { a: 2, b: 3 })? }
+    let turns: Vec<ModelResponse> = [batch([add]), answer("2 + 3 = 5")]
+    provide { Model.Scripted(move turns), Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let c = Conversation.new("c")
+        let output = a.run_typed<str, str>(mut c, "What is 2 + 3?")?
+        assert output == "2 + 3 = 5"
+        assert c.history.len() == 3
+        let .Exchange { results, .. } = c.history[1] else { fail Error.NotFound }
+        assert results[0].value.as_i64() == .Some(5)
+        let _ = a.run(mut c, .Null)?
+        assert c.history.len() == 6
+    }
+}
+
+priv fn spec(name: str) -> ToolSpec { .{ name: name.clone(), version: "1" } }
+
+test "approval gates whole batch, input and deadline resume only once" {
+    let approval = ToolSpec { requires_approval: true, ..spec("ask") }
+    let a = Agent { id: "workflow", tools: [approval, spec("later"), spec("error")] }
+    let turns: Vec<ModelResponse> = [batch([call("t", "later"), call("a", "ask"), call("e", "error")]), answer("done")]
+    provide { Store.Memory, Model.Scripted(move turns), Tools.Demo, Progress.Quiet,
+              std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let id = a.submit("c", "k", .Null, .None)?
+        let waiting = a.drive(id)?
+        assert waiting.usage.tool_calls == 0
+        assert waiting.operations[1].status is .Approval
+        assert waiting.wake_at().is_none()
+        steer(id, "fix", "change it")?
+        assert (try resolve(id, "t", .Approve(true))).is_err()
+        resolve(id, "a", .Approve(true))?
+        let asking = a.drive(id)?
+        assert asking.usage.tool_calls == 3
+        assert asking.operations[1].status is .Waiting(.Input(_))
+        assert asking.wake_at().is_none()
+        resolve(id, "a", .Input(.Bool(true)))?
+        assert (try resolve(id, "a", .Input(.Bool(true)))).is_err()
+        assert status(id)?.wake_at() == .Some(100)
+        assert due(99)?.is_empty()
+        std.sys.Clock.TestControl.advance(std.time.millis(100))
+        let done = a.drive(id)?
+        assert done.output()? == std.json.Value.Str("done")
+        assert done.usage.tool_calls == 3
+        assert done.history[2] is .Steering(_)
+        let .Exchange { results, .. } = done.history[1] else { fail Error.NotFound }
+        assert results[0].call_id == "t" && results[0].value.is_null()
+        assert results[1].call_id == "a" && results[1].value == std.json.Value.Bool(true)
+        assert results[2].is_error
+        assert history("c")? == done.history
+        steer(id, "fix", "change it")?
+        assert (try steer(id, "fix", "other")).is_err()
+    }
+}
+
+test "sequential barriers and denial" {
+    let gated = ToolSpec { requires_approval: true, ..spec("review") }
+    let ask = ToolSpec { execution: .Sequential, ..spec("ask") }
+    let a = Agent { id: "a", tools: [gated, ask, spec("after")] }
+    let calls: Vec<ToolCall> = [call("first", "review"), call("second", "ask"), call("third", "after")]
+    provide { Model.Scripted([batch(move calls), answer("done")]), Tools.Demo,
+              Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let c = Conversation.new("c")
+        assert (try a.run(mut c, .Null)) is .Err(.Waiting)
+        c.resolve("first", .Approve(false))?
+        assert (try a.resume(mut c)) is .Err(.Waiting)
+        let .Some(s) = c.last_run else { fail Error.NotFound }
+        assert s.usage.tool_calls == 1
+        assert s.operations[0].status is .Complete(denied) && denied.is_error
+        assert s.operations[2].status is .Pending
+        c.resolve("second", .Input(.Str("yes")))?
+        assert a.resume(mut c)? == std.json.Value.Str("done")
+        assert c.history.len() == 3
+    }
+}
+
+test "batch validation before side effects and run-wide call IDs" {
+    let a = Agent { id: "a", tools: [spec("read"), spec("add")] }
+    provide { Store.Memory, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        provide { Model.Scripted([batch([call("ok", "read"), call("invalid", "add")])]) } {
+            let id = a.submit("c", "1", .Null, .None)?
+            let s = a.drive(id)?
+            assert s.phase is .Settled(.Failed(_))
+            assert s.usage.tool_calls == 0
+        }
+        let same = batch([call("one", "read")])
+        provide { Model.Scripted([same.clone(), same.clone()]) } {
+            let id = a.submit("c", "2", .Null, .None)?
+            let s = a.drive(id)?
+            assert s.phase is .Settled(.Failed(_))
+            assert s.usage.tool_calls == 1
+        }
+    }
+}
+
+priv layer Store.LoseOutcome: Store needs { Store } {
+    fn commit(writes: Vec<Write>) fails { Error } {
+        for w in writes {
+            let s = restore(w.record)?
+            for op in s.operations {
+                if op.status is .Complete(_) { fail .Storage("lost outcome") }
+            }
+        }
+        Store.commit(writes)?
+    }
+    ..
+}
+
+test "interrupted mutation is reconciled and retryable calls use the same key" {
+    let read = ToolSpec { retry: .ReadOnly, ..spec("read") }
+    let put = ToolSpec { retry: .Idempotent("dedup-v1"), ..spec("put") }
+    let a = Agent { id: "a", tools: [read, put, spec("send")] }
+    let turn = batch([call("r", "read"), call("p", "put"), call("s", "send")])
+    provide { Store.Memory, Model.Scripted([turn, answer("done")]), Tools.Demo, Progress.Quiet,
+              std.sys.Host, std.tasks.PoolTasks } {
+        let id = a.submit("c", "k", .Null, .None)?
+        provide { Store.LoseOutcome } {
+            assert (try a.drive(id)) is .Err(.Storage(_))
+        }
+        let lost = status(id)?
+        assert lost.needs_recovery()
+        assert lost.usage.active_ms >= 31_000
+        let blocked = a.drive(id)?
+        assert blocked.usage.tool_calls == 3
+        assert blocked.operations[2].status is .Unknown(_)
+        assert (try resolve(id, "s", .Reconcile(.{ call_id: "p", value: .Null }))).is_err()
+        resolve(id, "s", .Reconcile(.{ call_id: "s", value: .Bool(true) }))?
+        let done = a.drive(id)?
+        assert done.output()? == std.json.Value.Str("done")
+        assert done.usage.tool_calls == 5
+        let .Exchange { results, .. } = done.history[1] else { fail Error.NotFound }
+        assert results[1].value == std.json.Value.Str(lost.operations[1].idempotency_key.clone())
+        assert results[2].value == std.json.Value.Bool(true)
+    }
+}
+
+test "interrupted model attempt keeps its reservation and charge" {
+    let a = Agent { id: "a" }
+    provide { Store.Memory, Model.Scripted([answer("lost"), answer("recovered")]), Tools.None,
+              Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let id = a.submit("c", "key", .Null, .None)?
+        let s = status(id)?
+        s.phase = .ModelInFlight
+        s.usage.model_calls = 1
+        s.usage.active_ms = 31_000
+        persist(mut s)?
+        let done = a.drive(id)?
+        assert done.usage.model_calls == 2 && done.usage.active_ms >= 31_000
+        assert done.output()? == std.json.Value.Str("recovered")
+        let changed = Agent { instructions: "new", ..a }
+        assert (try changed.drive(id)) is .Err(.Incompatible)
+    }
+}
+
+test "unknown outcomes can still be reconciled after cancellation" {
+    let a = Agent { id: "a", tools: [spec("lost")] }
+    provide { Store.Memory, Model.Scripted([batch([call("1", "lost")])]), Tools.Demo,
+              Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let id = a.submit("c", "key", .Null, .None)?
+        assert a.drive(id)?.has_uncertainty()
+        cancel(id)?
+        assert (try a.submit("c", "next", .Null, .None)) is .Err(.Busy)
+        resolve(id, "1", .Reconcile(.{ call_id: "1", value: .Null }))?
+        assert status(id)?.phase is .Settled(.Cancelled)
+        let _ = a.submit("c", "next", .Null, .None)?
+    }
+}
+
+test "usage snapshots are cumulative and remain charged on rejection" {
+    let bad: Vec<ModelEvent> = [.Usage(.{ input: 7, output: 1 }), .Usage(.{ input: 6, output: 4 })]
+    let extra: Vec<ModelEvent> = [.Response(answer("done")), .TextDelta("late")]
+    let good: Vec<ModelEvent> = [.Usage(.{ input: 2 }), .Response(.{ reply: .Final(.Null), usage: .{ input: 2, output: 1 } })]
+    provide { Store.Memory, Tools.None, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let a = Agent { id: "a" }
+        provide { Model.Events([bad]) } {
+            let s = a.drive(a.submit("c", "1", .Null, .None)?)?
+            assert s.phase is .Settled(.Failed(_))
+            assert s.usage.input_tokens == 7 && s.usage.output_tokens == 4
+        }
+        provide { Model.Events([extra]) } {
+            assert a.drive(a.submit("c", "2", .Null, .None)?)?.phase is .Settled(.Failed(_))
+        }
+        provide { Model.Events([good]) } {
+            let s = a.drive(a.submit("c", "3", .Null, .None)?)?
+            assert s.output()?.is_null()
+            assert s.usage.input_tokens == 2 && s.usage.output_tokens == 1
+        }
+    }
+}
+
+test "limits, expiry, binding, authorizer and output shape" {
+    provide { Store.Memory, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let a = Agent { id: "a", tools: [spec("forbidden")] }
+        provide { Model.Scripted([batch([call("x", "forbidden")])]) } {
+            let s = a.drive(a.submit("c", "1", .Null, .None)?)?
+            assert s.phase is .Settled(.Failed(_)) && s.usage.tool_calls == 0
+        }
+        provide { Model.Scripted([.{ reply: .Final(.Null), usage: .{ input: 3 } }]) } {
+            let b = Agent { limits: .{ max_tokens: 2 }, ..a.clone() }
+            assert b.drive(b.submit("c", "2", .Null, .None)?)?.phase is .Settled(.Stopped(.Tokens))
+            let c = Agent { limits: .{ max_model_calls: 0 }, ..a.clone() }
+            assert c.drive(c.submit("c", "3", .Null, .None)?)?.phase is .Settled(.Stopped(.ModelCalls))
+            let d = Agent { limits: .{ active_budget_ms: 1000 }, ..a.clone() }
+            assert d.drive(d.submit("c", "4", .Null, .None)?)?.phase is .Settled(.Stopped(.ActiveBudget))
+            assert a.drive(a.submit("c", "5", .Null, .Some(0))?)?.phase is .Settled(.Stopped(.Expired))
+            let e = Agent { output_schema: std.json.Value.parse(r#"{"type":"integer"}"#)?, ..a.clone() }
+            assert e.drive(e.submit("c", "6", .Null, .None)?)?.phase is .Settled(.Failed(_))
+        }
+    }
+}
+
+priv layer Model.Team: Model {
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { Error } {
+        if q.binding.id == "worker" {
+            if q.turn == 1 { return [.Response(batch([call("question", "ask")]))] }
+            if q.turn == 2 { return [.Response(answer("evidence"))] }
+        } else {
+            if q.turn == 1 { return [.Response(batch([call("research", "delegate")]))] }
+            if q.turn == 2 { return [.Response(answer("plan"))] }
+        }
+        fail .Provider("incorrect turn")
+    }
+    fn cleanup(_id: str) {}
+}
+
+test "child waits within the parent fence and returns unused budget" {
+    provide { Store.Memory, Model.Team, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let worker = Agent { id: "worker", tools: [spec("ask")], limits: .{
+            max_model_calls: 4, max_tool_calls: 4, max_tokens: 5000, active_budget_ms: 90000
+        } }
+        let a = Agent { id: "planner" }
+        a.delegate("delegate", "ask a worker", worker, false)?
+        let id = a.submit("team", "k", .Null, .None)?
+        let s = a.drive(id)?
+        assert s.children.len() == 1 && s.child_usage.model_calls == 4
+        assert s.children[0].state.operations[0].status is .Waiting(.Input(_))
+        let child_id = s.children[0].state.id.clone()
+        assert (try status(child_id)) is .Err(.NotFound)
+        assert due(now_ms())?.is_empty()
+        resolve_child(id, child_id, "question", .Input(.Str("approved")))?
+        assert due(now_ms())?.len() == 1
+        let done = a.drive(id)?
+        assert done.output()? == std.json.Value.Str("plan")
+        assert done.usage.model_calls == 4 && done.child_usage.model_calls == 2
+        assert done.usage.tool_calls == 2 && done.child_usage.tool_calls == 1
+        assert done.children[0].result()?.outcome is .Completed(.Str("evidence"))
+        assert done.children[0].state.id == child_id
+    }
+}

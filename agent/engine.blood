@@ -1,0 +1,158 @@
+namespace agent
+
+pub bundle Runtime = { Model, Tools, Progress, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+
+priv fn checkpoint(mut s: RunState) needs { Store, Progress } fails { Error } {
+    if s.parent is .Some(parent) {
+        let p = parent.clone()
+        child_checkpoint(mut s, p)?
+    } else { persist(mut s)? }
+    Progress.emit(s.id, .Committed(s.revision))
+    if s.is_terminal() { Progress.emit(s.id, .Settled) }
+}
+
+priv fn interrupt(mut s: RunState, reason: str) {
+    cancel_children(mut s)
+    for op in mut s.operations {
+        if op.status is .Dispatched { op.status = .Unknown(reason.clone()) }
+    }
+}
+
+priv fn recover(mut s: RunState) fails { Error } {
+    for child in mut s.children {
+        if !child.state.is_terminal() { recover(mut child.state)? }
+    }
+    if s.phase is .ModelInFlight { s.phase = .Ready }
+    if s.phase is .Tools {
+        let .Some(response) = s.pending_response else { fail .Storage("missing response") }
+        let .Tools(calls) = response.reply else { fail .Storage("invalid pending response") }
+        if calls.len() != s.operations.len() || calls.is_empty() { fail .Storage("incomplete batch") }
+        for i in 0..calls.len() {
+            let op = s.operations[i]
+            if calls[i] != op.call || !s.binding.tools.contains(op.spec) || op.call.name != op.spec.name ||
+                op.idempotency_key != "${s.id}:${s.usage.model_calls - s.child_usage.model_calls}:${op.call.id}" { fail .Incompatible }
+            if op.status is .Dispatched {
+                s.operations[i].status = if op.spec.retry is .Never {
+                    OperationStatus.Unknown("dispatched without a recorded outcome")
+                } else { OperationStatus.Pending }
+            }
+        }
+    }
+}
+
+priv fn exhausted(s: RunState, model: bool, count: u64) -> Option<StopReason> {
+    let l = s.binding.limits.clone()
+    let u = s.usage
+    if std.u64.saturating_add(u.active_ms, l.cleanup_timeout_ms) >= l.active_budget_ms { return .Some(.ActiveBudget) }
+    if std.u64.saturating_add(u.input_tokens, u.output_tokens) >= l.max_tokens { return .Some(.Tokens) }
+    if model && u.model_calls >= l.max_model_calls { return .Some(.ModelCalls) }
+    if count > std.u64.saturating_sub(l.max_tool_calls, u.tool_calls) { return .Some(.ToolCalls) }
+    .None
+}
+
+priv fn reserve(mut s: RunState) -> (u64, u64) needs { std.sys.Clock } {
+    let l = s.binding.limits.clone()
+    let amount = std.num.min(l.active_budget_ms - s.usage.active_ms, l.operation_timeout_ms + l.cleanup_timeout_ms)
+    s.usage.active_ms += amount
+    let until = std.u64.saturating_sub(s.expires_at_ms ?? std.u64.MAX, now_ms())
+    (amount, std.num.min(amount - l.cleanup_timeout_ms, until))
+}
+
+priv fn refund(mut s: RunState, amount: u64, started: u64) needs { std.sys.Clock } {
+    let ns = std.u64.saturating_sub(std.sys.Clock.now(), started)
+    let elapsed = std.u64.saturating_add(ns, 999_999) / 1_000_000
+    s.usage.active_ms -= std.u64.saturating_sub(amount, elapsed)
+}
+
+priv fn expired(s: RunState) -> bool needs { std.sys.Clock } {
+    s.expires_at_ms is .Some(at) && at <= now_ms()
+}
+
+priv fn step(mut s: RunState) needs { Runtime, Store } fails { Error } {
+    if expired(s) {
+        interrupt(mut s, "expired during execution")
+        s.phase = .Settled(.Stopped(.Expired))
+    } else if s.phase is .Ready {
+        model_turn(mut s)?
+    } else if s.phase is .Tools {
+        tool_batch(mut s)?
+    } else { fail .Storage("unexpected phase") }
+}
+
+/// Claim and drive until the run settles or needs an external input or deadline.
+/// A failed commit is never retried with the speculative in-memory state.
+pub fn Agent.drive(a: Agent, id: str) -> RunState needs { Store, Runtime } fails { Error } {
+    let s = status(id)?
+    if s.binding != a { fail .Incompatible }
+    if s.is_terminal() || (!s.is_runnable(now_ms()) && !s.needs_recovery()) { return s }
+    recover(mut s)?
+    s.generation += 1
+    checkpoint(mut s)?
+    while s.is_runnable(now_ms()) {
+        let result = try step(mut s)
+        if result is .Err(e) {
+            handle_error(mut s, e)?
+        }
+        checkpoint(mut s)?
+    }
+    s
+}
+
+priv fn handle_error(mut s: RunState, e: Error) fails { Error } {
+    match e {
+        .Storage(_) | .Stale | .Incompatible | .NotFound => fail e.clone()
+        .Stopped(reason) => {
+            interrupt(mut s, "run stopped")
+            s.phase = .Settled(.Stopped(reason))
+        }
+        _ => {
+            interrupt(mut s, "run failed")
+            let message = std.json.encode(e)
+            let end = message.floor_char_boundary(std.num.min(message.len(), 4096))
+            s.phase = .Settled(.Failed(message[0..end].clone()))
+        }
+    }
+}
+
+pub struct Conversation {
+    pub id: str = "default"
+    pub history: Vec<HistoryEntry> = []
+    pub last_run: Option<RunState> = .None
+    priv published: u64 = 0
+}
+
+pub fn Conversation.new(id: str) -> Conversation { .{ id: id.clone() } }
+
+pub fn Conversation.resolve(mut c: Conversation, id: str, r: Resolution) fails { Error } {
+    let .Some(s) = c.last_run else { fail .NotFound }
+    let next = s.clone()
+    next.resolve(id, r)?
+    c.last_run = .Some(next)
+}
+
+pub fn Agent.resume(a: Agent, mut c: Conversation) -> std.json.Value needs { Runtime } fails { Error } {
+    let .Some(s) = c.last_run else { fail .NotFound }
+    provide { Store.Memory } {
+        Store.commit([run_write(s, .None)])?
+        let next = a.drive(s.id)?
+        for i in c.published..next.history.len() { c.history.push(next.history[i].clone()) }
+        c.published = next.history.len()
+        c.last_run = .Some(next.clone())
+        next.output()?
+    }
+}
+
+pub fn Agent.run(a: Agent, mut c: Conversation, input: std.json.Value)
+    -> std.json.Value needs { Runtime } fails { Error } {
+    if c.last_run is .Some(previous) && (!previous.is_terminal() || previous.has_uncertainty()) { fail .Busy }
+    let id = new_id()?
+    let s = a.new_run(id, c.id, id, input, c.history, .None)?
+    c.last_run = .Some(s)
+    c.published = 0
+    a.resume(mut c)?
+}
+
+pub fn Agent.run_typed<I: std.Json, O: std.Json>(a: Agent, mut c: Conversation, input: I)
+    -> O needs { Runtime } fails { Error } {
+    decode<O>(a.run(mut c, json(input)?)?)?
+}

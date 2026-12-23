@@ -1,0 +1,12 @@
+.blood/
+.toolchain/
+build/
+*.sqlite
+*.sqlite-*
+*.sqlite.lock
+*.o
+*.dylib
+*.so
+*.exe
+__pycache__/
+.DS_Store

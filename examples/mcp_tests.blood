@@ -1,0 +1,22 @@
+namespace examples
+
+test "MCP discovers, gates and invokes an explicit echo tool through stdio" {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Progress.Quiet, agent.Store.Memory } {
+        let cmd = std.sys.command("python3")
+        cmd.args = ["tests/mcp_server.py"]
+        cmd.env = .Some(["PATH=/usr/bin:/bin:/opt/homebrew/bin"])
+        let server = agent.mcp.Server { identity: "echo-1", command: cmd }
+        let tools = server.discover(["echo"])?
+        let a = agent.Agent { id: "mcp", tools }
+        let call = agent.ToolCall { id: "1", name: "echo", arguments: std.json.Value.parse(r#"{"text":"hello"}"#)? }
+        provide { agent.mcp.Client(move server),
+                  agent.Model.Scripted([.{ reply: .Tools([call]) }, .{ reply: .Final(.Str("ok")) }]) } {
+            let id = a.submit("scope", "request", .Null, .None)?
+            assert a.drive(id)?.operations[0].status is .Approval
+            agent.resolve(id, "1", .Approve(true))?
+            let done = a.drive(id)?
+            let .Exchange { results, .. } = done.history[1] else { fail agent.Error.NotFound }
+            assert results[0].value.get("content")?.at(0)?.get("text")? == std.json.Value.Str("hello")
+        }
+    }
+}
