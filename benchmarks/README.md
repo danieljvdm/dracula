@@ -1,6 +1,8 @@
 # agent-rs and Dracula latency
 
-The [latest measurements](borrowed.md) compare borrowed requests and inline execution with Rust and the [first optimization pass](optimized.md). The figures below describe the original Blood port.
+**The [current comparison](suite/README.md) covers latency, concurrency, memory and builds with both engines at their latest.** The pages below are kept as a record. They compare against agent-rs 0.3.0 with instant tools only.
+
+The [borrowed-request measurements](borrowed.md) compare borrowed requests and inline execution with Rust and the [first optimization pass](optimized.md). The figures below describe the original Blood port.
 
 On this Mac, Rust completed all six in-memory workloads faster. For four sequential tool rounds on a new conversation, the median was 20.62 µs in Rust and 235.42 µs in Blood. The extra 215 µs is engine overhead with immediate replies. A remote model or tool would add its own latency.
 

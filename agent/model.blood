@@ -98,6 +98,7 @@ priv fn collect(mut s: RunState, move events: Vec<ModelEvent>) -> ModelResponse 
             }
             .Usage(u) => charge(mut s.usage, mut high, u)?
             .Failure(message) => fail .Provider(message)
+            .Later => fail .Provider("model deferred without a ticket")
             .Response(r) => {
                 charge(mut s.usage, mut high, r.usage)?
                 if json_size(r) > cap { fail .ModelOutput("response too large") }
@@ -141,11 +142,15 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
     ops
 }
 
-// The provider's own words stay out of the checkpoint. Record which part failed.
 priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, Deadline } fails { Fault } {
     let events = timed(request.timeout_ms, Model.is_local()) { try Model.stream(request) } catch {
         std.tasks.Timeout { .. } => fail .Provider("model timeout")
     }
+    accepted(move events)?
+}
+
+// The provider's own words stay out of the checkpoint. Record which part failed.
+priv fn accepted(move events: Result<Vec<ModelEvent>, ModelError>) -> Vec<ModelEvent> fails { Fault } {
     match move events {
         .Ok(items) => items
         .Err(e) => fail .Provider(match e {
@@ -163,24 +168,53 @@ priv fn cleanup_model(id: str, timeout: u64) needs { Model, Deadline } fails { F
     if !cleaned { fail .Provider("model cleanup failed") }
 }
 
-// Borrowing the intent proves that a checkpoint already recorded this call.
-priv fn request_events(s: RunState, intent: DispatchedIntent, selection: Selection, plan: TurnPlan, binding: Agent,
-    move derived: Vec<std.json.Value>)
-    -> Vec<ModelEvent> needs { Model, Deadline } fails { Fault } {
+/// A model call that a checkpoint already records. Only `end_model` consumes it.
+priv linear struct ModelCall { intent: DispatchedIntent, plan: TurnPlan, started: u64 }
+
+/// What the request is built from. It is not needed once the call has started.
+priv struct Prompt { selection: Selection, derived: Vec<std.json.Value> }
+
+// Borrowing the call proves that a checkpoint already recorded it.
+// With a ticket the model may answer `.Later` instead of waiting.
+priv fn ask_model(mut s: RunState, call: ModelCall, move prompt: Prompt) -> ModelAnswer needs { Model, Deadline } {
+    let events = send_prompt(mut s, call, move prompt, .None)
+    .{ events: move events, cleanup: try cleanup_model(s.id, s.binding.limits.cleanup_timeout_ms) }
+}
+
+priv struct ModelAnswer { events: Result<Vec<ModelEvent>, Fault>, cleanup: Result<(), Fault> }
+
+priv fn send_prompt(mut s: RunState, call: ModelCall, move prompt: Prompt, ticket: Option<Ticket>)
+    -> Result<Vec<ModelEvent>, Fault> needs { Model, Deadline } {
+    let Prompt { selection, derived } = move prompt
+    if !call.plan.compact { return try request_events(s, call, selection, move derived, ticket) }
+    // Override only the output schema for summary requests. Restore it on
+    // success and error before collecting events or checkpointing again.
+    let original = std.mem.replace(mut s.binding.output_schema, summary_schema())
+    let result = try request_events(s, call, selection, move derived, ticket)
+    s.binding.output_schema = original
+    result
+}
+
+priv fn summary_schema() -> std.json.Value { std.json.Value.parse(r#"{"type":"string"}"#) ?? .Bool(true) }
+
+priv fn request_events(s: RunState, call: ModelCall, selection: Selection, move derived: Vec<std.json.Value>,
+    ticket: Option<Ticket>) -> Vec<ModelEvent> needs { Model, Deadline } fails { Fault } {
+    let plan = call.plan
     let prompt = HistoryEntry.Input(.Str(plan.prompt.clone()))
     let history: Vec<view HistoryEntry> = Vec.with_capacity(selection.indices.len() + 1)
     for i in selection.indices { history.push(entry_at(s, i)) }
     if plan.compact { let p: view HistoryEntry = prompt; history.push(p) }
     let request = ModelRequest {
-        run_id: s.id, binding, history, turn: s.usage.model_calls - s.child_usage.model_calls,
+        run_id: s.id, binding: s.binding, history, turn: s.usage.model_calls - s.child_usage.model_calls,
         remaining_tokens: plan.tokens, allow_tool_calls: !plan.compact,
-        derived_context: derived, timeout_ms: intent.charge.timeout
+        derived_context: derived, timeout_ms: call.intent.charge.timeout, ticket
     }
-    fetch(request)?
+    if ticket.is_some() { accepted(try Model.stream(request))? } else { fetch(request)? }
 }
 
-priv fn model_turn(mut s: RunState, mut sizes: Vec<u64>)
-    needs { Model, Tools, Memory, Progress, Journal, Deadline, std.sys.Clock } fails { Fault, StoreError } {
+/// Choose the context and commit the intent. Nothing outside has happened yet.
+priv fn begin_model(mut s: RunState, mut sizes: Vec<u64>) -> (ModelCall, Prompt)
+    needs { Memory, Progress, Journal, std.sys.Clock } fails { Fault, StoreError } {
     if exhausted(s, true, 0) is .Some(reason) { fail .Stopped(reason) }
     let queued = std.mem.take(mut s.queued)
     for item in move queued { s.history.push(.Steering(item)) }
@@ -198,23 +232,17 @@ priv fn model_turn(mut s: RunState, mut sizes: Vec<u64>)
     s.phase = .ModelInFlight
     let intent = commit_intent(mut s, move charge)?
     Progress.emit(s.id, .ModelStarted)
-    let started = std.sys.Clock.now()
-    // Override only the output schema for summary requests. Restore it on
-    // success and error before collecting events or checkpointing again.
-    let events = if plan.compact {
-        let schema = std.json.Value.parse(r#"{"type":"string"}"#) ?? .Bool(true)
-        let original = std.mem.replace(mut s.binding.output_schema, move schema)
-        let result = try request_events(s, intent, selection, plan, s.binding, move derived)
-        s.binding.output_schema = original
-        result
-    } else {
-        try request_events(s, intent, selection, plan, s.binding, move derived)
-    }
+    (.{ intent: move intent, plan, started: std.sys.Clock.now() }, .{ selection, derived })
+}
+
+priv fn end_model(mut s: RunState, move call: ModelCall, move answer: ModelAnswer)
+    needs { Tools, Progress, std.sys.Clock } fails { Fault } {
+    let ModelCall { intent, plan, started } = move call
+    let ModelAnswer { events, cleanup } = move answer
     let response: Result<ModelResponse, Fault> = match move events {
         .Ok(items) => try collect(mut s, move items)
         .Err(e) => Result.Err(e)
     }
-    let cleanup = try cleanup_model(s.id, s.binding.limits.cleanup_timeout_ms)
     record_model(mut s, move intent, started, plan, move response, move cleanup)?
 }
 

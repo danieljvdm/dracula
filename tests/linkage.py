@@ -10,6 +10,7 @@ FORBIDDEN = {
     "calculator": {"libcurl", "libsqlite3"},
     "workflow": {"libcurl"},
     "chat": {"libsqlite3"},
+    "together": {"libsqlite3"},
     "components": {"libcurl", "libsqlite3"},
 }
 
