@@ -93,4 +93,4 @@ For these fixtures the byte path was **2.25× faster** and the packed round trip
 
 1. Introduce a validated payload type behind the current tool and provider APIs. Compare exact rendered requests, invalid inputs, allocation counts and the existing matched workloads.
 2. Move context selection and tool dispatch to borrowed inputs. Extend schema coverage and keep the dynamic path for runtime-discovered tools. Enforce deadlines where real transports block.
-3. Add a journal adapter with multi-call replay, host fencing and upgrade tests for the [current format](../PORT.md#operational-boundaries). Compare completed runs, p95, WAL growth and reopen behavior under equal durability settings. Keep the current store available until migration and rollback have both been exercised.
+3. Add a journal adapter with multi-call replay, host fencing and upgrade tests for the [current format](../docs/limits.md#storage). Compare completed runs, p95, WAL growth and reopen behavior under equal durability settings. Keep the current store available until migration and rollback have both been exercised.

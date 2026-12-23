@@ -1,19 +1,52 @@
 namespace agent
 
-pub bundle Runtime = { Model, Tools, Progress, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+/// Everything a run may do to the outside world. Nothing else in the engine has an effect.
+pub bundle Runtime = {
+    Model, Tools, Authorizer, Memory, Progress, Deadline, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+}
 
-// A Conversation exclusively owns its live state. Only Store-backed runs
-// need to serialize and fence the state before returning from a checkpoint.
-@derive(Copy)
-priv enum Journal { Local, Durable }
+/// A failure that ends the run and becomes its saved outcome. It stays inside the
+/// engine: `drive` and `resume` do not name it, so an unsettled one cannot compile.
+@derive(std.Json)
+priv enum Fault {
+    Config(str)
+    Input(str)
+    Provider(str)
+    ModelOutput(str)
+    Tool(str)
+    Unauthorized
+    Stopped(StopReason)
+}
 
-priv fn checkpoint(mut s: RunState, journal: Journal) needs { Store, Progress } fails { Error } {
-    if journal is .Local {
-        advance_revision(mut s)?
-    } else if s.parent is .Some(parent) {
-        let p = parent.clone()
-        persist_child(mut s, p)?
-    } else { persist(mut s)? }
+/// Where progress becomes authoritative. A checkpoint returns once recovery would see it.
+priv service Journal {
+    fn checkpoint(mut s: RunState) fails { StoreError }
+    /// Count a child's checkpoint in the parent that contains it.
+    fn include_child(mut parent: RunState) fails { StoreError }
+}
+
+/// A Conversation exclusively owns its live state, so there is nothing to serialize or fence.
+priv layer Journal.Local: Journal {
+    fn checkpoint(mut s: RunState) fails { StoreError } { advance_revision(mut s)? }
+    fn include_child(mut parent: RunState) fails { StoreError } { advance_revision(mut parent)? }
+}
+
+priv layer Journal.Durable: Journal needs { Store } {
+    fn checkpoint(mut s: RunState) fails { StoreError } {
+        if s.parent is .Some(parent) {
+            let p = parent.clone()
+            persist_child(mut s, p)?
+        } else { persist(mut s)? }
+    }
+    fn include_child(mut parent: RunState) fails { StoreError } {
+        let saved = Store.read("runs", parent.id)?
+        if read_checkpoint(saved)?.generation != parent.generation || saved.revision != parent.revision + 1 { fail .Stale }
+        parent.revision = saved.revision
+    }
+}
+
+priv fn checkpoint(mut s: RunState) needs { Journal, Progress } fails { StoreError } {
+    Journal.checkpoint(mut s)?
     Progress.emit(s.id, .Committed(s.revision))
     if s.is_terminal() { Progress.emit(s.id, .Settled) }
 }
@@ -25,25 +58,25 @@ priv fn interrupt(mut s: RunState, reason: str) {
     }
 }
 
-priv fn recover(mut s: RunState) fails { Error } {
+priv fn recover(mut s: RunState) fails { StoreError } {
     for child in mut s.children {
         if !child.state.is_terminal() { recover(mut child.state)? }
     }
     if s.phase is .ModelInFlight { s.phase = .Ready }
     if s.phase is .Tools {
-        let .Some(response) = s.pending_response else { fail .Storage("missing response") }
-        let .Tools(calls) = response.reply else { fail .Storage("invalid pending response") }
-        if calls.len() != s.operations.len() || calls.is_empty() { fail .Storage("incomplete batch") }
+        let .Some(response) = s.pending_response else { fail .Corrupt("missing response") }
+        let .Tools(calls) = response.reply else { fail .Corrupt("invalid pending response") }
+        if calls.len() != s.operations.len() || calls.is_empty() { fail .Corrupt("incomplete batch") }
         for i in 0..calls.len() {
             let op = s.operations[i]
             if calls[i] != op.call || !s.binding.tools.contains(op.spec) || op.call.name != op.spec.name ||
-                op.idempotency_key != "${s.id}:${s.usage.model_calls - s.child_usage.model_calls}:${op.call.id}" { fail .Incompatible }
+                op.idempotency_key != "${s.id}:${s.usage.model_calls - s.child_usage.model_calls}:${op.call.id}" { fail .Corrupt("operation does not match its binding") }
             if op.status is .Child(id) {
                 let valid = for child in s.children {
                     if child.state.id == id && child.call_id == op.call.id && !child.state.is_terminal() &&
                         worker_for(s.binding, op.call.name) == .Some(child.state.binding.clone()) { break true }
                 } else { false }
-                if !valid { fail .Storage("inconsistent child checkpoint") }
+                if !valid { fail .Corrupt("inconsistent child checkpoint") }
             }
             if op.status is .Dispatched {
                 s.operations[i].status = if op.spec.retry is .Never {
@@ -80,12 +113,12 @@ priv fn reserve(mut s: RunState) -> BudgetReservation needs { std.sys.Clock } {
     .{ amount, timeout }
 }
 
-priv fn commit_intent(mut s: RunState, journal: Journal, move charge: BudgetReservation)
-    -> DispatchedIntent needs { Store, Progress } fails { Error } {
+priv fn commit_intent(mut s: RunState, move charge: BudgetReservation)
+    -> DispatchedIntent needs { Journal, Progress } fails { StoreError } {
     // If the write fails its outcome may be ambiguous. Discard speculative
     // accounting and leave recovery to the last authoritative checkpoint.
     let BudgetReservation { amount, timeout } = move charge
-    checkpoint(mut s, journal)?
+    checkpoint(mut s)?
     .{ charge: .{ amount, timeout } }
 }
 
@@ -100,56 +133,71 @@ priv fn expired(s: RunState) -> bool needs { std.sys.Clock } {
     s.expires_at_ms is .Some(at) && at <= now_ms()
 }
 
-priv fn step(mut s: RunState, journal: Journal, mut sizes: Vec<u64>) needs { Runtime, Store } fails { Error } {
+priv fn step(mut s: RunState, mut sizes: Vec<u64>) needs { Runtime, Journal } fails { Fault, StoreError } {
     if expired(s) {
         interrupt(mut s, "expired during execution")
         s.phase = .Settled(.Stopped(.Expired))
     } else if s.phase is .Ready {
-        model_turn(mut s, journal, mut sizes)?
+        model_turn(mut s, mut sizes)?
     } else if s.phase is .Tools {
-        tool_batch(mut s, journal)?
-    } else { fail .Storage("unexpected phase") }
+        tool_batch(mut s)?
+    } else { fail .Corrupt("unexpected phase") }
+}
+
+// Return the fault for the caller to settle. A store failure leaves at once,
+// because the state in memory may be ahead of the last checkpoint.
+priv fn attempt(mut s: RunState, mut sizes: Vec<u64>) -> Option<Fault> needs { Runtime, Journal } fails { StoreError } {
+    try {
+        step(mut s, mut sizes)?
+        .None
+    } catch {
+        Fault.Config(message) => .Some(.Config(message))
+        Fault.Input(message) => .Some(.Input(message))
+        Fault.Provider(message) => .Some(.Provider(message))
+        Fault.ModelOutput(message) => .Some(.ModelOutput(message))
+        Fault.Tool(message) => .Some(.Tool(message))
+        Fault.Unauthorized => .Some(.Unauthorized)
+        Fault.Stopped(reason) => .Some(.Stopped(reason))
+        _ => ?
+    }
+}
+
+priv fn settle(mut s: RunState, fault: Fault) {
+    if fault is .Stopped(reason) {
+        interrupt(mut s, "run stopped")
+        s.phase = .Settled(.Stopped(reason))
+        return
+    }
+    interrupt(mut s, "run failed")
+    let message = std.json.encode(fault)
+    let end = message.floor_char_boundary(std.num.min(message.len(), 4096))
+    s.phase = .Settled(.Failed(message[0..end].clone()))
 }
 
 /// Claim and drive until the run settles or needs an external input or deadline.
 /// A failed commit is never retried with the speculative in-memory state.
-pub fn Agent.drive(a: Agent, id: str) -> RunState needs { Store, Runtime } fails { Error } {
-    let s = status(id)?
-    drive_state(a, mut s, .Durable)?
+pub fn Agent.drive(a: Agent, id: str) -> RunState needs { Store, Runtime } fails { Error, StoreError } {
+    let s = provide { StoreReader.FromStore } { status(id)? }
+    if s.binding != a { fail .Incompatible }
+    drive_durable(mut s)?
     s
 }
 
-priv fn drive_state(a: Agent, mut s: RunState, journal: Journal) needs { Store, Runtime } fails { Error } {
-    if s.binding != a { fail .Incompatible }
+priv fn drive_durable(mut s: RunState) needs { Store, Runtime } fails { StoreError } {
+    provide { Journal.Durable } { advance(mut s)? }
+}
+
+priv fn advance(mut s: RunState) needs { Runtime, Journal } fails { StoreError } {
     if s.is_terminal() || (!s.is_runnable(now_ms()) && !s.needs_recovery()) { return }
     recover(mut s)?
     s.generation += 1
-    checkpoint(mut s, journal)?
+    checkpoint(mut s)?
     // Prior context and history are append-only during a single drive.
     // Never reuse lengths after returning a publicly mutable RunState.
     let sizes: Vec<u64> = []
     while s.is_runnable(now_ms()) {
-        let result = try step(mut s, journal, mut sizes)
-        if result is .Err(e) {
-            handle_error(mut s, e)?
-        }
-        checkpoint(mut s, journal)?
-    }
-}
-
-priv fn handle_error(mut s: RunState, e: Error) fails { Error } {
-    match e {
-        .Storage(_) | .Stale | .Incompatible | .NotFound => fail e.clone()
-        .Stopped(reason) => {
-            interrupt(mut s, "run stopped")
-            s.phase = .Settled(.Stopped(reason))
-        }
-        _ => {
-            interrupt(mut s, "run failed")
-            let message = std.json.encode(e)
-            let end = message.floor_char_boundary(std.num.min(message.len(), 4096))
-            s.phase = .Settled(.Failed(message[0..end].clone()))
-        }
+        if attempt(mut s, mut sizes)? is .Some(fault) { settle(mut s, fault) }
+        checkpoint(mut s)?
     }
 }
 
@@ -170,28 +218,29 @@ pub fn Conversation.resolve(mut c: Conversation, id: str, r: Resolution) fails {
     c.last_run = .Some(next)
 }
 
-pub fn Agent.resume(a: Agent, mut c: Conversation) -> std.json.Value needs { Runtime } fails { Error } {
-    let .Some(s) = std.mem.replace(mut c.last_run, .None) else { fail .NotFound }
-    let result = try {
-        if s.conversation_id != c.id { fail Error.Incompatible }
-        validate_root(s)?
-        provide { Store.Memory } {
-            drive_state(a, mut s, .Local)?
-        }
+pub fn Agent.resume(a: Agent, mut c: Conversation) -> std.json.Value needs { Runtime } fails { Error, StoreError } {
+    if c.last_run is .Some(run) {
+        if run.conversation_id != c.id || run.binding != a { fail .Incompatible }
+        validate_root(run)?
+    }
+    let .Some(s) = std.mem.replace(mut c.last_run, .None) else { fail Error.NotFound }
+    let advanced = provide { Journal.Local } { try advance(mut s) }
+    if advanced.is_ok() {
         for i in c.published..s.history.len() { c.history.push(s.history[i].clone()) }
         c.published = s.history.len()
-        s.output()?
     }
+    let output = try s.output()
     // Retain waits and failed outcomes just as we do for completed runs.
     c.last_run = .Some(s)
-    match move result {
+    if advanced is .Err(e) { fail e.clone() }
+    match move output {
         .Ok(v) => v
         .Err(e) => fail e
     }
 }
 
 pub fn Agent.run(a: Agent, mut c: Conversation, input: std.json.Value)
-    -> std.json.Value needs { Runtime } fails { Error } {
+    -> std.json.Value needs { Runtime } fails { Error, StoreError } {
     if c.last_run is .Some(prior) && prior.conversation_id != c.id { fail .Incompatible }
     if c.last_run is .Some(previous) && (!previous.is_terminal() || previous.has_uncertainty()) { fail .Busy }
     let id = new_id()?
@@ -202,6 +251,8 @@ pub fn Agent.run(a: Agent, mut c: Conversation, input: std.json.Value)
 }
 
 pub fn Agent.run_typed<I: std.Json, O: std.Json>(a: Agent, mut c: Conversation, input: I)
-    -> O needs { Runtime } fails { Error } {
-    decode<O>(a.run(mut c, json(input)?)?)?
+    -> O needs { Runtime } fails { Error, StoreError } {
+    let value = json(input) catch { std.json.Bad { .. } => fail .Input("invalid JSON") }
+    let output = a.run(mut c, value)?
+    decode<O>(output) catch { std.json.Bad { .. } => fail .Input("unexpected JSON shape") }
 }

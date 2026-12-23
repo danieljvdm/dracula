@@ -47,11 +47,11 @@ priv fn content(mut w: std.json.Writer, key: str, value: std.json.Value, local: 
 }
 
 priv fn append_exchange(mut w: std.json.Writer, api: Api, text: bool, response: agent.ModelResponse,
-    results: Vec<agent.ToolResult>) fails { agent.Error } {
+    results: Vec<agent.ToolResult>) fails { agent.ModelError } {
     let responses = api is .Responses
     match response.reply {
         .Final(v) => {
-            if !results.is_empty() { fail .Input("orphan tool results") }
+            if !results.is_empty() { fail .Request("orphan tool results") }
             w.begin_object()
             w.field_str("role", "assistant")
             if text { content(mut w, "content", v, true) }
@@ -59,7 +59,7 @@ priv fn append_exchange(mut w: std.json.Writer, api: Api, text: bool, response: 
             w.end_object()
         }
         .Tools(calls) => {
-            if calls.is_empty() || calls.len() != results.len() { fail .Input("incomplete exchange") }
+            if calls.is_empty() || calls.len() != results.len() { fail .Request("incomplete exchange") }
             if !responses {
                 w.begin_object()
                 w.field_str("role", "assistant")
@@ -69,7 +69,7 @@ priv fn append_exchange(mut w: std.json.Writer, api: Api, text: bool, response: 
             }
             for i in 0..calls.len() {
                 let c = calls[i]
-                if results[i].call_id != c.id { fail .Input("mismatched tool result") }
+                if results[i].call_id != c.id { fail .Request("mismatched tool result") }
                 w.begin_object()
                 if responses {
                     w.field_str("type", "function_call")
@@ -156,7 +156,7 @@ priv fn tool_specs(mut w: std.json.Writer, specs: Vec<agent.ToolSpec>, responses
 
 /// Reuse the caller's byte buffer. The HTTP transport can borrow the result
 /// directly. An invalid history leaves no partial request in the buffer.
-pub fn body_into(api: Api, q: agent.ModelRequest, mut dst: std.bytes.Bytes) fails { agent.Error } {
+pub fn body_into(api: Api, q: agent.ModelRequest, mut dst: std.bytes.Bytes) fails { agent.ModelError } {
     let text = plain(api, q.binding.output_schema)
     let responses = api is .Responses
     let role = if api is .Llama { "system" } else { "developer" }
@@ -218,10 +218,54 @@ pub fn body_into(api: Api, q: agent.ModelRequest, mut dst: std.bytes.Bytes) fail
 }
 
 /// Convenience wrapper for string-based clients.
-pub fn body(api: Api, q: agent.ModelRequest) -> str fails { agent.Error } {
+pub fn body(api: Api, q: agent.ModelRequest) -> str fails { agent.ModelError } {
     let dst = std.bytes.Bytes.with_capacity(512)
     body_into(api, q, mut dst)?
-    std.bytes.Bytes.into_str(move dst) catch { std.Malformed { .. } => fail .Input("invalid request encoding") }
+    std.bytes.Bytes.into_str(move dst) catch { std.Malformed { .. } => fail .Request("invalid request encoding") }
+}
+
+/// Any OpenAI-compatible endpoint, over whichever `HttpClient` the host provides.
+/// Leave the key `.None` for a local server or a transport that adds its own.
+pub layer Client(move route: Route, move key: Option<str>): agent.Model needs { agent.HttpClient } {
+    // Retain one bounded scratch buffer per provider. Release the mutex
+    // before rendering or doing I/O so concurrent calls remain independent.
+    let scratch: Mutex<std.bytes.Bytes> = Mutex.new(std.bytes.Bytes.new())
+    fn stream(q: agent.ModelRequest) -> Vec<agent.ModelEvent> fails { agent.ModelError } {
+        if q.binding.config.route != std.json.encode(route) { fail .Config("route differs from the agent's") }
+        if key is .Some(k) && k.is_empty() { fail .Config("empty API key") }
+        let body = scratch.with { mut available =>
+            std.mem.replace(mut available, std.bytes.Bytes.new())
+        }
+        if body.cap() == 0 { body = std.bytes.Bytes.with_capacity(1024) }
+        body_into(route.api, q, mut body)?
+        let url = route.endpoint()
+        let bearer: Option<view str> = match key {
+            .Some(k) => .Some(k)
+            .None => .None
+        }
+        // Bound SSE framing overhead as well as the decoded engine payload.
+        let cap = std.num.min(std.u64.saturating_mul(q.binding.limits.max_response_bytes, 8), 64 * 1024 * 1024)
+        let reply = try agent.HttpClient.send(.{ url, bearer, body: body.view_of(), timeout_ms: q.timeout_ms, max_bytes: cap, repeatable: true })
+        if body.cap() <= 2 * 1024 * 1024 {
+            body.clear()
+            scratch.with { mut available =>
+                if available.cap() < body.cap() { available = move body }
+            }
+        }
+        let bytes = match move reply {
+            .Ok(bytes) => bytes
+            .Err(e) => match e {
+                .Invalid(reason) => fail .Config(reason.clone())
+                .Status(code) => fail .Unavailable("provider answered with status $code")
+                .Incomplete => fail .Unavailable("no complete response")
+            }
+        }
+        let wire = std.text.from_utf8_slice(bytes) catch {
+            std.Malformed { .. } => fail .Unavailable("invalid stream encoding")
+        }
+        stream(route.api, q.binding.output_schema, wire)
+    }
+    fn cleanup(_id: str) {}
 }
 
 test "dialects preserve tool groups and steering" {
@@ -305,13 +349,13 @@ test "provider request rejects a mismatched tool result without leaving partial 
     let dst = std.bytes.Bytes.new()
     for api in [Api.Chat, Api.Responses, Api.Llama] {
         dst.push_str("old bytes")
-        assert (try body_into(api, q, mut dst)) is .Err(.Input(_))
+        assert (try body_into(api, q, mut dst)) is .Err(.Request(_))
         assert dst.is_empty()
     }
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn direct_chat(q: agent.ModelRequest, mut dst: std.bytes.Bytes) fails { agent.Error } {
+priv fn direct_chat(q: agent.ModelRequest, mut dst: std.bytes.Bytes) fails { agent.ModelError } {
     body_into(.Chat, q, mut dst)?
 }
 

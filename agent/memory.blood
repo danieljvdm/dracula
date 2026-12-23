@@ -24,16 +24,33 @@ priv struct Reference {
     content: str
 }
 
-priv fn norm(v: Vec<f64>) -> f64 fails { Error } {
-    let square: f64 = 0.0
-    for n in v { square += n * n }
-    if !std.f64.is_finite(square) || square == 0.0 { fail .Input("invalid embedding") }
-    std.f64.sqrt(square)
+/// What an agent may recall beyond its own history. `Agent.memory` sets how much.
+/// The root decides where it comes from, for a durable run or a local conversation.
+pub service Memory {
+    fn recall(conversation: str, policy: MemoryPolicy) -> Vec<std.json.Value> fails { StoreError }
 }
 
-pub fn upsert_source(conversation: str, source: Source) -> u64 needs { Store } fails { Error } {
+pub layer Memory.None: Memory {
+    fn recall(_conversation: str, _policy: MemoryPolicy) -> Vec<std.json.Value> { [] }
+}
+
+/// Approved sources saved in the store by `upsert_source`.
+pub layer Memory.Stored: Memory needs { StoreReader } {
+    fn recall(conversation: str, policy: MemoryPolicy) -> Vec<std.json.Value> fails { StoreError } {
+        policy.rank(conversation, [], 1.0)?
+    }
+}
+
+priv fn norm(v: Vec<f64>) -> Option<f64> {
+    let square: f64 = 0.0
+    for n in v { square += n * n }
+    if !std.f64.is_finite(square) || square == 0.0 { return .None }
+    .Some(std.f64.sqrt(square))
+}
+
+pub fn upsert_source(conversation: str, source: Source) -> u64 needs { Store } fails { Error, StoreError } {
     if !valid_id(source.id) || conversation.is_empty() { fail .Input("invalid source identity") }
-    if !source.embedding.is_empty() { let _ = norm(source.embedding)? }
+    if !source.embedding.is_empty() && norm(source.embedding).is_none() { fail .Input("invalid embedding") }
     let pair: Vec<str> = [conversation.clone(), source.id.clone()]
     let id = std.json.encode(pair)
     let data = std.json.encode(source)
@@ -67,16 +84,22 @@ priv fn lead(content: str, sentences: u64) -> str {
 }
 
 pub fn MemoryPolicy.retrieve(policy: MemoryPolicy, conversation: str, query: Vec<f64>)
-    -> Vec<std.json.Value> needs { Store } fails { Error } {
+    -> Vec<std.json.Value> needs { StoreReader } fails { Error, StoreError } {
+    if query.is_empty() { return policy.rank(conversation, query, 1.0)? }
+    let .Some(scale) = norm(query) else { fail .Input("invalid embedding") }
+    policy.rank(conversation, query, scale)?
+}
+
+priv fn MemoryPolicy.rank(policy: MemoryPolicy, conversation: str, query: Vec<f64>, scale: f64)
+    -> Vec<std.json.Value> needs { StoreReader } fails { StoreError } {
     let ranked: Vec<Ranked> = []
-    let scale = if query.is_empty() { 1.0 } else { norm(query)? }
-    for row in Store.scan("sources", .Some(conversation.clone()))? {
-        let source = std.json.decode<Source>(row.data) catch { std.json.Bad { .. } => fail .Storage("invalid source") }
+    for row in StoreReader.scan("sources", .Some(conversation.clone()))? {
+        let source = std.json.decode<Source>(row.data) catch { std.json.Bad { .. } => fail .Corrupt("invalid source") }
         if !source.approved || source.content.is_empty() || row.group != conversation { continue }
         let score: f64 = 0.0
         if !query.is_empty() {
             if source.embedding.len() != query.len() { continue }
-            let length = norm(source.embedding)?
+            let .Some(length) = norm(source.embedding) else { fail .Corrupt("invalid source embedding") }
             for i in 0..query.len() { score += (query[i] / scale) * (source.embedding[i] / length) }
         }
         ranked.push(.{ score, item: .{ source_id: source.id.clone(), conversation_id: conversation.clone(),
@@ -91,7 +114,7 @@ pub fn MemoryPolicy.retrieve(policy: MemoryPolicy, conversation: str, query: Vec
     let out: Vec<std.json.Value> = []
     for hit in ranked {
         if out.len() >= policy.max_items { break }
-        let item = json(hit.item)?
+        let item = json(hit.item) catch { std.json.Bad { .. } => fail .Corrupt("invalid source") }
         let size = json_size(item) + 1
         if used + size > policy.max_bytes { continue }
         used += size
@@ -100,15 +123,14 @@ pub fn MemoryPolicy.retrieve(policy: MemoryPolicy, conversation: str, query: Vec
     out
 }
 
-priv fn recall(s: RunState, history_bytes: u64) -> Vec<std.json.Value> needs { Store } fails { Error } {
+priv fn recall(s: RunState, history_bytes: u64) -> Vec<std.json.Value> needs { Memory } fails { StoreError } {
     let .Some(p) = s.binding.memory else { return [] }
     let room = std.u64.saturating_sub(s.binding.limits.max_context_bytes, history_bytes)
-    let policy = MemoryPolicy { max_bytes: std.num.min(room, p.max_bytes), ..p }
-    policy.retrieve(s.conversation_id, [])?
+    Memory.recall(s.conversation_id, MemoryPolicy { max_bytes: std.num.min(room, p.max_bytes), ..p })?
 }
 
 test "retrieval ranks approved sources and honors scope and revocation" {
-    provide { Store.Memory } {
+    provide { Store.Memory, StoreReader.FromStore } {
         let source = Source { id: "z", approved: true, content: "Train. Then bus.", embedding: [1.0, 0.0] }
         let other = Source { id: "a", approved: true, content: "Plane.", embedding: [0.0, 1.0] }
         assert upsert_source("trip", source)? == 1

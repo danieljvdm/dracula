@@ -54,7 +54,7 @@ The two large p95 regressions did not repeat. The cause of the spikes remains un
 - [Context selection](../agent/model.blood) borrows entries until it knows which ones fit. The JSON writer counts encoded bytes without building temporary strings. Validation checks the structure and number tokens directly.
 - [Durable storage](../agent/store.blood) writes prior context once in the acceptance transaction. The SQLite adapter also avoids rewriting the conversation index on every checkpoint. At 64 KiB, four rounds added 48 write-ahead log frames, down from 465. Rust added 152. With no prior input the three counts were 29, 52 and 135 respectively. The diagnostic ran separately on both passes with the same results. Each frame held a 4,096-byte page and a 24-byte header. File growth measures appended log data only.
 
-At this commit, version 1 Blood checkpoints remained readable and older builds could not open version 2 runs with separately stored prior history. The [current format](../PORT.md#operational-boundaries) replaces both. The cross-version check created a waiting run in the old build, approved it in the new one and reopened it again to verify exactly one tool call and intact history.
+At this commit, version 1 Blood checkpoints remained readable and older builds could not open version 2 runs with separately stored prior history. The [current format](../docs/limits.md#storage) replaces both. The cross-version check created a waiting run in the old build, approved it in the new one and reopened it again to verify exactly one tool call and intact history.
 
 ## Method
 

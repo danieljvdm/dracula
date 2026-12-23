@@ -17,84 +17,85 @@ priv struct Contract {
 
 priv struct Catalog { initialized: std.json.Value, tools: Vec<std.json.Value> }
 
-priv fn start(server: Server, timeout: u64) -> std.sys.IoChild needs { std.sys.Process } fails { agent.Error } {
+priv fn start(server: Server, timeout: u64) -> std.sys.IoChild needs { std.sys.Process } fails { agent.ToolError } {
     if server.identity.is_empty() || server.timeout_ms == 0 || timeout == 0 || server.max_frame_bytes == 0 {
-        fail .Config("invalid MCP server or bounds")
+        fail .Rejected("invalid MCP server or bounds")
     }
     let cmd = server.command.clone()
     cmd.timeout_ns = std.u64.saturating_mul(std.num.min(server.timeout_ms, timeout), 1_000_000)
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .Null
-    std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => fail .Tool("cannot start MCP server") }
+    std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => fail .Failed("cannot start MCP server") }
 }
 
-priv fn send(mut child: std.sys.IoChild, line: str) fails { agent.Error } {
-    child.write_all("$line\n") catch { std.sys.IoError { .. } => fail .Tool("MCP write failed") }
+priv fn send(mut child: std.sys.IoChild, line: str) fails { agent.ToolError } {
+    child.write_all("$line\n") catch { std.sys.IoError { .. } => fail .Failed("MCP write failed") }
 }
 
 priv fn read(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, id: u64, cap: u64)
-    -> std.json.Value fails { agent.Error } {
+    -> std.json.Value fails { agent.ToolError } {
     let offset: u64 = 0
     let notifications: u64 = 0
     loop {
         while offset < buf.len() && buf.byte(offset) != '\n' { offset += 1 }
-        if offset > cap { fail .Tool("MCP frame too large") }
+        if offset > cap { fail .Failed("MCP frame too large") }
         if offset == buf.len() {
-            let n = child.read_stdout_some(mut buf) catch { std.sys.IoError { .. } => fail .Tool("MCP read failed") }
-            if n == 0 { fail .Tool("MCP connection closed") }
+            let n = child.read_stdout_some(mut buf) catch { std.sys.IoError { .. } => fail .Failed("MCP read failed") }
+            if n == 0 { fail .Failed("MCP connection closed") }
             continue
         }
         let msg = std.json.decode_bytes<std.json.Value>(buf.view_of()[0..offset]) catch {
-            std.json.Bad { .. } => fail .Tool("invalid JSON-RPC message")
+            std.json.Bad { .. } => fail .Failed("invalid JSON-RPC message")
         }
         buf.consume(offset + 1)
         offset = 0
-        if !(msg.get_view("jsonrpc") is .Some(.Str("2.0"))) { fail .Tool("invalid JSON-RPC version") }
+        if !(msg.get_view("jsonrpc") is .Some(.Str("2.0"))) { fail .Failed("invalid JSON-RPC version") }
         if msg.get_view("id") is .Some(received) {
-            if received.as_u64() != .Some(id) || msg.get_view("method").is_some() { fail .Tool("unexpected response identity") }
-            if msg.get_view("result").is_some() == msg.get_view("error").is_some() { fail .Tool("ambiguous MCP result") }
+            if received.as_u64() != .Some(id) || msg.get_view("method").is_some() { fail .Failed("unexpected response identity") }
+            if msg.get_view("result").is_some() == msg.get_view("error").is_some() { fail .Failed("ambiguous MCP result") }
             return msg
         }
         notifications += 1
-        if notifications > 64 || !(msg.get_view("method") is .Some(.Str(_))) { fail .Tool("invalid MCP notification") }
+        if notifications > 64 || !(msg.get_view("method") is .Some(.Str(_))) { fail .Failed("invalid MCP notification") }
     }
 }
 
-priv fn required(item: std.json.Value, name: str) -> std.json.Value fails { agent.Error } {
-    item.get(name) catch { NotFound { .. } => fail .Tool("missing MCP field") }
+priv fn required(item: std.json.Value, name: str) -> std.json.Value fails { agent.ToolError } {
+    item.get(name) catch { NotFound { .. } => fail .Failed("missing MCP field") }
 }
 
-priv fn catalog(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cap: u64) -> Catalog fails { agent.Error } {
+priv fn catalog(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cap: u64) -> Catalog fails { agent.ToolError } {
     send(mut child, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"dracula","version":"0.1.0"}}}"#)?
     let init = required(read(mut child, mut buf, 1, cap)?, "result")?
     let protocol = required(init, "protocolVersion")?
     if !(protocol is .Str("2024-11-05") | .Str("2025-03-26") | .Str("2025-06-18") | .Str("2025-11-25")) {
-        fail .Tool("unsupported MCP version")
+        fail .Failed("unsupported MCP version")
     }
     let _ = required(init, "serverInfo")?
     let _ = required(required(init, "capabilities")?, "tools")?
     send(mut child, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)?
     send(mut child, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)?
     let list = required(read(mut child, mut buf, 2, cap)?, "result")?
-    if list.get_view("nextCursor") is .Some(.Str(_)) { fail .Tool("paginated MCP list unsupported") }
-    let tools = agent.decode<Vec<std.json.Value>>(required(list, "tools")?)?
+    if list.get_view("nextCursor") is .Some(.Str(_)) { fail .Failed("paginated MCP list unsupported") }
+    let listed = required(list, "tools")?
+    let tools = agent.decode<Vec<std.json.Value>>(listed) catch { std.json.Bad { .. } => fail .Failed("invalid MCP tool list") }
     .{ initialized: init, tools }
 }
 
-priv fn select(server: Server, list: Catalog, name: str) -> Contract fails { agent.Error } {
+priv fn select(server: Server, list: Catalog, name: str) -> Contract fails { agent.ToolError } {
     let found: Option<std.json.Value> = .None
     for item in list.tools {
         if required(item, "name")?.as_str() == .Some(name.clone()) {
-            if found.is_some() { fail .Tool("duplicate MCP tool") }
+            if found.is_some() { fail .Failed("duplicate MCP tool") }
             found = .Some(item.clone())
         }
     }
-    let .Some(tool) = found else { fail .Tool("unknown MCP tool") }
+    let .Some(tool) = found else { fail .Failed("unknown MCP tool") }
     .{ server: server.identity.clone(), initialized: list.initialized.clone(), definition: tool }
 }
 
 pub fn Server.discover(server: Server, names: Vec<str>) -> Vec<agent.ToolSpec>
-    needs { std.sys.Process } fails { agent.Error } {
+    needs { std.sys.Process } fails { agent.Error, agent.ToolError } {
     let child = start(server, server.timeout_ms)?
     defer std.sys.IoChild.abort(move child)
     let buf = std.bytes.Bytes.new()
@@ -130,17 +131,22 @@ priv fn call_line(call: agent.ToolCall) -> str {
     line
 }
 
+// A discovered spec carries its contract as the version, so it names its server.
+priv fn serves(server: Server, version: str) -> bool {
+    let .Ok(contract) = try std.json.decode<Contract>(version) else { return false }
+    contract.server == server.identity
+}
+
 /// Open a fresh session for each dispatched call and re-check the entire selected
 /// definition before sending arguments. An ambiguous post-send error stays unknown.
-pub layer Client(move server: Server): agent.Tools needs { std.sys.Process } {
-    fn validate(call: agent.ToolCall) fails { agent.Error } {
-        if !call.arguments.is_object() { fail .ModelOutput("MCP arguments must be an object") }
+/// Tools from other servers or other layers go to the wrapped `Tools`.
+pub layer Client(move server: Server): agent.Tools needs { std.sys.Process, agent.Tools } {
+    fn validate(call: agent.ToolCall, spec: agent.ToolSpec) fails { agent.ToolError, std.json.Bad } {
+        if !serves(server, spec.version) { return agent.Tools.validate(call, spec)? }
+        if !call.arguments.is_object() { fail .Rejected("MCP arguments must be an object") }
     }
-    fn authorize(ctx: agent.ToolContext) -> bool {
-        let .Ok(contract) = try std.json.decode<Contract>(ctx.version) else { return false }
-        contract.server == server.identity
-    }
-    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.ToolError, std.json.Bad } {
+        if !serves(server, ctx.version) { return agent.Tools.execute(ctx)? }
         let .Ok(child) = try start(server, ctx.timeout_ms) else { return .Failed(.Str("MCP server unavailable")) }
         defer std.sys.IoChild.abort(move child)
         let buf = std.bytes.Bytes.new()
@@ -153,12 +159,14 @@ pub layer Client(move server: Server): agent.Tools needs { std.sys.Process } {
         let reply = read(mut child, mut buf, 3, server.max_frame_bytes)?
         if reply.get_view("error").is_some() { return .Failed(reply) }
         let result = required(reply, "result")?
-        if !required(result, "content")?.is_array() { fail .Tool("invalid MCP output") }
+        if !required(result, "content")?.is_array() { fail .Failed("invalid MCP output") }
         if result.get_view("isError") is .Some(.Bool(true)) { return .Failed(result) }
         if contract.definition.get_view("outputSchema") is .Some(schema) {
-            if !agent.matches_schema(required(result, "structuredContent")?, schema) { fail .Tool("MCP output schema mismatch") }
+            if !agent.matches_schema(required(result, "structuredContent")?, schema) { fail .Failed("MCP output schema mismatch") }
         }
         .Complete(result)
     }
-    fn cleanup(_ctx: agent.ToolContext) {}
+    fn cleanup(ctx: agent.ToolContext) fails { agent.ToolError } {
+        if !serves(server, ctx.version) { agent.Tools.cleanup(ctx)? }
+    }
 }

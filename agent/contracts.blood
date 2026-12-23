@@ -19,19 +19,30 @@ pub enum ModelEvent {
     Failure(str)
 }
 
+/// Which part of a model call failed. A checkpoint records only the case, never
+/// the text, so an adapter can describe the failure without leaking a secret.
+pub enum ModelError {
+    /// The adapter is wired wrongly: a missing key or a different route.
+    Config(str)
+    /// The conversation cannot be written in this provider's format.
+    Request(str)
+    /// The provider was unreachable, refused the call or sent an unreadable reply.
+    Unavailable(str)
+}
+
 pub shareable service Model {
     /// Opt in only for bounded, synchronous work with no waiting or I/O.
     /// The engine still checks elapsed time on return.
     fn is_local() -> bool { false }
-    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { Error }
-    fn cleanup(run_id: str) fails { Error }
+    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { ModelError }
+    fn cleanup(run_id: str) fails { ModelError }
 }
 
 pub layer Model.Scripted(move turns: Vec<ModelResponse>): Model {
     fn is_local() -> bool { true }
-    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { Error } {
-        if request.turn == 0 { fail .Provider("invalid turn") }
-        let .Some(response) = turns.get_cloned(request.turn - 1) else { fail .Provider("script exhausted") }
+    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        if request.turn == 0 { fail .Request("invalid turn") }
+        let .Some(response) = turns.get_cloned(request.turn - 1) else { fail .Unavailable("script exhausted") }
         [.Response(response)]
     }
     fn cleanup(_run_id: str) {}
@@ -39,9 +50,9 @@ pub layer Model.Scripted(move turns: Vec<ModelResponse>): Model {
 
 pub layer Model.Events(move turns: Vec<Vec<ModelEvent>>): Model {
     fn is_local() -> bool { true }
-    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { Error } {
-        if request.turn == 0 { fail .Provider("invalid turn") }
-        let .Some(events) = turns.get_cloned(request.turn - 1) else { fail .Provider("script exhausted") }
+    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        if request.turn == 0 { fail .Request("invalid turn") }
+        let .Some(events) = turns.get_cloned(request.turn - 1) else { fail .Unavailable("script exhausted") }
         events
     }
     fn cleanup(_run_id: str) {}
@@ -62,22 +73,50 @@ pub enum ToolOutput {
     Wait(WaitRequest)
 }
 
-/// validate is side-effect free. authorize runs again on each attempt, including retries.
-pub shareable service Tools {
-    /// Opt in only for bounded, synchronous work with no waiting or I/O.
-    /// The engine still checks elapsed time on return.
-    fn is_local() -> bool { false }
-    fn validate(call: ToolCall) fails { Error }
-    fn authorize(context: ToolContext) -> bool
-    fn execute(context: ToolContext) -> ToolOutput fails { Error }
-    fn cleanup(context: ToolContext) fails { Error }
+/// Why a tool did not produce an output. `std.json.Bad` may also escape a tool,
+/// so `agent.decode_args` and `agent.json` need no translation.
+pub enum ToolError {
+    /// Refused before doing anything. The model sees an error and the run goes on.
+    Rejected(str)
+    /// Failed part way. The engine treats a mutation as uncertain.
+    Failed(str)
 }
 
+/// `validate` is side-effect free.
+///
+/// A layer that `needs { Tools }` handles its own specs and hands the rest to the
+/// layer it wraps, so toolsets stack: `provide { Tools.None, First(..), Second(..) }`.
+pub shareable service Tools {
+    /// Opt in only for bounded, synchronous work with no waiting or I/O.
+    /// The engine still checks elapsed time on return. A local layer that wraps
+    /// another answers `Tools.is_local()`.
+    fn is_local() -> bool { false }
+    fn validate(call: ToolCall, spec: ToolSpec) fails { ToolError, std.json.Bad }
+    fn execute(context: ToolContext) -> ToolOutput fails { ToolError, std.json.Bad }
+    fn cleanup(context: ToolContext) fails { ToolError }
+}
+
+/// The bottom of every stack: refuses whatever no other layer claimed.
 pub layer Tools.None: Tools {
-    fn validate(_call: ToolCall) fails { Error } { fail .ModelOutput("no tools registered") }
-    fn authorize(_context: ToolContext) -> bool { false }
-    fn execute(_context: ToolContext) -> ToolOutput fails { Error } { fail .Unauthorized }
+    fn is_local() -> bool { true }
+    fn validate(_call: ToolCall, _spec: ToolSpec) fails { ToolError } { fail .Rejected("no layer provides this tool") }
+    fn execute(_context: ToolContext) -> ToolOutput fails { ToolError } { fail .Rejected("no layer provides this tool") }
     fn cleanup(_context: ToolContext) {}
+}
+
+/// Decides whether a call may run. One policy covers every toolset and child agent,
+/// and is asked again on each attempt, including retries. An approval asks a person;
+/// this asks the program.
+pub shareable service Authorizer {
+    /// As for `Tools.is_local`.
+    fn is_local() -> bool { false }
+    fn authorize(context: ToolContext) -> bool
+}
+
+/// Trusts the agent's own list of tools and its approvals.
+pub layer Authorizer.AllowAll: Authorizer {
+    fn is_local() -> bool { true }
+    fn authorize(_context: ToolContext) -> bool { true }
 }
 
 pub enum ProgressKind {
@@ -97,6 +136,9 @@ pub service Progress {
 pub layer Progress.Quiet: Progress {
     fn emit(_run_id: str, _kind: ProgressKind) {}
 }
+
+/// Layers most programs use as they are. They grant nothing and decide nothing.
+pub bundle Defaults = { Progress.Quiet, Deadline.Timer }
 
 priv fn valid_id(s: str) -> bool { !s.is_empty() && s.len() <= 256 }
 

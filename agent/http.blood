@@ -1,0 +1,29 @@
+namespace agent
+
+/// One bounded request. An empty body means GET, anything else POST as JSON.
+pub struct HttpRequest {
+    pub url: view str
+    /// Sent as a bearer token to this URL only. `.None` sends no credential.
+    pub bearer: Option<view str> = .None
+    pub body: [u8]
+    pub timeout_ms: u64
+    pub max_bytes: u64
+    /// The request is safe to send twice. Only then may the client reuse a connection,
+    /// because one the server has closed makes it send again.
+    pub repeatable: bool = false
+}
+
+pub enum HttpError {
+    /// Refused before sending: a malformed URL or credential.
+    Invalid(str)
+    /// The server answered outside 200-299.
+    Status(u64)
+    /// No complete response within the limits. The server may still have acted.
+    Incomplete
+}
+
+/// The only network access a provider adapter asks for. Core declares it and
+/// implements nothing: `agent_native.Curl`, another host or a test provides it.
+pub shareable service HttpClient {
+    fn send(request: HttpRequest) -> Vec<u8> fails { HttpError }
+}

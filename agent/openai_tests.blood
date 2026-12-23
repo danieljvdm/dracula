@@ -1,0 +1,47 @@
+namespace agent.openai
+
+/// Answers a chat request when the bearer token matches, without a network or a C library.
+priv layer HttpClient.Fixture(move token: str): agent.HttpClient {
+    fn send(q: agent.HttpRequest) -> Vec<u8> fails { agent.HttpError } {
+        assert q.url == "https://example.test/v1/chat/completions" && q.timeout_ms > 0 && q.repeatable
+        if (q.bearer ?? "") != token { fail .Status(401) }
+        let request = std.json.Value.parse_bytes(q.body) catch { _ => fail .Invalid("body is not JSON") }
+        assert request.get_view("stream") is .Some(.Bool(true))
+        std.bytes.of_str(r#"data: {"choices":[{"index":0,"delta":{"content":"{\"value\":7}"},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":2,"completion_tokens":1}}
+
+data: [DONE]
+
+"#)
+    }
+}
+
+priv fn failure(s: agent.RunState) -> str {
+    if s.phase is .Settled(.Failed(message)) { message.clone() } else { "" }
+}
+
+test "the client runs over any transport and settles each kind of failure without its details" {
+    let route = Route { api: .Chat, base_url: "https://example.test/v1" }
+    let a = agent.Agent { id: "a", config: route.config("fixture") }
+    provide { agent.Store.Memory, agent.Memory.None, agent.Tools.None, agent.Authorizer.AllowAll, agent.Defaults,
+              std.sys.Host, std.tasks.PoolTasks, HttpClient.Fixture("secret") } {
+        provide { Client(route.clone(), .Some("secret")) } {
+            let s = a.drive(a.submit("c", "1", .Null, .None)?)?
+            assert s.output()?.as_u64() == .Some(7)
+            assert s.usage.input_tokens == 2 && s.usage.output_tokens == 1
+        }
+        provide { Client(route.clone(), .Some("wrong")) } {
+            let s = a.drive(a.submit("c", "2", .Null, .None)?)?
+            assert failure(s) == r#"{"Provider":{"0":"model request failed"}}"#
+        }
+        provide { Client(route.clone(), .Some("")) } {
+            let s = a.drive(a.submit("c", "3", .Null, .None)?)?
+            assert failure(s) == r#"{"Provider":{"0":"model adapter is misconfigured"}}"#
+        }
+        provide { Client(Route { api: .Responses, ..route.clone() }, .Some("secret")) } {
+            let s = a.drive(a.submit("c", "4", .Null, .None)?)?
+            assert failure(s) == r#"{"Provider":{"0":"model adapter is misconfigured"}}"#
+        }
+    }
+}
