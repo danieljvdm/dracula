@@ -3,8 +3,8 @@ namespace examples.chat
 pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad } {
     provide { std.sys.Host, std.tasks.PoolTasks, agent_native.HttpDriver, agent.Tools.None, agent.Progress.Quiet } {
         let args = std.os.args()
-        if args.len() != 3 {
-            std.sys.Stdio.write_out("chat [chat|responses|llama] MODEL PROMPT\n")?
+        if args.len() < 3 {
+            std.sys.Stdio.write_out("chat [chat|responses|llama] MODEL PROMPT...\n")?
             return
         }
         let api = match args[0] {
@@ -23,8 +23,10 @@ pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad } {
         }
         provide { agent_native.OpenAi(move route, move key) } {
             let c = agent.Conversation.new("chat")
-            let answer = a.run_typed<str, str>(mut c, args[2])?
-            std.sys.Stdio.write_out("$answer\n")?
+            for i in 2..args.len() {
+                let answer = a.run_typed<str, str>(mut c, args[i])?
+                std.sys.Stdio.write_out("$answer\n")?
+            }
         }
     }
 }

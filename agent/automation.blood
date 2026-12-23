@@ -133,7 +133,7 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
     let ready: Vec<Automation> = []
     let active: Set<str> = []
     let busy: Set<str> = []
-    for row in Store.scan("runs", .None)? {
+    for row in Store.pending("runs")? {
         let s = restore(row)?
         if !s.is_terminal() || s.has_uncertainty() { let _ = busy.insert(s.conversation_id.clone()) }
         if !s.is_terminal() { let _ = active.insert(s.id.clone()) }
@@ -151,6 +151,7 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
     }
     let report = FiringReport {}
     let writes: Vec<Write> = []
+    if ready.is_empty() { return report }
     let sequence = Store.scan("occurrences", .None)?.len()
     for i in 0..std.num.min(ready.len(), options.max_per_fire) {
         let item = ready[i].clone()
