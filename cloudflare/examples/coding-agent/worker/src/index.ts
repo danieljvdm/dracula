@@ -57,6 +57,102 @@ function isAllowedPublicGitHubUrl(url: string): boolean {
   );
 }
 
+/** Resolve default_branch + ref SHAs via Git smart HTTP (no GitHub REST API rate limit). */
+async function fetchGitRefs(
+  owner: string,
+  repo: string,
+  signal?: AbortSignal,
+): Promise<{ defaultBranch: string; headSha: string; refs: Map<string, string> }> {
+  const resp = await fetch(`https://github.com/${owner}/${repo}.git/info/refs?service=git-upload-pack`, {
+    headers: { "user-agent": "git/2.45.0" },
+    signal,
+  });
+  if (!resp.ok) throw new Error(`Git info/refs HTTP ${resp.status}`);
+  const text = await resp.text();
+  const refs = new Map<string, string>();
+  let defaultBranch = "main";
+  let headSha = "";
+  const symMatch = text.match(/symref=HEAD:refs\/heads\/([^\s\0]+)/);
+  if (symMatch) defaultBranch = symMatch[1];
+  for (const line of text.split("\n")) {
+    const m = line.match(/^[0-9a-f]{4}([0-9a-f]{40}) ([^\s\0]+)/);
+    if (!m) continue;
+    const [, sha, refName] = m;
+    if (refName === "HEAD" && !headSha) headSha = sha;
+    refs.set(refName, sha);
+    if (refName.startsWith("refs/heads/")) refs.set(refName.slice("refs/heads/".length), sha);
+    if (refName.startsWith("refs/tags/")) refs.set(refName.slice("refs/tags/".length), sha);
+  }
+  return { defaultBranch, headSha: headSha || refs.get(defaultBranch) || defaultBranch, refs };
+}
+
+/** Parse a gzipped GitHub codeload tarball into a Git-trees-compatible file manifest (no API rate limit). */
+async function fetchCodeloadTree(
+  owner: string,
+  repo: string,
+  gitRef: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const info = await fetchGitRefs(owner, repo, signal);
+  const resolvedSha = info.refs.get(gitRef) ?? (gitRef === "HEAD" ? info.headSha : gitRef);
+  const resp = await fetch(
+    `https://codeload.github.com/${owner}/${repo}/tar.gz/${encodeURIComponent(resolvedSha)}`,
+    { headers: { "user-agent": "dracula-coding-agent/0.1" }, signal },
+  );
+  if (!resp.ok || !resp.body) throw new Error(`GitHub archive HTTP ${resp.status}`);
+
+  const ds = new DecompressionStream("gzip");
+  const decompressed = await new Response(resp.body.pipeThrough(ds)).arrayBuffer();
+  const bytes = new Uint8Array(decompressed);
+  const dec = new TextDecoder();
+  const tree: Array<{ path: string; type: string; size: number }> = [];
+  let paxPath: string | null = null;
+  let offset = 0;
+
+  while (offset + 512 <= bytes.length) {
+    const header = bytes.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const readStr = (start: number, len: number) => {
+      let end = start;
+      while (end < start + len && header[end] !== 0) end += 1;
+      return dec.decode(header.subarray(start, end));
+    };
+    const name = readStr(0, 100);
+    const sizeOct = readStr(124, 12).trim();
+    const size = sizeOct ? Number.parseInt(sizeOct, 8) || 0 : 0;
+    const typeFlag = header[156];
+    const prefix = readStr(345, 155);
+    const fullPath = paxPath ?? (prefix ? `${prefix}/${name}` : name);
+    paxPath = null;
+
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+
+    if (typeFlag === 120 /* 'x' PAX extended header */ && dataEnd <= bytes.length) {
+      const pax = dec.decode(bytes.subarray(dataStart, dataEnd));
+      const pm = pax.match(/\d+ path=([^\n]+)\n/);
+      if (pm) paxPath = pm[1];
+    } else if (typeFlag === 48 /* '0' */ || typeFlag === 0) {
+      const slash = fullPath.indexOf("/");
+      const rel = slash >= 0 ? fullPath.slice(slash + 1) : fullPath;
+      if (rel && !rel.endsWith("/")) {
+        tree.push({ path: rel, type: "blob", size });
+      }
+    }
+    offset = dataStart + Math.ceil(size / 512) * 512;
+  }
+
+  return JSON.stringify({ sha: resolvedSha, tree });
+}
+
 export class CodingAgentDO extends DurableObject<CodingAgentEnv> {
   #offset = 0;
   #driving: Promise<void> | null = null;
@@ -150,6 +246,26 @@ export class CodingAgentDO extends DurableObject<CodingAgentEnv> {
         }
         if (!isAllowedPublicGitHubUrl(req.url)) {
           throw new Error(`Blocked non-GitHub URL: ${req.url}`);
+        }
+        if (!this.env.GITHUB_TOKEN) {
+          // Avoid shared-IP api.github.com 60 req/hr rate limits by resolving public repos
+          // directly via Git smart HTTP + codeload.github.com tarballs.
+          const repoMatch = req.url.match(/^https:\/\/api\.github\.com\/repos\/([^/]+)\/([^/?]+)$/);
+          if (repoMatch) {
+            const info = await fetchGitRefs(repoMatch[1], repoMatch[2], signal);
+            return JSON.stringify({ default_branch: info.defaultBranch, description: "" });
+          }
+          const treeMatch = req.url.match(
+            /^https:\/\/api\.github\.com\/repos\/([^/]+)\/([^/]+)\/git\/trees\/([^?]+)\?recursive=1$/,
+          );
+          if (treeMatch) {
+            return await fetchCodeloadTree(
+              treeMatch[1],
+              treeMatch[2],
+              decodeURIComponent(treeMatch[3]),
+              signal,
+            );
+          }
         }
         const headers: Record<string, string> = {
           "user-agent": "dracula-coding-agent/0.1",
