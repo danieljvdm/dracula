@@ -1,14 +1,14 @@
 namespace agent
 
 priv fn authorized(ctx: ToolContext) -> bool needs { Tools, std.tasks.Tasks } {
-    let allowed: Option<bool> = try timed(ctx.timeout_ms) {
+    let allowed: Option<bool> = try timed(ctx.timeout_ms, Tools.is_local()) {
         Result.Ok(Tools.authorize(ctx))
     }
     allowed ?? false
 }
 
 priv fn execute_tool(ctx: ToolContext) -> ToolOutput needs { Tools, std.tasks.Tasks } fails { Error } {
-    timed(ctx.timeout_ms) {
+    timed(ctx.timeout_ms, Tools.is_local()) {
         try Tools.execute(ctx)
     } catch {
         std.tasks.Timeout { .. } => fail .Tool("tool timeout")
@@ -17,7 +17,7 @@ priv fn execute_tool(ctx: ToolContext) -> ToolOutput needs { Tools, std.tasks.Ta
 }
 
 priv fn cleanup_tool(ctx: ToolContext, timeout: u64) needs { Tools, std.tasks.Tasks } fails { Error } {
-    timed(timeout) {
+    timed(timeout, Tools.is_local()) {
         try Tools.cleanup(ctx)
     } catch {
         std.tasks.Timeout { .. } => fail .Tool("cleanup timeout")
@@ -28,31 +28,55 @@ priv fn cleanup_tool(ctx: ToolContext, timeout: u64) needs { Tools, std.tasks.Ta
 priv fn outcome(ctx: ToolContext, cleanup_ms: u64) -> OperationStatus needs { Tools, std.tasks.Tasks } {
     let result = try execute_tool(ctx)
     if (try cleanup_tool(ctx, cleanup_ms)).is_err() { return .Unknown("cleanup failed") }
-    let .Ok(output) = result else { return .Unknown("execution failed") }
+    let .Ok(output) = move result else { return .Unknown("execution failed") }
     let cap = ctx.max_output_bytes
     let is_error = output is .Failed(_)
-    match output {
+    match move output {
         .Wait(wait) => {
             if json_size(wait) > cap { return .Unknown("wait too large") }
-            .Waiting(wait.clone())
+            .Waiting(wait)
         }
         .Complete(value) | .Failed(value) => {
             if !bounded(value) || json_size(value) > cap { return .Unknown("tool output exceeds limit") }
-            .Complete(.{ call_id: ctx.call.id.clone(), value: value.clone(), is_error })
+            .Complete(.{ call_id: ctx.call.id.clone(), value, is_error })
         }
     }
 }
 
 priv fn finish_batch(mut s: RunState) fails { Error } {
     let results: Vec<ToolResult> = Vec.with_capacity(s.operations.len())
+    if s.pending_response.is_none() { fail .Storage("missing tool turn") }
     for op in s.operations {
-        let .Complete(result) = op.status else { fail .Storage("incomplete operation") }
-        results.push(result.clone())
+        if !(op.status is .Complete(_)) { fail .Storage("incomplete operation") }
+    }
+    let batch = std.mem.take(mut s.operations)
+    for op in move batch {
+        let Operation { status, .. } = move op
+        let .Complete(result) = move status else { fail .Storage("incomplete operation") }
+        results.push(result)
     }
     let .Some(r) = std.mem.replace(mut s.pending_response, .None) else { fail .Storage("missing tool turn") }
     s.history.push(.Exchange { response: r, results })
-    s.operations.clear()
     s.phase = .Ready
+}
+
+// The authorization and execution borrows live on opposite sides of the
+// mutable intent checkpoint. No request data is copied into a worker job.
+priv fn tool_context(s: RunState, i: u64, timeout: u64) -> ToolContext from { s } {
+    let op: view Operation = s.operations[i]
+    .{ run_id: s.id, call: op.call, idempotency_key: op.idempotency_key, version: op.spec.version,
+       max_output_bytes: s.binding.limits.max_tool_output_bytes, timeout_ms: timeout }
+}
+
+priv fn dispatch_jobs(s: RunState, indices: Vec<u64>, timeout: u64)
+    -> Vec<OperationStatus> needs { Tools, std.tasks.Tasks } {
+    let cleanup_ms = s.binding.limits.cleanup_timeout_ms
+    if indices.len() == 1 {
+        return [outcome(tool_context(s, indices[0], timeout), cleanup_ms)]
+    }
+    let jobs: Vec<ToolContext> = Vec.with_capacity(indices.len())
+    for i in indices { jobs.push(tool_context(s, i, timeout)) }
+    std.tasks.par_map<ToolContext, OperationStatus>(jobs) { ctx => outcome(ctx, cleanup_ms) }
 }
 
 /// Commit the intents for a bounded window before starting any external work.
@@ -88,48 +112,47 @@ priv fn tool_batch(mut s: RunState, journal: Journal) needs { Runtime, Store } f
         admit_child(mut s, indices[0], worker)?
         return
     }
-    let (amount, timeout) = reserve(mut s)
+    let charge = reserve(mut s)
+    let timeout = charge.timeout
     let started = std.sys.Clock.now()
-    let jobs: Vec<ToolContext> = Vec.with_capacity(indices.len())
     for i in indices {
-        let op = s.operations[i]
-        let ctx = ToolContext {
-            run_id: s.id.clone(), call: op.call.clone(), idempotency_key: op.idempotency_key.clone(), version: op.spec.version.clone(),
-            max_output_bytes: l.max_tool_output_bytes, timeout_ms: timeout
-        }
-        if !authorized(ctx) {
-            refund(mut s, amount, started)
+        if !authorized(tool_context(s, i, timeout)) {
+            refund(mut s, move charge, started)
             fail .Unauthorized
         }
-        jobs.push(ctx)
     }
     if expired(s) {
-        refund(mut s, amount, started)
+        refund(mut s, move charge, started)
         fail .Stopped(.Expired)
     }
     let elapsed = std.u64.saturating_sub(std.sys.Clock.now(), started) / 1_000_000
     if elapsed >= timeout {
-        refund(mut s, amount, started)
+        refund(mut s, move charge, started)
         fail .Tool("authorization deadline elapsed")
     }
-    for ctx in mut jobs { ctx.timeout_ms = timeout - elapsed }
     for i in indices { s.operations[i].status = .Dispatched }
-    s.usage.tool_calls += jobs.len()
-    checkpoint(mut s, journal)?
-    Progress.emit(s.id, .ToolsStarted(jobs.len()))
-    let statuses = std.tasks.par_map<ToolContext, OperationStatus>(jobs) { ctx => outcome(ctx, l.cleanup_timeout_ms) }
-    refund(mut s, amount, started)
+    s.usage.tool_calls += indices.len()
+    let intent = commit_intent(mut s, journal, move charge)?
+    Progress.emit(s.id, .ToolsStarted(indices.len()))
+    let statuses = dispatch_jobs(s, indices, timeout - elapsed)
+    record_jobs(mut s, move intent, started, indices, move statuses)
+}
+
+priv fn record_jobs(mut s: RunState, move intent: DispatchedIntent, started: u64,
+    indices: Vec<u64>, move statuses: Vec<OperationStatus>) needs { std.sys.Clock } {
+    let DispatchedIntent { charge } = move intent
+    refund(mut s, move charge, started)
     for j in 0..indices.len() {
         let i = indices[j]
         let op = s.operations[i]
         if statuses[j] is .Unknown(message) && op.spec.retry is .ReadOnly {
-            let limit = std.u64.saturating_sub(l.max_tool_output_bytes, 2) / 6
+            let limit = std.u64.saturating_sub(s.binding.limits.max_tool_output_bytes, 2) / 6
             let end = message.floor_char_boundary(std.num.min(limit, message.len()))
             s.operations[i].status = .Complete(.{
                 call_id: op.call.id.clone(), value: .Str(message[0..end].clone()), is_error: true
             })
         } else {
-            s.operations[i].status = statuses[j].clone()
+            s.operations[i].status = std.mem.replace(mut statuses[j], .Pending)
         }
     }
 }

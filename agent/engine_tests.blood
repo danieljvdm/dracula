@@ -5,20 +5,20 @@ priv struct Add { a: i64, b: i64 }
 
 priv layer Tools.Demo: Tools {
     fn validate(call: ToolCall) fails { Error } {
-        if call.name == "add" { let _ = decode<Add>(call.arguments)? }
+        if call.name == "add" { let _ = decode_args<Add>(call.arguments)? }
     }
     fn authorize(ctx: ToolContext) -> bool { ctx.call.name != "forbidden" }
     fn execute(ctx: ToolContext) -> ToolOutput fails { Error } {
         match ctx.call.name {
             "add" => {
-                let args = decode<Add>(ctx.call.arguments)?
+                let args = decode_args<Add>(ctx.call.arguments)?
                 .Complete(json(std.i64.saturating_add(args.a, args.b))?)
             }
             "ask" => .Wait(.Input("Which one?"))
             "later" => .Wait(.Until(100))
             "error" => .Failed(.Str("bad request"))
             "lost" => fail .Tool("lost reply")
-            _ => .Complete(.Str(ctx.idempotency_key.clone()))
+            _ => .Complete(.Str(ctx.idempotency_key.to_owned()))
         }
     }
     fn cleanup(_ctx: ToolContext) {}
@@ -26,13 +26,13 @@ priv layer Tools.Demo: Tools {
 
 priv fn answer(text: str) -> ModelResponse { .{ reply: .Final(.Str(text.clone())) } }
 
-priv fn call(id: str, name: str) -> ToolCall { .{ id: id.clone(), name: name.clone(), arguments: .Null } }
+priv fn call(id: str, name: str) -> ToolCall { .{ id: id.clone(), name: name.clone(), arguments: Arguments.null() } }
 
 priv fn batch(move calls: Vec<ToolCall>) -> ModelResponse { .{ reply: .Tools(calls) } }
 
 test "calculator and conversation" {
     let a = Agent { id: "calculator-v1", tools: [.{ name: "add", version: "1" }] }
-    let add = ToolCall { id: "call-1", name: "add", arguments: json(Add { a: 2, b: 3 })? }
+    let add = ToolCall { id: "call-1", name: "add", arguments: arguments(Add { a: 2, b: 3 })? }
     let turns: Vec<ModelResponse> = [batch([add]), answer("2 + 3 = 5")]
     provide { Model.Scripted(move turns), Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
         let c = Conversation.new("c")
@@ -439,5 +439,70 @@ test "conversation keeps its binding and only publishes history once" {
         let _ = a.resume(mut c)?
         let _ = a.resume(mut c)?
         assert c.history.len() == 3
+    }
+}
+
+priv layer Model.SummaryFailure: Model {
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { Error } {
+        assert !q.allow_tool_calls && q.binding.output_schema.get_view("type") is .Some(.Str("string"))
+        assert q.history[q.history.len() - 1] is .Input(.Str(prompt)) && prompt.starts_with("Summarize")
+        fail .Provider("summary failed")
+    }
+    fn cleanup(_id: str) {}
+}
+
+test "summary failure restores the original binding for durable recovery" {
+    let a = Agent { id: "compact", context_window: .Some(ContextWindow.new(1024)) }
+    provide { Store.Memory, std.sys.Host, std.tasks.PoolTasks, Tools.None, Progress.Quiet } {
+        provide { Model.Scripted([answer("first")]) } {
+            let first = a.submit("chat", "one", .Str(std.text.repeat("x", 2600)), .None)?
+            let _ = a.drive(first)?
+        }
+        provide { Model.SummaryFailure } {
+            let id = a.submit("chat", "two", .Str("next"), .None)?
+            let s = a.drive(id)?
+            assert s.phase is .Settled(.Failed(_))
+            assert s.binding == a && status(id)?.binding == a && a.drive(id)? == s
+        }
+    }
+}
+
+test "invalid typed arguments in a later call prevent dispatch and preserve response evidence" {
+    let a = Agent { id: "bad-batch", tools: [spec("add")] }
+    let calls: Vec<ToolCall> = [
+        .{ id: "a", name: "add", arguments: Arguments.parse(r#"{"a":2,"b":3}"#)? },
+        .{ id: "b", name: "add", arguments: Arguments.parse(r#"{"a":2,"b":false}"#)? }
+    ]
+    let response = batch(move calls)
+    provide { Store.Memory, std.sys.Host, std.tasks.PoolTasks, Progress.Quiet, Model.Scripted([response.clone()]), Tools.Demo } {
+        let id = a.submit("chat", "typed", .Null, .None)?
+        let s = a.drive(id)?
+        assert s.phase is .Settled(.Failed(_)) && s.usage.tool_calls == 0 && s.operations.is_empty()
+        assert status(id)?.pending_response == .Some(response)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_job_borrow(s: RunState) {
+    let ctx = tool_context(s, 0, 1000)
+    assert ctx.call.arguments.size() > 1000
+    assert ctx.run_id == s.id && ctx.idempotency_key == s.operations[0].idempotency_key
+}
+
+test "pending approval resumes with the original large argument and borrowed context" {
+    let gate = ToolSpec { requires_approval: true, ..spec("write") }
+    let a = Agent { id: "long", tools: [gate] }
+    let arg = Arguments.parse(std.json.encode(std.text.repeat("abc", 1024)))?
+    let turn = batch([.{ id: "write", name: "write", arguments: arg.clone() }])
+    provide { Store.Memory, Model.Scripted([turn, answer("ok")]), Tools.Demo,
+              std.sys.Host, std.tasks.PoolTasks, Progress.Quiet } {
+        let id = a.submit("one", "key", .Null, .None)?
+        let waiting = a.drive(id)?
+        assert waiting.operations[0].status is .Approval
+        check_job_borrow(waiting)
+        resolve(id, "write", .Approve(true))?
+        let done = a.drive(id)?
+        assert done.usage.tool_calls == 1
+        assert done.history[1] is .Exchange { response, .. } && response.reply is .Tools(calls) && calls[0].arguments == arg
     }
 }

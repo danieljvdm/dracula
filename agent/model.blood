@@ -6,9 +6,13 @@ priv fn entry_at(s: RunState, index: u64) -> view HistoryEntry from { s } {
     else { s.history[index - s.prior_context.len()] }
 }
 
+// Only indices survive the intent checkpoint. Borrow history after the
+// checkpoint has restored the immutable prior context.
+priv struct Selection { indices: Vec<u64>, bytes: u64 }
+
 /// Select complete exchanges. Optional history is a contiguous suffix after pinning
 /// the current input, steering instructions and last exchange.
-pub fn RunState.context(s: RunState) -> Vec<HistoryEntry> fails { Error } {
+priv fn select_context(s: RunState, mut sizes: Vec<u64>) -> Selection needs { std.mem.Arena } fails { Error } {
     let size = s.prior_context.len()
     let total = size + s.history.len()
     let last = std.u64.MAX
@@ -23,30 +27,44 @@ pub fn RunState.context(s: RunState) -> Vec<HistoryEntry> fails { Error } {
             floor = std.u64.saturating_sub(i, kept)
         }
     }
-    let keep: Vec<bool> = Vec.with_capacity(total)
+    if sizes.is_empty() { sizes.reserve(total + 4) }
+    for i in sizes.len()..total { sizes.push(json_size(entry_at(s, i))) }
+    let keep = std.slice.new<bool>(total, false)
+    let count: u64 = 0
     let room = s.binding.limits.max_context_bytes - 1
     for i in 0..total {
         let pin = i == anchor || i == size || i == last || (i > size && entry_at(s, i) is .Steering(_))
         if pin {
-            let cost = json_size(entry_at(s, i)) + 1
+            let cost = sizes[i] + 1
             if cost > room { fail .Input("required history exceeds context limit") }
             room -= cost
+            keep[i] = true
+            count += 1
         }
-        keep.push(pin)
     }
     let at = total
     while at > 0 {
         at -= 1
         if at < floor { break }
         if keep[at] || entry_at(s, at) is .Compaction { .. } { continue }
-        let cost = json_size(entry_at(s, at)) + 1
+        let cost = sizes[at] + 1
         if cost > room { break }
         room -= cost
         keep[at] = true
+        count += 1
     }
-    let out: Vec<HistoryEntry> = Vec.with_capacity(total)
-    if anchor < total { out.push(entry_at(s, anchor).to_owned()) }
-    for i in 0..total { if keep[i] && i != anchor { out.push(entry_at(s, i).to_owned()) } }
+    let indices: Vec<u64> = Vec.with_capacity(count)
+    if anchor < total { indices.push(anchor) }
+    for i in 0..total { if keep[i] && i != anchor { indices.push(i) } }
+    let bytes = if count == 0 { 2u64 } else { s.binding.limits.max_context_bytes - room }
+    .{ indices, bytes }
+}
+
+pub fn RunState.context(s: RunState) -> Vec<HistoryEntry> fails { Error } {
+    let sizes: Vec<u64> = []
+    let selection = provide { std.mem.Arena } { select_context(s, mut sizes)? }
+    let out: Vec<HistoryEntry> = Vec.with_capacity(selection.indices.len())
+    for i in selection.indices { out.push(entry_at(s, i).to_owned()) }
     out
 }
 
@@ -102,7 +120,7 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
         if !valid_id(call.id) || !ids.insert(call.id.clone()) { fail .ModelOutput("invalid or repeated call ID") }
         let found = for spec in s.binding.tools {
             if spec.name != call.name { continue }
-            if !bounded(call.arguments) || !matches_schema(call.arguments, spec.input_schema) {
+            if !matches_arguments(call.arguments.raw(), spec.input_schema) {
                 fail .ModelOutput("bad tool arguments")
             }
             if worker_for(s.binding, call.name).is_none() && (try Tools.validate(call)).is_err() { fail .ModelOutput("tool rejected arguments") }
@@ -119,7 +137,7 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
 }
 
 priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, std.tasks.Tasks } fails { Error } {
-    timed(request.timeout_ms) {
+    timed(request.timeout_ms, Model.is_local()) {
         try Model.stream(request)
     } catch {
         std.tasks.Timeout { .. } => fail .Provider("model timeout")
@@ -128,7 +146,7 @@ priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, std.tasks
 }
 
 priv fn cleanup_model(id: str, timeout: u64) needs { Model, std.tasks.Tasks } fails { Error } {
-    timed(timeout) {
+    timed(timeout, Model.is_local()) {
         try Model.cleanup(id)
     } catch {
         std.tasks.Timeout { .. } => fail .Provider("cleanup timeout")
@@ -136,51 +154,78 @@ priv fn cleanup_model(id: str, timeout: u64) needs { Model, std.tasks.Tasks } fa
     }
 }
 
-priv fn model_turn(mut s: RunState, journal: Journal) needs { Runtime, Store } fails { Error } {
+priv fn request_events(s: RunState, selection: Selection, plan: TurnPlan, binding: Agent,
+    move derived: Vec<std.json.Value>, timeout: u64)
+    -> Vec<ModelEvent> needs { Model, std.tasks.Tasks } fails { Error } {
+    let prompt = HistoryEntry.Input(.Str(plan.prompt.clone()))
+    let history: Vec<view HistoryEntry> = Vec.with_capacity(selection.indices.len() + 1)
+    for i in selection.indices { history.push(entry_at(s, i)) }
+    if plan.compact { let p: view HistoryEntry = prompt; history.push(p) }
+    let request = ModelRequest {
+        run_id: s.id, binding, history, turn: s.usage.model_calls - s.child_usage.model_calls,
+        remaining_tokens: plan.tokens, allow_tool_calls: !plan.compact,
+        derived_context: derived, timeout_ms: timeout
+    }
+    fetch(request)?
+}
+
+priv fn model_turn(mut s: RunState, journal: Journal, mut sizes: Vec<u64>) needs { Runtime, Store } fails { Error } {
     if exhausted(s, true, 0) is .Some(reason) { fail .Stopped(reason) }
-    for item in s.queued { s.history.push(.Steering(item.clone())) }
-    s.queued.clear()
-    let history = s.context()?
-    let derived = recall(s, history)?
-    let plan = plan_turn(s, history, derived)?
+    let queued = std.mem.take(mut s.queued)
+    for item in move queued { s.history.push(.Steering(item)) }
+    let selection = provide { std.mem.Arena } { select_context(s, mut sizes)? }
+    let derived = recall(s, selection.bytes)?
+    let plan = plan_turn(s, selection, sizes, derived)?
     if plan.compact {
-        history.push(.Input(.Str(plan.prompt.clone())))
-        if json_size(history) + json_size(derived) > s.binding.limits.max_context_bytes {
+        let prompt = HistoryEntry.Input(.Str(plan.prompt.clone()))
+        if selection.bytes + 1 + json_size(prompt) + json_size(derived) > s.binding.limits.max_context_bytes {
             fail .Input("summary prompt exceeds context limit")
         }
     }
-    let (amount, timeout) = reserve(mut s)
+    let charge = reserve(mut s)
+    let timeout = charge.timeout
     s.usage.model_calls += 1
     s.phase = .ModelInFlight
-    checkpoint(mut s, journal)?
-    let binding = s.binding.clone()
-    if plan.compact {
-        binding.output_schema = std.json.Value.parse(r#"{"type":"string"}"#) ?? .Bool(true)
-    }
-    let request = ModelRequest {
-        run_id: s.id.clone(), binding, history, turn: s.usage.model_calls - s.child_usage.model_calls,
-        remaining_tokens: plan.tokens, allow_tool_calls: !plan.compact,
-        derived_context: derived,
-        timeout_ms: timeout
-    }
+    let intent = commit_intent(mut s, journal, move charge)?
     Progress.emit(s.id, .ModelStarted)
     let started = std.sys.Clock.now()
-    let response = try { collect(mut s, fetch(request)?)? }
+    // Override only the output schema for summary requests. Restore it on
+    // success and error before collecting events or checkpointing again.
+    let events = if plan.compact {
+        let schema = std.json.Value.parse(r#"{"type":"string"}"#) ?? .Bool(true)
+        let original = std.mem.replace(mut s.binding.output_schema, move schema)
+        let result = try request_events(s, selection, plan, s.binding, move derived, timeout)
+        s.binding.output_schema = original
+        result
+    } else {
+        try request_events(s, selection, plan, s.binding, move derived, timeout)
+    }
+    let response: Result<ModelResponse, Error> = match move events {
+        .Ok(items) => try collect(mut s, move items)
+        .Err(e) => Result.Err(e)
+    }
     let cleanup = try cleanup_model(s.id, s.binding.limits.cleanup_timeout_ms)
-    refund(mut s, amount, started)
-    if !plan.compact && response is .Ok(r) {
+    record_model(mut s, move intent, started, plan, move response, move cleanup)?
+}
+
+priv fn record_model(mut s: RunState, move intent: DispatchedIntent, started: u64, plan: TurnPlan,
+    move response: Result<ModelResponse, Error>, move cleanup: Result<(), Error>)
+    needs { Tools, Progress, std.sys.Clock } fails { Error } {
+    let DispatchedIntent { charge } = move intent
+    refund(mut s, move charge, started)
+    let late = expired(s)
+    let max_tokens = s.binding.limits.max_tokens
+    let over = s.usage.input_tokens > max_tokens || s.usage.output_tokens > max_tokens - s.usage.input_tokens
+    if !plan.compact && (late || cleanup.is_err() || over) && response is .Ok(r) {
         s.pending_response = .Some(r.clone())
     }
-    if expired(s) { fail .Stopped(.Expired) }
+    if late { fail .Stopped(.Expired) }
     if cleanup is .Err(e) { fail e }
     let r = match move response {
         .Ok(value) => value
         .Err(e) => fail e
     }
-    let max_tokens = s.binding.limits.max_tokens
-    if s.usage.input_tokens > max_tokens || s.usage.output_tokens > max_tokens - s.usage.input_tokens {
-        fail .Stopped(.Tokens)
-    }
+    if over { fail .Stopped(.Tokens) }
     if plan.compact {
         record_summary(mut s, r, plan)?
         Progress.emit(s.id, .Compacted)
@@ -189,6 +234,7 @@ priv fn model_turn(mut s: RunState, journal: Journal) needs { Runtime, Store } f
     match r.reply {
         .Final(value) => {
             if !bounded(value) || !matches_schema(value, s.binding.output_schema) {
+                s.pending_response = .Some(r)
                 fail .ModelOutput("invalid final answer")
             }
             s.pending_response = .None
@@ -196,8 +242,12 @@ priv fn model_turn(mut s: RunState, journal: Journal) needs { Runtime, Store } f
             s.history.push(.Exchange { response: r, results: [] })
         }
         .Tools(calls) => {
-            let ops = prepare(s, calls)?
-            s.operations = ops
+            let prepared = try prepare(s, calls)
+            s.pending_response = .Some(r)
+            s.operations = match move prepared {
+                .Ok(ops) => ops
+                .Err(e) => fail e
+            }
             s.phase = .Tools
         }
     }

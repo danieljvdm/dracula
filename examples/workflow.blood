@@ -1,7 +1,7 @@
 namespace examples.workflow
 
 priv fn request(name: str) -> agent.ModelResponse {
-    .{ reply: .Tools([.{ id: name.clone(), name: name.clone(), arguments: .Null }]) }
+    .{ reply: .Tools([.{ id: name.clone(), name: name.clone(), arguments: agent.Arguments.null() }]) }
 }
 
 priv layer Workflow: agent.Tools needs { std.sys.Clock, std.sys.Stdio } {

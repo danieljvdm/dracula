@@ -1,0 +1,103 @@
+namespace agent
+
+/// One owned, validated JSON value. Preserve internal spelling and member order.
+/// Use a private field so only the checked constructors can feed the raw writer.
+@derive(Eq)
+pub struct Arguments { priv text: str }
+
+// Keep the engine's 64-container limit, including when reading nested checkpoints.
+priv const ARGUMENT_BASE: u64 = std.json.MAX_DEPTH - 64
+
+impl std.Json for Arguments {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, x.text)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Arguments fails { std.json.Bad } {
+        .{ text: std.json.raw_value_at(bytes, mut at, ARGUMENT_BASE)? }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Arguments fails { std.json.Bad } {
+        .{ text: std.json.raw_value_at(bytes, mut at, std.num.max(depth, ARGUMENT_BASE))? }
+    }
+    fn absent() -> Arguments fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "tool arguments", found: .Missing }
+    }
+}
+
+/// Take ownership of assembled provider arguments without copying their contents.
+pub fn Arguments.parse(move text: str) -> Arguments needs {} fails { Error } {
+    let start = std.json.skip_ws(text, 0)
+    let end = start
+    std.json.skip_value_at(text, mut end, ARGUMENT_BASE) catch {
+        std.json.Bad { .. } => fail .Input("invalid tool arguments")
+    }
+    if std.json.skip_ws(text, end) != text.len() { fail .Input("trailing tool arguments") }
+    if start != 0 || end != text.len() { return .{ text: text[start..end].clone() } }
+    .{ text }
+}
+
+pub fn Arguments.null() -> Arguments { .{ text: "null" } }
+
+pub fn arguments<T: std.Json>(value: T) -> Arguments needs {} fails { Error } {
+    Arguments.parse(std.json.encode(value))?
+}
+
+pub fn Arguments.raw(x: Arguments) -> view str from { x } { x.text }
+pub fn Arguments.size(x: Arguments) -> u64 { x.text.len() }
+pub fn Arguments.is_object(x: Arguments) -> bool { x.text.byte(0) == '{' }
+
+pub fn decode_args<T: std.Json>(x: Arguments) -> T needs {} fails { Error } {
+    std.json.decode_bytes<T>(x.text) catch { std.json.Bad { .. } => fail .Input("unexpected tool arguments") }
+}
+
+/// Materialize a dynamic value only at boundaries that actually require one.
+pub fn Arguments.value(x: Arguments) -> std.json.Value fails { Error } {
+    decode_args<std.json.Value>(x)?
+}
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Coordinates { x: u64, y: u64 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn parse_coordinates(move raw: str) -> Coordinates fails { Error } {
+    let args = Arguments.parse(move raw)?
+    assert args.size() == json_size(args)
+    decode_args<Coordinates>(args)?
+}
+
+test "typed arguments consume the original bytes and preserve checkpoint shape" {
+    let point = parse_coordinates(r#"{"x":123456789,"y":987654321}"#)?
+    assert point.x == 123456789 && point.y == 987654321
+    let encoded = r#"{"id":"t","name":"sample","arguments":{"x": 8, "\u0079": 2}}"#
+    let call = std.json.decode<ToolCall>(encoded)?
+    assert std.json.encode(call) == encoded
+    assert call.arguments.raw() == r#"{"x": 8, "\u0079": 2}"#
+    assert decode_args<Coordinates>(call.arguments)?.y == 2
+    assert std.json.encode(Arguments.null()) == "null"
+    assert std.json.encode(Arguments.parse(" \n false \t")?) == "false"
+    assert Arguments.parse("  null ")? == Arguments.null()
+    let dup = Arguments.parse(r#"{"x":1,"\u0078":2,"y":0}"#)?
+    assert (try decode_args<Coordinates>(dup)).is_err()
+}
+
+test "tool arguments reject truncated, injected, invalid UTF-8 and over-deep values" {
+    assert (try Arguments.parse("")).is_err()
+    assert (try Arguments.parse(" ")).is_err()
+    assert (try Arguments.parse("00")).is_err()
+    assert (try Arguments.parse("null{}")).is_err()
+    assert (try Arguments.parse("1,2")).is_err()
+    assert (try Arguments.parse("1]")).is_err()
+    assert (try Arguments.parse("[0,]")).is_err()
+    assert (try Arguments.parse(r#"{"n":"\ud80x"}"#)).is_err()
+    // Blood's standard JSON decoder replaces a lone surrogate with U+FFFD.
+    assert decode_args<str>(Arguments.parse(r#""\ud800""#)?)? == "�"
+    assert (try Arguments.parse(r#"{},"more":false"#)).is_err()
+    let invalid: [u8; 3] = [34u8, 255u8, 34u8]
+    assert (try std.json.decode_bytes<Arguments>(invalid)).is_err()
+    let nested = "null"
+    for _ in 0..64 { nested = "[$nested]" }
+    let valid = Arguments.parse(nested.clone())?
+    assert std.json.decode<Arguments>(nested)? == valid
+    assert (try Arguments.parse("[$nested]")).is_err()
+    assert (try std.json.decode<Arguments>("[$nested]")).is_err()
+}

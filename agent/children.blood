@@ -50,9 +50,7 @@ priv fn replace_usage(mut u: Usage, old: Usage, next: Usage) {
 priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { std.sys.Random, Tools, std.tasks.Tasks } fails { Error } {
     let op = root.operations[index].clone()
     let limit = root.binding.limits.clone()
-    let ctx = ToolContext { run_id: root.id.clone(), call: op.call.clone(), idempotency_key: op.idempotency_key.clone(), version: op.spec.version.clone(),
-        max_output_bytes: limit.max_tool_output_bytes, timeout_ms: limit.operation_timeout_ms }
-    if !authorized(ctx) { fail .Unauthorized }
+    if !authorized(tool_context(root, index, limit.operation_timeout_ms)) { fail .Unauthorized }
     root.usage.tool_calls += 1
     let u = root.usage
     let reserve = allocation(worker.limits)
@@ -64,7 +62,7 @@ priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { std.s
         return
     }
     let id = new_id()?
-    let child = worker.new_run(id, "child:${root.id}:${op.call.id}", op.call.id, op.call.arguments, [], root.expires_at_ms)?
+    let child = worker.new_run(id, "child:${root.id}:${op.call.id}", op.call.id, op.call.arguments.value()?, [], root.expires_at_ms)?
     child.parent = .Some(.{ run_id: root.id.clone(), call_id: op.call.id.clone() })
     child.generation = root.generation
     root.children.push(.{ call_id: op.call.id.clone(), state: child })
@@ -116,7 +114,8 @@ priv fn advance_child(mut root: RunState, index: u64, id: str, journal: Journal)
         let child = root.children[i].state.clone()
         let before = child.revision
         child.generation = root.generation
-        let result = try step(mut child, journal)
+        let sizes: Vec<u64> = []
+        let result = try step(mut child, journal, mut sizes)
         if child.revision != before {
             if journal is .Local {
                 advance_revision(mut root)?

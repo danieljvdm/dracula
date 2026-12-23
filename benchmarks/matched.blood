@@ -5,12 +5,13 @@ namespace examples.matched
 priv struct Args { n: u64 }
 
 priv layer Echo: agent.Tools {
+    fn is_local() -> bool { true }
     fn validate(call: agent.ToolCall) fails { agent.Error } {
-        let _ = agent.decode<Args>(call.arguments)?
+        let _ = agent.decode_args<Args>(call.arguments)?
     }
     fn authorize(_ctx: agent.ToolContext) -> bool { true }
     fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
-        let args = agent.decode<Args>(ctx.call.arguments)?
+        let args = agent.decode_args<Args>(ctx.call.arguments)?
         .Complete(.from_u64(args.n))
     }
     fn cleanup(_ctx: agent.ToolContext) {}
@@ -30,7 +31,7 @@ priv fn script(rounds: u64, width: u64) -> Vec<agent.ModelResponse> fails { agen
     for r in 0..rounds {
         let calls: Vec<agent.ToolCall> = []
         for i in 0..width {
-            calls.push(.{ id: "r$r-$i", name: "echo", arguments: agent.json(Args { n: r * width + i })? })
+            calls.push(.{ id: "r$r-$i", name: "echo", arguments: agent.arguments(Args { n: r * width + i })? })
         }
         turns.push(.{ reply: .Tools(calls) })
     }

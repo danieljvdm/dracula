@@ -87,7 +87,7 @@ pub struct Agent {
 }
 
 @derive(std.Json, Eq)
-pub struct ToolCall { pub id: str, pub name: str, pub arguments: std.json.Value }
+pub struct ToolCall { pub id: str, pub name: str, pub arguments: Arguments }
 
 @derive(std.Json, Eq)
 pub struct ToolResult {

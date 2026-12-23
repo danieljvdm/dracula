@@ -26,28 +26,29 @@ pub fn ContextWindow.validate(w: ContextWindow) fails { Error } {
 
 priv struct TurnPlan { tokens: u64, compact: bool = false, kept: u64 = 0, prompt: str = "" }
 
-priv fn plan_turn(s: RunState, history: Vec<HistoryEntry>, derived: Vec<std.json.Value>) -> TurnPlan fails { Error } {
+priv fn plan_turn(s: RunState, selection: Selection, sizes: Vec<u64>, derived: Vec<std.json.Value>) -> TurnPlan fails { Error } {
     let left = s.binding.limits.max_tokens - s.usage.input_tokens - s.usage.output_tokens
     let .Some(w) = s.binding.context_window else { return .{ tokens: left } }
     let overhead = s.binding.instructions.len() + json_size(s.binding.tools) +
         json_size(s.binding.output_schema) + json_size(derived)
-    let bytes = json_size(history)
+    let bytes = selection.bytes
     let estimate = (overhead + bytes + 2) / 3
     let plan = TurnPlan { tokens: std.num.min(left, std.u64.saturating_sub(w.tokens, estimate)) }
     if estimate >= w.tokens - w.reserve_tokens && s.usage.model_calls + 1 < s.binding.limits.max_model_calls &&
         !(s.history[s.history.len() - 1] is .Compaction { .. }) {
-        let at = history.len()
+        let at = selection.indices.len()
         let cost: u64 = 0
         while at > 0 {
-            if history[at - 1] is .Compaction { .. } { break }
-            let n = json_size(history[at - 1]) + 1
+            let index = selection.indices[at - 1]
+            if entry_at(s, index) is .Compaction { .. } { break }
+            let n = sizes[index] + 1
             if cost > 0 && (cost + n) / 3 > w.keep_recent_tokens { break }
             at -= 1
             cost += n
         }
         if at > 0 && cost < bytes - bytes / 4 {
             plan.compact = true
-            plan.kept = history.len() - at
+            plan.kept = selection.indices.len() - at
             plan.tokens = std.num.min(w.summary_tokens, left)
             plan.prompt = "Summarize the earlier conversation in at most ${w.summary_tokens} tokens. Keep user goals, constraints, decisions, tool results and unfinished work. Return only a text summary."
         }

@@ -1,0 +1,45 @@
+// The same driver compiles against the DOM and validated-argument engines.
+namespace examples.upgrade
+
+priv layer Demo: agent.Tools {
+    fn authorize(_c: agent.ToolContext) -> bool { true }
+    fn validate(_c: agent.ToolCall) {}
+    fn execute(c: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
+        let args = agent.json(c.call.arguments)?
+        assert args.get_view("message") is .Some(.Str("hello 🦀"))
+        assert args.get_view("n") is .Some(n) && n.as_u64() == .Some(42)
+        .Complete(.Bool(true))
+    }
+    fn cleanup(_c: agent.ToolContext) {}
+}
+
+pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad } {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent_native.SqliteDriver, agent.Progress.Quiet, Demo } {
+        let args = std.os.args()
+        let a = agent.Agent { id: "check", tools: [.{ name: "write", version: "1", requires_approval: true }] }
+        let call = std.json.decode<agent.ToolCall>(r#"{"id":"call1","name":"write","arguments":{"message": "hello \ud83e\udd80", "n":42}}"#)?
+        let turns: Vec<agent.ModelResponse> = [.{ reply: .Tools([call]) }, .{ reply: .Final(.Str("finished")) }]
+        provide { agent_native.Sqlite(args[0].clone()), agent.Model.Scripted(move turns) } {
+            if args[1] == "seed" {
+                provide { agent.Model.Scripted([.{ reply: .Final(.Str("first")) }]) } {
+                    let earlier = a.submit("chat", "one", .Str("prior"), .None)?
+                    assert a.drive(earlier)?.output()? == std.json.Value.Str("first")
+                }
+            }
+            let id = a.submit("chat", "two", .Null, .None)?
+            if args[1] == "create" || args[1] == "seed" {
+                let s = a.drive(id)?
+                assert s.operations[0].status is .Approval && s.usage.tool_calls == 0
+                std.sys.Stdio.write_out(id)?
+            } else {
+                assert id == args[2]
+                if args[1] == "approve" { agent.resolve(id, "call1", .Approve(true))? }
+                let done = a.drive(id)?
+                assert done.output()? == std.json.Value.Str("finished")
+                assert done.usage.tool_calls == 1 && done.usage.model_calls == 2
+                assert done.history[1] is .Exchange { results, .. } && results[0].value is .Bool(true)
+                assert agent.history("chat")?.len() == done.prior_context.len() + 3
+            }
+        }
+    }
+}

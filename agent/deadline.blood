@@ -3,10 +3,19 @@ namespace agent
 // Keep the operation on its caller and fork only the deadline. A pool with
 // no spare carriers may run a fork inline, so a timer must never wait on
 // its own caller. Check elapsed time too in case the timer starts late.
-priv fn timed<T>(ms: u64, work: || -> Result<T, Error> from {})
+priv fn timed<T>(ms: u64, local: bool, work: || -> Result<T, Error> from {})
     -> T needs { std.tasks.Tasks } fails { Error, std.tasks.Timeout } {
     if ms == 0 { fail std.tasks.Timeout {} }
     let duration = ms * 1_000_000
+    if local {
+        let started = std.perf.now_ns()
+        let result = work()
+        if std.perf.now_ns() - started >= duration { fail std.tasks.Timeout {} }
+        return match move result {
+            .Ok(value) => value
+            .Err(e) => fail e
+        }
+    }
     let caller = std.perf.thread_id()
     scope {
         let token = std.tasks.scope_token()
@@ -26,5 +35,17 @@ priv fn timed<T>(ms: u64, work: || -> Result<T, Error> from {})
             .Ok(value) => value
             .Err(e) => fail e
         }
+    }
+}
+
+test "inline deadlines reject late results and zero timeouts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let late = timed<u64>(1, true) {
+            std.sys.Clock.sleep(std.time.millis(4))
+            Result.Ok(10u64)
+        } catch { std.tasks.Timeout { .. } => 0u64, _ => ? }
+        assert late == 0
+        let result = timed<u64>(0, true) { Result.Ok(10u64) } catch { std.tasks.Timeout { .. } => 0u64, _ => ? }
+        assert result == 0
     }
 }
