@@ -4,7 +4,7 @@
 
 **Agents that stop, wait and pick up where they left off. Written in [Blood](https://blood-lang.org/).**
 
-[Examples](examples/) · [Behavior and limits](docs/limits.md) · [Benchmarks](benchmarks/borrowed.md)
+[Examples](examples/) · [Behavior and limits](docs/limits.md) · [Benchmarks](benchmarks/suite/README.md)
 
 </div>
 
