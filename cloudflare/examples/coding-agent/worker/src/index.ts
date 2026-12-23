@@ -6,11 +6,11 @@ import codingAgentWasm from "./coding_agent.wasm";
 import { runModelFetch, type LiveStreamDelta, type ScriptedStep, type ScriptState } from "./provider.ts";
 import { RouterDO } from "./router-do.ts";
 import {
-  createCodingRuntime,
-  initSchema,
-  readStorageStats,
-  type StorageStats,
-} from "./shim.ts";
+  createDraculaRuntime as createCodingRuntime,
+  initDraculaSchema as initSchema,
+  readDraculaStorageStats as readStorageStats,
+  type DraculaStorageStats as StorageStats,
+} from "../../../../sdk/src/shim.ts";
 import { UI_HTML } from "./ui.ts";
 
 export { RouterDO };

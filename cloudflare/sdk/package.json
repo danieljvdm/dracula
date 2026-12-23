@@ -1,17 +1,17 @@
 {
   "name": "@dracula/cloudflare",
-  "version": "0.1.0",
-  "description": "Cloudflare Durable Objects SDK for Dracula (Blood wasm32 + JSPI durable agent engine)",
+  "version": "0.2.0",
+  "description": "Zero-dependency Cloudflare Durable Objects SDK and configuration helpers for Dracula (Blood wasm32 + JSPI)",
   "type": "module",
   "sideEffects": false,
+  "scripts": {
+    "build:wasm": "make -C .. wasm",
+    "test": "vitest run --config vitest.config.ts"
+  },
   "exports": {
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
-    },
-    "./codemode": {
-      "types": "./src/codemode.ts",
-      "default": "./src/codemode.ts"
     },
     "./shim": {
       "types": "./src/shim.ts",
@@ -28,16 +28,10 @@
   "files": [
     "src"
   ],
-  "peerDependencies": {
-    "@earendil-works/chord": "*",
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-codemode": "*",
-    "@earendil-works/pi-schema": "*",
-    "agents": "*"
-  },
-  "peerDependenciesMeta": {
-    "@earendil-works/pi-codemode": {
-      "optional": true
-    }
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.11.3",
+    "@cloudflare/workers-types": "^4.20250901.0",
+    "vitest": "4.1.12",
+    "wrangler": "^4.45.0"
   }
 }

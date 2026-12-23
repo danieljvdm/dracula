@@ -183,90 +183,9 @@ pub layer Tracer.Worker: agent.Tracer needs { Sys } {
     }
 }
 
-@derive(std.Json)
-priv struct BridgeModelRequest {
-    run_id: str
-    binding: agent.Agent
-    history: Vec<agent.HistoryEntry>
-    derived_context: Vec<std.json.Value>
-    turn: u64
-    remaining_tokens: u64
-    timeout_ms: u64
-    allow_tool_calls: bool
-    traceparent: Option<str> = .None
-}
-
-@derive(std.Json)
-priv struct BridgeToolCall {
-    id: str
-    name: str
-    arguments: str
-}
-
-@derive(std.Json)
-priv struct BridgeModelResponse {
-    kind: str
-    value: Option<std.json.Value> = .None
-    calls: Vec<BridgeToolCall> = []
-    usage: agent.TokenUsage = .{}
-    error: Option<str> = .None
-}
-
-priv fn stream_bridge(q: agent.ModelRequest) -> Vec<agent.ModelEvent> needs { Sys } fails { agent.ModelError } {
-    let history: Vec<agent.HistoryEntry> = Vec.with_capacity(q.history.len())
-    for item in q.history { history.push(item.to_owned()) }
-    let req = BridgeModelRequest {
-        run_id: q.run_id.to_owned(),
-        binding: q.binding.to_owned(),
-        history,
-        derived_context: q.derived_context.clone(),
-        turn: q.turn,
-        remaining_tokens: q.remaining_tokens,
-        timeout_ms: q.timeout_ms,
-        allow_tool_calls: q.allow_tool_calls,
-        traceparent: match q.trace {
-            .Some(tc) => .Some(tc.traceparent())
-            .None => .None
-        },
-    }
-    let encoded = std.json.encode(req)
-    let cap = std.num.min(std.u64.saturating_mul(q.binding.limits.max_response_bytes, 8u64), 64u64 * 1024u64 * 1024u64)
-    let n = Sys.model_fetch(q.binding.config.route, encoded, q.timeout_ms, cap)
-    if n < 0 { fail .Unavailable(host_error("model request failed")) }
-    let text = taken_str(n)
-    let resp = std.json.decode<BridgeModelResponse>(text) catch {
-        std.json.Bad { .. } => fail .Unavailable("unreadable bridge model response")
-    }
-    let events: Vec<agent.ModelEvent> = [.Usage(resp.usage)]
-    if resp.kind == "failure" {
-        events.push(.Failure(resp.error ?? "model request failed"))
-        return events
-    }
-    if resp.kind == "final" {
-        events.push(.Response(.{ reply: .Final(resp.value ?? .Null), usage: resp.usage }))
-        return events
-    }
-    if resp.kind == "tools" {
-        let calls: Vec<agent.ToolCall> = Vec.with_capacity(resp.calls.len())
-        for c in move resp.calls {
-            let BridgeToolCall { id, name, arguments } = move c
-            let checked = agent.Arguments.parse(move arguments) catch {
-                _ => fail .Unavailable("invalid tool arguments from bridge")
-            }
-            calls.push(.{ id, name, arguments: checked })
-        }
-        events.push(.Response(.{ reply: .Tools(calls), usage: resp.usage }))
-        return events
-    }
-    fail .Unavailable("unknown bridge model response kind")
-}
-
 pub layer Model.Worker: agent.Model needs { Sys } {
     fn is_local() -> bool { false }
     fn stream(q: agent.ModelRequest) -> Vec<agent.ModelEvent> fails { agent.ModelError } {
-        if q.binding.config.route.starts_with("bridge:") {
-            return stream_bridge(q)?
-        }
         let route = std.json.decode<agent.openai.Route>(q.binding.config.route) catch {
             std.json.Bad { .. } => fail .Config("invalid OpenAI route")
         }

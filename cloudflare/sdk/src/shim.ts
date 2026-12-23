@@ -42,7 +42,8 @@ export interface DraculaHostCallbacks {
     readonly timeoutMs: number;
     readonly maxBytes: number;
   }) => Promise<string | Uint8Array>;
-  readonly toolExec: (req: DraculaToolExecRequest) => Promise<DraculaToolExecResponse>;
+  readonly toolExec?: (req: DraculaToolExecRequest) => Promise<DraculaToolExecResponse>;
+  readonly httpGet?: (req: { readonly url: string; readonly maxBytes: number }) => Promise<string>;
 }
 
 export interface DraculaToolExecRequest {
@@ -595,9 +596,34 @@ export function createDraculaRuntime(
 
         dracula_tool_exec: new Suspending(async (rp: number, rn: number) => {
           try {
+            const exec = getHost().toolExec;
+            if (!exec) {
+              hold("dracula: toolExec callback not provided");
+              return -2;
+            }
             const req = JSON.parse(text(rp, rn)) as DraculaToolExecRequest;
-            const resp = await getHost().toolExec(req);
+            const resp = await exec(req);
             return hold(JSON.stringify(resp));
+          } catch (error) {
+            hold(error instanceof Error ? error.message : String(error));
+            return -2;
+          }
+        }),
+
+        dracula_http_get: new Suspending(async (up: number, un: number, maxBytes: bigint) => {
+          try {
+            const get = getHost().httpGet;
+            if (!get) {
+              hold("dracula: httpGet callback not provided");
+              return -2;
+            }
+            const body = await get({ url: text(up, un), maxBytes: Number(maxBytes) });
+            const bytes = enc.encode(body);
+            if (bytes.length > Number(maxBytes)) {
+              hold("http response exceeded byte cap");
+              return -2;
+            }
+            return hold(bytes);
           } catch (error) {
             hold(error instanceof Error ? error.message : String(error));
             return -2;

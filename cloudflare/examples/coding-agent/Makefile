@@ -1,7 +1,7 @@
 .PHONY: sync check lint test-blood wasm test dev deploy
 
 ROOT := $(CURDIR)/../../..
-WASM_LD := $(CURDIR)/../../worker/scripts/wasm-ld.sh
+WASM_LD := $(CURDIR)/../../scripts/wasm-ld.sh
 
 sync:
 	@mkdir -p .build/agent
