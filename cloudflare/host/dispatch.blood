@@ -109,21 +109,33 @@ priv fn decode_req<T: std.Json>(payload: [u8]) -> T fails { agent.Error } {
     }
 }
 
+priv fn normalize_agent(mut a: agent.Agent) {
+    for spec in a.tools {
+        if spec.deferred {
+            a.enable_tool_search()
+            return
+        }
+    }
+}
+
 priv fn dispatch(op: str, payload: [u8]) -> str
     needs { agent.Store, agent.StoreReader, agent.Runtime }
     fails { agent.Error, agent.StoreError } {
     if op == "submit" {
         let req = decode_req<SubmitReq>(payload)?
+        normalize_agent(mut req.agent)
         let id = req.agent.submit(req.conversation, req.key, req.input, req.expires_at_ms)?
         let w = agent.wake(agent.now_ms())?
         std.json.encode(SubmitResp { id, wake: w })
     } else if op == "drive" {
         let req = decode_req<DriveReq>(payload)?
+        normalize_agent(mut req.agent)
         let s = req.agent.drive(req.id)?
         let w = agent.wake(agent.now_ms())?
         std.json.encode(RunResp { state: s, wake: w })
     } else if op == "drive_all" {
         let req = decode_req<DriveAllReq>(payload)?
+        for i in 0..req.agents.len() { normalize_agent(mut req.agents[i]) }
         let host = agent.Host.start(req.agents)?
         let report = host.poll(req.limit)?
         let w = agent.wake(agent.now_ms())?

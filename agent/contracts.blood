@@ -65,6 +65,7 @@ pub struct ToolContext {
     pub idempotency_key: view str
     pub max_output_bytes: u64
     pub timeout_ms: u64
+    pub output_limits: Option<OutputLimits> = .None
 }
 
 pub enum ToolOutput {
@@ -210,6 +211,10 @@ pub fn Agent.validate(a: Agent) fails { Error } {
         }
         if !bounded(spec.input_schema) { fail .Config("tool schema too deep") }
         if !supports_schema(spec.input_schema) { fail .Config("unsupported tool schema") }
+        if spec.output_limits is .Some(lim) {
+            if lim.max_bytes is .Some(b) && b == 0 { fail .Config("output max_bytes must be positive") }
+            if lim.max_lines is .Some(n) && n == 0 { fail .Config("output max_lines must be positive") }
+        }
     }
 }
 

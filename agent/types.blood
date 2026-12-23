@@ -60,6 +60,16 @@ pub enum RetryPolicy { Never, ReadOnly, Idempotent(str) }
 @derive(Copy, std.Json, Eq)
 pub enum Execution { Parallel, Sequential }
 
+@derive(Copy, std.Json, Eq)
+pub enum Retain { Head, Tail }
+
+@derive(Copy, std.Json, Eq)
+pub struct OutputLimits {
+    pub max_bytes: Option<u64> = .None
+    pub max_lines: Option<u64> = .None
+    pub retain: Retain = .Head
+}
+
 @derive(std.Json, Eq)
 pub struct ToolSpec {
     pub name: str
@@ -69,6 +79,9 @@ pub struct ToolSpec {
     pub retry: RetryPolicy = .Never
     pub execution: Execution = .Parallel
     pub requires_approval: bool = false
+    pub deferred: bool = false
+    pub group: str = ""
+    pub output_limits: Option<OutputLimits> = .None
 }
 
 @derive(std.Json, Eq)

@@ -1,0 +1,383 @@
+/// Built-in deferred tool discovery (`tool_search`) and deterministic tool output truncation.
+/// Keeps specialized tools out of the model prompt until discovered via `tool_search`, with
+/// activations derived durably from the conversation's append-only history (no extra storage).
+namespace agent
+
+pub const TOOL_SEARCH_NAME: str = "tool_search"
+
+/// Tool specification for Dracula's built-in deferred tool search.
+pub fn tool_search_spec() -> ToolSpec {
+    let schema = std.json.Value.parse(
+        r#"{"type":"object","required":["query"],"properties":{"query":{"type":"string","minLength":1,"description":"Keyword, tool name, or namespace to search for among deferred tools."},"limit":{"type":"integer","minimum":1,"maximum":30,"description":"Maximum number of matching tools to load (default 10)."}},"additionalProperties":false}"#
+    ) ?? .Bool(true)
+    .{
+        name: TOOL_SEARCH_NAME.clone()
+        version: "1"
+        description: "Search for and load deferred specialized tools by keyword, tool name, or namespace. Matching tools become available immediately on the next turn."
+        input_schema: schema
+        retry: .ReadOnly
+        execution: .Parallel
+        requires_approval: false
+    }
+}
+
+/// Add the built-in `tool_search` tool to an agent if not already present.
+pub fn Agent.enable_tool_search(mut a: Agent) {
+    for spec in a.tools {
+        if spec.name == TOOL_SEARCH_NAME { return }
+    }
+    a.tools.push(tool_search_spec())
+}
+
+priv fn has_deferred_tools(a: Agent) -> bool {
+    for spec in a.tools {
+        if spec.deferred { return true }
+    }
+    false
+}
+
+priv fn is_builtin_tool_search(a: Agent, name: str) -> bool {
+    name == TOOL_SEARCH_NAME && has_deferred_tools(a)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lower = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        out.push_byte(lower)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn split_terms(query: str) -> Vec<str> {
+    let lowered = ascii_lower(query)
+    let terms: Vec<str> = []
+    let start: u64 = 0
+    let in_word = false
+    for i in 0..lowered.len() {
+        let b = lowered.byte(i)
+        let space = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ','
+        if space {
+            if in_word {
+                terms.push(lowered[start..i].clone())
+                in_word = false
+            }
+        } else if !in_word {
+            start = i
+            in_word = true
+        }
+    }
+    if in_word { terms.push(lowered[start..lowered.len()].clone()) }
+    terms
+}
+
+@derive(Copy)
+priv struct ScoredTool { index: u64, score: u64 }
+
+priv fn execute_tool_search(a: Agent, call: ToolCall) -> ToolResult {
+    let args = call.arguments.value() catch {
+        std.json.Bad { .. } => return .{ call_id: call.id.clone(), value: .Str("invalid tool_search arguments"), is_error: true }
+    }
+    let query = match args.get_view("query") {
+        .Some(.Str(q)) => q.clone()
+        _ => return .{ call_id: call.id.clone(), value: .Str("missing query"), is_error: true }
+    }
+    let raw_limit = match args.get_view("limit") {
+        .Some(v) => v.as_u64() ?? 10u64
+        .None => 10u64
+    }
+    let limit = std.num.clamp(raw_limit, 1u64, 30u64)
+    let terms = split_terms(query)
+
+    let scored: Vec<ScoredTool> = []
+    for i in 0..a.tools.len() {
+        let spec = a.tools[i]
+        if !spec.deferred { continue }
+        let name_l = ascii_lower(spec.name)
+        let ns_l = ascii_lower(spec.group)
+        let desc_l = ascii_lower(spec.description)
+        let score: u64 = 0
+        for term in terms {
+            if term.is_empty() { continue }
+            if name_l.contains(term) { score += 5 }
+            else if !ns_l.is_empty() && ns_l.contains(term) { score += 3 }
+            else if desc_l.contains(term) { score += 1 }
+        }
+        if score > 0 { scored.push(.{ index: i, score }) }
+    }
+
+    // Simple insertion sort by descending score (tool counts are small, < 200).
+    for i in 1..scored.len() {
+        let j = i
+        while j > 0 && scored[j].score > scored[j - 1].score {
+            let tmp = scored[j - 1]
+            scored[j - 1] = scored[j]
+            scored[j] = tmp
+            j -= 1
+        }
+    }
+
+    let loaded_names: Vec<str> = []
+    let lines = ""
+    let take = std.num.min(limit, scored.len())
+    for k in 0..take {
+        let spec = a.tools[scored[k].index]
+        loaded_names.push(spec.name.clone())
+        let end = spec.description.floor_char_boundary(std.num.min(180u64, spec.description.len()))
+        if !lines.is_empty() { lines.push("\n") }
+        lines.push("- `${spec.name}`: ${spec.description[0..end]}")
+    }
+
+    let summary = if loaded_names.is_empty() {
+        let avail = ""
+        for spec in a.tools {
+            if !spec.deferred { continue }
+            if !avail.is_empty() { avail.push(", ") }
+            avail.push(spec.name)
+        }
+        if avail.is_empty() { "No deferred tools are registered." }
+        else { "No deferred tools matched \"$query\". Available deferred tools: $avail." }
+    } else {
+        "Loaded ${loaded_names.len()} tool(s) for this conversation:\n$lines"
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("loaded", loaded_names)
+    w.field_str("summary", summary)
+    w.end_object()
+    let encoded = std.json.Writer.finish(move w)
+    let value = std.json.Value.parse(encoded) ?? .Str(summary)
+    .{ call_id: call.id.clone(), value, is_error: false }
+}
+
+priv fn collect_loaded_from(entries: [HistoryEntry], mut loaded: Set<str>) {
+    for entry in entries {
+        if entry is .Exchange { response, results } && response.reply is .Tools(calls) {
+            for i in 0..calls.len() {
+                if calls[i].name != TOOL_SEARCH_NAME { continue }
+                for res in results {
+                    if res.call_id != calls[i].id || res.is_error { continue }
+                    if res.value.get_view("loaded") is .Some(list) && list.is_array() {
+                        for k in 0..list.len() {
+                            if list.at_view(k) is .Some(.Str(name)) {
+                                let _ = loaded.insert(name.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Derive the set of deferred tool names activated earlier in this conversation's durable history.
+pub fn RunState.activated_tools(s: RunState) -> Set<str> {
+    let loaded: Set<str> = []
+    collect_loaded_from(s.prior_context, mut loaded)
+    collect_loaded_from(s.history, mut loaded)
+    loaded
+}
+
+/// Build the per-turn Agent view sent to the model: excludes unactivated `deferred` tools
+/// and appends a concise namespace catalog so the model knows what `tool_search` can load.
+priv fn project_model_binding(s: RunState) -> Agent {
+    if !has_deferred_tools(s.binding) { return s.binding.clone() }
+    let loaded = s.activated_tools()
+    let visible: Vec<ToolSpec> = []
+    let ns_order: Vec<str> = []
+    let ns_tools: Map<str, Vec<str>> = Map.new()
+
+    for spec in s.binding.tools {
+        if !spec.deferred || loaded.contains(spec.name) {
+            visible.push(spec.clone())
+        } else {
+            let ns = if spec.group.is_empty() { "other" } else { spec.group.clone() }
+            if ns_tools.lookup(ns) is .Some(existing) {
+                existing.push(spec.name.clone())
+                ns_tools.insert(ns, existing)
+            } else {
+                ns_order.push(ns.clone())
+                ns_tools.insert(ns, [spec.name.clone()])
+            }
+        }
+    }
+
+    let instructions = s.binding.instructions.clone()
+    if !ns_order.is_empty() {
+        let catalog = "\n\n## Deferred tools (load on demand via `tool_search`)"
+        for ns in ns_order {
+            if ns_tools.lookup(ns) is .Some(names) {
+                let joined = std.text.join(names, ", ")
+                catalog.push("\n- $ns: $joined")
+            }
+        }
+        instructions.push(catalog)
+    }
+
+    Agent { instructions, tools: visible, ..s.binding.clone() }
+}
+
+/// Deterministically truncate a string tool output according to `OutputLimits`.
+pub fn truncate_text(text: str, limits: OutputLimits) -> str {
+    let current = text.clone()
+    if limits.max_lines is .Some(max_lines) && max_lines > 0 {
+        let lines: Vec<str> = []
+        for line in current.lines() { lines.push(line.clone()) }
+        if lines.len() > max_lines {
+            let omitted = lines.len() - max_lines
+            let rebuilt = ""
+            match limits.retain {
+                .Head => {
+                    for i in 0..max_lines {
+                        if i > 0 { rebuilt.push("\n") }
+                        rebuilt.push(lines[i])
+                    }
+                    rebuilt.push("\n[...$omitted later lines omitted...]")
+                }
+                .Tail => {
+                    rebuilt.push("[...$omitted earlier lines omitted...]")
+                    let start = lines.len() - max_lines
+                    for i in start..lines.len() {
+                        rebuilt.push("\n")
+                        rebuilt.push(lines[i])
+                    }
+                }
+            }
+            current = rebuilt
+        }
+    }
+    if limits.max_bytes is .Some(max_bytes) && max_bytes > 0 && current.len() > max_bytes {
+        let marker = "[...truncated...]"
+        let budget = std.u64.saturating_sub(max_bytes, marker.len() + 1)
+        if budget == 0 {
+            let end = current.floor_char_boundary(std.num.min(max_bytes, current.len()))
+            return current[0..end].clone()
+        }
+        match limits.retain {
+            .Head => {
+                let end = current.floor_char_boundary(std.num.min(budget, current.len()))
+                current = "${current[0..end]}\n$marker"
+            }
+            .Tail => {
+                let raw_start = std.u64.saturating_sub(current.len(), budget)
+                let start = raw_start
+                while start < current.len() && !current.is_char_boundary(start) { start += 1 }
+                current = "$marker\n${current[start..current.len()]}"
+            }
+        }
+    }
+    current
+}
+
+priv fn apply_output_limits(move value: std.json.Value, limits: Option<OutputLimits>) -> std.json.Value {
+    let .Some(lim) = limits else { return value }
+    match value {
+        .Str(text) => .Str(truncate_text(text, lim))
+        other => other
+    }
+}
+
+test "truncate_text respects head and tail line and byte limits on UTF-8" {
+    let sample = "line1\nline2\nline3\nline4\nline5"
+    let head = truncate_text(sample, .{ max_lines: .Some(2), retain: .Head })
+    assert head.starts_with("line1\nline2\n") && head.contains("3 later lines omitted")
+    let tail = truncate_text(sample, .{ max_lines: .Some(2), retain: .Tail })
+    assert tail.contains("3 earlier lines omitted") && tail.ends_with("\nline4\nline5")
+    let bytes = truncate_text("hello 🦀 world from blood", .{ max_bytes: .Some(26), retain: .Head })
+    assert bytes.len() <= 26 && bytes.contains("truncated")
+}
+
+priv layer Model.CheckDeferred: Model {
+    fn is_local() -> bool { true }
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        if q.turn == 1 && q.history.len() == 1 {
+            // Deferred tool must NOT be visible on turn 1; only read_file + tool_search.
+            assert q.binding.tools.len() == 2
+            assert q.binding.instructions.contains("secrets: list_secrets")
+            let args = Arguments.parse(r#"{"query":"secrets"}"#) catch { _ => fail .Request("bad test args") }
+            return [.Response(.{ reply: .Tools([
+                .{ id: "rf1", name: "read_file", arguments: Arguments.null() }
+                .{ id: "ts1", name: "tool_search", arguments: args }
+            ]) })]
+        }
+        if q.turn == 1 && q.history.len() > 1 {
+            // Run 2 in the same conversation: list_secrets stays active via prior_context!
+            assert q.binding.tools.len() == 3
+            assert !q.binding.instructions.contains("Deferred tools")
+            return [.Response(.{ reply: .Final(.Str("still-active")) })]
+        }
+        if q.turn == 2 {
+            // list_secrets must now be visible on turn 2.
+            assert q.binding.tools.len() == 3
+            return [.Response(.{ reply: .Tools([.{ id: "ls1", name: "list_secrets", arguments: Arguments.null() }]) })]
+        }
+        [.Response(.{ reply: .Final(.Str("done")) })]
+    }
+    fn cleanup(_id: str) {}
+}
+
+priv layer Tools.SecretsOnly: Tools {
+    fn is_local() -> bool { true }
+    fn validate(_c: ToolCall, _s: ToolSpec) {}
+    fn execute(ctx: ToolContext) -> ToolOutput {
+        if ctx.call.name == "read_file" {
+            return .Complete(.Str("line1\nline2\nline3\nline4"))
+        }
+        assert ctx.call.name == "list_secrets"
+        .Complete(.Str("API_URL"))
+    }
+    fn cleanup(_c: ToolContext) {}
+}
+
+test "built-in tool_search discovers deferred tools, truncates output, and persists across runs" {
+    let a = Agent {
+        id: "search-agent"
+        tools: [
+            .{
+                name: "list_secrets"
+                version: "1"
+                description: "List secret keys in Infisical"
+                group: "secrets"
+                deferred: true
+                retry: .ReadOnly
+            }
+            .{
+                name: "read_file"
+                version: "1"
+                description: "Read a file"
+                retry: .ReadOnly
+                output_limits: .Some(.{ max_lines: .Some(2), retain: .Tail })
+            }
+        ]
+    }
+    a.enable_tool_search()
+
+    provide {
+        Store.Memory, StoreReader.FromStore, Model.CheckDeferred, Tools.SecretsOnly,
+        Memory.None, Authorizer.AllowAll, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+    } {
+        let id = a.submit("c-search", "k1", .Str("find secrets"), .None)?
+        let done = a.drive(id)?
+        assert done.output()? == .Str("done")
+        assert done.activated_tools().contains("list_secrets")
+        // Verify OutputLimits truncated read_file output in recorded history.
+        let saw_truncated = false
+        for entry in done.history {
+            if entry is .Exchange { results, .. } {
+                for r in results {
+                    if r.call_id == "rf1" && r.value is .Str(s) {
+                        saw_truncated = s.contains("2 earlier lines omitted") && s.ends_with("\nline3\nline4")
+                    }
+                }
+            }
+        }
+        assert saw_truncated
+
+        // Run 2 in the same conversation must inherit activated tools durably from prior_context.
+        let id2 = a.submit("c-search", "k2", .Str("use secrets again"), .None)?
+        let done2 = a.drive(id2)?
+        assert done2.output()? == .Str("still-active")
+    }
+}

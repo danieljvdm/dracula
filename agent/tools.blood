@@ -26,8 +26,9 @@ priv fn outcome(ctx: ToolContext, cleanup_ms: u64) -> OperationStatus needs { To
             .Waiting(wait)
         }
         .Complete(value) | .Failed(value) => {
-            if !bounded(value) || json_size(value) > cap { return .Unknown("tool output exceeds limit") }
-            .Complete(.{ call_id: ctx.call.id.clone(), value, is_error })
+            let bounded_val = apply_output_limits(move value, ctx.output_limits)
+            if !bounded(bounded_val) || json_size(bounded_val) > cap { return .Unknown("tool output exceeds limit") }
+            .Complete(.{ call_id: ctx.call.id.clone(), value: bounded_val, is_error })
         }
     }
 }
@@ -54,7 +55,8 @@ priv fn finish_batch(mut s: RunState) fails { StoreError } {
 priv fn tool_context(s: RunState, i: u64, timeout: u64) -> ToolContext from { s } {
     let op: view Operation = s.operations[i]
     .{ run_id: s.id, call: op.call, idempotency_key: op.idempotency_key, version: op.spec.version,
-       max_output_bytes: s.binding.limits.max_tool_output_bytes, timeout_ms: timeout }
+       max_output_bytes: s.binding.limits.max_tool_output_bytes, timeout_ms: timeout,
+       output_limits: op.spec.output_limits }
 }
 
 /// How the engine runs a batch of parallel tool calls.
@@ -123,6 +125,14 @@ priv fn tool_batch(mut s: RunState) needs { Runtime, Journal } fails { Fault, St
     if worker_for(s.binding, s.operations[indices[0]].call.name) is .Some(worker) {
         admit_child(mut s, indices[0], worker)?
         return
+    }
+    for i in indices {
+        if is_builtin_tool_search(s.binding, s.operations[i].call.name) {
+            let call = s.operations[i].call.clone()
+            s.usage.tool_calls += 1
+            s.operations[i].status = .Complete(execute_tool_search(s.binding, call))
+            return
+        }
     }
     let charge = reserve(mut s)
     let timeout = charge.timeout

@@ -125,7 +125,7 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
             if !matches_arguments(call.arguments.raw(), spec.input_schema) {
                 fail .ModelOutput("bad tool arguments")
             }
-            if worker_for(s.binding, call.name).is_none() {
+            if worker_for(s.binding, call.name).is_none() && !is_builtin_tool_search(s.binding, call.name) {
                 let accepted: Option<()> = try Tools.validate(call, spec)
                 if accepted.is_none() { fail .ModelOutput("tool rejected arguments") }
             }
@@ -208,7 +208,8 @@ priv fn model_turn(mut s: RunState, mut sizes: Vec<u64>)
         s.binding.output_schema = original
         result
     } else {
-        try request_events(s, intent, selection, plan, s.binding, move derived)
+        let projected = project_model_binding(s)
+        try request_events(s, intent, selection, plan, projected, move derived)
     }
     let response: Result<ModelResponse, Fault> = match move events {
         .Ok(items) => try collect(mut s, move items)
