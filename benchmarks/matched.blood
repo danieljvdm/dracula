@@ -1,0 +1,155 @@
+// Copied to examples/matched.blood in an isolated agent-blood snapshot.
+namespace examples.matched
+
+@derive(Copy, std.Json)
+priv struct Args { n: u64 }
+
+priv layer Echo: agent.Tools {
+    fn validate(call: agent.ToolCall) fails { agent.Error } {
+        let _ = agent.decode<Args>(call.arguments)?
+    }
+    fn authorize(_ctx: agent.ToolContext) -> bool { true }
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
+        let args = agent.decode<Args>(ctx.call.arguments)?
+        .Complete(.from_u64(args.n))
+    }
+    fn cleanup(_ctx: agent.ToolContext) {}
+}
+
+priv fn fixture(gate: bool) -> agent.Agent fails { std.json.Bad } {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"n":{"type":"integer","minimum":0}},"required":["n"],"additionalProperties":false}"#)?
+    .{
+        id: "benchmark", instructions: "Return the scripted result."
+        tools: [.{ name: "echo", version: "1", description: "Return an integer",
+                   retry: .ReadOnly, requires_approval: gate, input_schema: schema }]
+    }
+}
+
+priv fn script(rounds: u64, width: u64) -> Vec<agent.ModelResponse> fails { agent.Error } {
+    let turns: Vec<agent.ModelResponse> = []
+    for r in 0..rounds {
+        let calls: Vec<agent.ToolCall> = []
+        for i in 0..width {
+            calls.push(.{ id: "r$r-$i", name: "echo", arguments: agent.json(Args { n: r * width + i })? })
+        }
+        turns.push(.{ reply: .Tools(calls) })
+    }
+    turns.push(.{ reply: .Final(.Str("done")) })
+    turns
+}
+
+priv fn check(s: agent.RunState, rounds: u64, width: u64, prior: u64) {
+    assert s.phase is .Settled(.Completed(.Str("done")))
+    assert s.usage.model_calls == rounds + 1
+    assert s.usage.tool_calls == rounds * width
+    assert s.prior_context.len() == prior
+    assert s.history.len() == rounds + 2
+    assert s.history[0] is .Input(.Str("go"))
+    for r in 0..rounds {
+        let .Exchange { response, results } = s.history[1 + r] else { assert false; return }
+        let .Tools(calls) = response.reply else { assert false; return }
+        assert calls.len() == width && results.len() == width
+        for i in 0..width {
+            assert results[i].call_id == "r$r-$i"
+            assert calls[i].id == results[i].call_id
+            assert results[i].value.as_u64() == .Some(r * width + i)
+            assert !results[i].is_error
+        }
+    }
+}
+
+priv fn prime(a: agent.Agent, seed: u64, count: u64) needs { agent.Store, agent.Runtime } fails { agent.Error } {
+    let scope_id = if count == 0 { "primer" } else { "thread" }
+    provide { agent.Model.Scripted(script(0, 0)?) } {
+        for i in 0..std.num.max(1u64, count) {
+            let id = a.submit(scope_id, "seed-$i", .Str(std.text.repeat("x", seed)), .None)?
+            let s = a.drive(id)?
+            assert s.phase is .Settled(.Completed(.Str("done")))
+        }
+    }
+}
+
+// Separate diagnostic run on a fresh database, never part of the latency samples.
+priv fn save_wal(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name", std.sys.Fs.read("$dir/0.sqlite-wal")?)?
+}
+
+pub fn main() fails { agent.Error, std.sys.IoError, std.json.Bad, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent_native.SqliteDriver, agent.Progress.Quiet, Echo } {
+        let args = std.os.args()
+        assert args.len() == 8
+        assert std.tasks.Tasks.width() == 4
+        let mode = args[0]
+        let rounds = std.num.parse_u64(args[1])?
+        let width = std.num.parse_u64(args[2])?
+        let seed = std.num.parse_u64(args[3])?
+        let count = std.num.parse_u64(args[7])?
+        let warm = std.num.parse_u64(args[4])?
+        let reps = std.num.parse_u64(args[5])?
+        let a = fixture(mode == "resume")?
+        let primer = fixture(false)?
+        let history: Vec<agent.HistoryEntry> = []
+        if mode == "ram" {
+            for i in 0..seed {
+                if i % 2 == 0 { history.push(.Input(.Str("prior question $i"))) }
+                else { history.push(.Exchange { response: .{ reply: .Final(.Str("prior answer $i")) }, results: [] }) }
+            }
+        }
+        let samples: Vec<u64> = Vec.with_capacity(reps)
+        let turns = script(rounds, width)?
+        provide { agent.Model.Scripted(move turns) } {
+            for i in 0..(warm + reps) {
+                let input = std.json.Value.Str("go")
+                let elapsed: u64 = 0
+                if mode == "ram" {
+                    let c = agent.Conversation.new("thread")
+                    c.history = history.clone()
+                    let start = std.sys.Clock.now()
+                    let output = a.run(mut c, input)?
+                    elapsed = std.sys.Clock.now() - start
+                    assert output is .Str("done")
+                    assert c.history.len() == seed + rounds + 2
+                    let .Some(s) = c.last_run else { fail agent.Error.NotFound }
+                    check(s, rounds, width, seed)
+                } else if mode == "resume" {
+                    let path = "${args[6]}/$i.sqlite"
+                    let id = provide { agent_native.Sqlite(path.clone()) } {
+                        prime(primer, seed, count)?
+                        let id = a.submit("thread", "run", input, .None)?
+                        let waiting = a.drive(id)?
+                        assert waiting.operations[0].status is .Approval && waiting.usage.tool_calls == 0
+                        id
+                    }
+                    let start = std.sys.Clock.now()
+                    provide { agent_native.Sqlite(move path) } {
+                        agent.resolve(id, "r0-0", .Approve(true))?
+                        let driven = a.drive(id)?
+                        let s = agent.status(id)?
+                        elapsed = std.sys.Clock.now() - start
+                        assert driven.revision == s.revision
+                        check(s, rounds, width, 0)
+                    }
+                } else {
+                    assert mode == "sqlite" || (mode == "wal" && warm == 0 && reps == 1)
+                    provide { agent_native.Sqlite("${args[6]}/$i.sqlite") } {
+                        prime(primer, seed, count)?
+                        if mode == "wal" { save_wal(args[6], "before")? }
+                        let start = std.sys.Clock.now()
+                        let id = a.submit("thread", "run", input, .None)?
+                        let driven = a.drive(id)?
+                        let s = agent.status(id)?
+                        elapsed = std.sys.Clock.now() - start
+                        assert driven.revision == s.revision
+                        if mode == "wal" { save_wal(args[6], "after")? }
+                        check(s, rounds, width, 2 * count)
+                        for j in 0..count {
+                            assert s.prior_context[2 * j] is .Input(.Str(v)) && v.len() == seed
+                        }
+                    }
+                }
+                if i >= warm { samples.push(elapsed) }
+            }
+        }
+        std.sys.Stdio.write_out(std.json.encode(samples))?
+    }
+}
