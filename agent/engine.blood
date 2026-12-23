@@ -2,8 +2,15 @@ namespace agent
 
 pub bundle Runtime = { Model, Tools, Progress, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 
-priv fn checkpoint(mut s: RunState) needs { Store, Progress } fails { Error } {
-    if s.parent is .Some(parent) {
+// A Conversation exclusively owns its live state. Only Store-backed runs
+// need to serialize and fence the state before returning from a checkpoint.
+@derive(Copy)
+priv enum Journal { Local, Durable }
+
+priv fn checkpoint(mut s: RunState, journal: Journal) needs { Store, Progress } fails { Error } {
+    if journal is .Local {
+        advance_revision(mut s)?
+    } else if s.parent is .Some(parent) {
         let p = parent.clone()
         child_checkpoint(mut s, p)?
     } else { persist(mut s)? }
@@ -61,8 +68,11 @@ priv fn reserve(mut s: RunState) -> (u64, u64) needs { std.sys.Clock } {
     let l = s.binding.limits.clone()
     let amount = std.num.min(l.active_budget_ms - s.usage.active_ms, l.operation_timeout_ms + l.cleanup_timeout_ms)
     s.usage.active_ms += amount
-    let until = std.u64.saturating_sub(s.expires_at_ms ?? std.u64.MAX, now_ms())
-    (amount, std.num.min(amount - l.cleanup_timeout_ms, until))
+    let timeout = amount - l.cleanup_timeout_ms
+    if s.expires_at_ms is .Some(at) {
+        timeout = std.num.min(timeout, std.u64.saturating_sub(at, now_ms()))
+    }
+    (amount, timeout)
 }
 
 priv fn refund(mut s: RunState, amount: u64, started: u64) needs { std.sys.Clock } {
@@ -75,14 +85,14 @@ priv fn expired(s: RunState) -> bool needs { std.sys.Clock } {
     s.expires_at_ms is .Some(at) && at <= now_ms()
 }
 
-priv fn step(mut s: RunState) needs { Runtime, Store } fails { Error } {
+priv fn step(mut s: RunState, journal: Journal) needs { Runtime, Store } fails { Error } {
     if expired(s) {
         interrupt(mut s, "expired during execution")
         s.phase = .Settled(.Stopped(.Expired))
     } else if s.phase is .Ready {
-        model_turn(mut s)?
+        model_turn(mut s, journal)?
     } else if s.phase is .Tools {
-        tool_batch(mut s)?
+        tool_batch(mut s, journal)?
     } else { fail .Storage("unexpected phase") }
 }
 
@@ -90,19 +100,23 @@ priv fn step(mut s: RunState) needs { Runtime, Store } fails { Error } {
 /// A failed commit is never retried with the speculative in-memory state.
 pub fn Agent.drive(a: Agent, id: str) -> RunState needs { Store, Runtime } fails { Error } {
     let s = status(id)?
+    drive_state(a, mut s, .Durable)?
+    s
+}
+
+priv fn drive_state(a: Agent, mut s: RunState, journal: Journal) needs { Store, Runtime } fails { Error } {
     if s.binding != a { fail .Incompatible }
-    if s.is_terminal() || (!s.is_runnable(now_ms()) && !s.needs_recovery()) { return s }
+    if s.is_terminal() || (!s.is_runnable(now_ms()) && !s.needs_recovery()) { return }
     recover(mut s)?
     s.generation += 1
-    checkpoint(mut s)?
+    checkpoint(mut s, journal)?
     while s.is_runnable(now_ms()) {
-        let result = try step(mut s)
+        let result = try step(mut s, journal)
         if result is .Err(e) {
             handle_error(mut s, e)?
         }
-        checkpoint(mut s)?
+        checkpoint(mut s, journal)?
     }
-    s
 }
 
 priv fn handle_error(mut s: RunState, e: Error) fails { Error } {
@@ -139,15 +153,22 @@ pub fn Conversation.resolve(mut c: Conversation, id: str, r: Resolution) fails {
 }
 
 pub fn Agent.resume(a: Agent, mut c: Conversation) -> std.json.Value needs { Runtime } fails { Error } {
-    let .Some(s) = c.last_run else { fail .NotFound }
-    if s.conversation_id != c.id { fail .Incompatible }
-    provide { Store.Memory } {
-        Store.commit([run_write(s, .None)])?
-        let next = a.drive(s.id)?
-        for i in c.published..next.history.len() { c.history.push(next.history[i].clone()) }
-        c.published = next.history.len()
-        c.last_run = .Some(next.clone())
-        next.output()?
+    let .Some(s) = std.mem.replace(mut c.last_run, .None) else { fail .NotFound }
+    let result = try {
+        if s.conversation_id != c.id { fail Error.Incompatible }
+        validate_root(s)?
+        provide { Store.Memory } {
+            drive_state(a, mut s, .Local)?
+        }
+        for i in c.published..s.history.len() { c.history.push(s.history[i].clone()) }
+        c.published = s.history.len()
+        s.output()?
+    }
+    // Retain waits and failed outcomes just as we do for completed runs.
+    c.last_run = .Some(s)
+    match move result {
+        .Ok(v) => v
+        .Err(e) => fail e
     }
 }
 

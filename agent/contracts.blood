@@ -93,7 +93,29 @@ pub layer Progress.Quiet: Progress {
 priv fn valid_id(s: str) -> bool { !s.is_empty() && s.len() <= 256 }
 
 priv fn bounded(v: std.json.Value) -> bool {
-    (try std.json.decode_value_bytes(v.encode(), 64)).is_ok()
+    valid_value(v, 64)
+}
+
+// A Value already has typed containers and strings. Only number tokens
+// retain raw text. Check that text and the depth without a JSON round trip.
+priv fn valid_value(v: std.json.Value, room: u64) -> bool {
+    match v {
+        .Null | .Bool(_) | .Str(_) => true
+        .Number(n) => {
+            let at: u64 = 0
+            std.json.lex(n.text, mut at) is .Number && at == n.text.len()
+        }
+        .List(items) => {
+            if room == 0 { return false }
+            for i in 0..items.len() { if !valid_value(items[i], room - 1) { return false } }
+            true
+        }
+        .Object { keys, values } => {
+            if room == 0 || keys.len() != values.len() { return false }
+            for i in 0..values.len() { if !valid_value(values[i], room - 1) { return false } }
+            true
+        }
+    }
 }
 
 pub fn Agent.validate(a: Agent) fails { Error } {

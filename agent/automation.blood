@@ -171,9 +171,9 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
             let outcome = OccurrenceOutcome.SkippedOverlap
             if !overlap {
                 if count >= options.max_in_flight { report.at_capacity = true; break }
-                let (id, write) = accept(item.binding, schedule.conversation_id, key, schedule.input, .None)?
-                let .Some(insert) = write else { fail .Conflict }
-                writes.push(insert)
+                let (id, inserts) = accept(item.binding, schedule.conversation_id, key, schedule.input, .None)?
+                if inserts.is_empty() { fail .Conflict }
+                for insert in move inserts { writes.push(insert) }
                 let _ = busy.insert(schedule.conversation_id.clone())
                 item.last_run_id = .Some(id.clone())
                 outcome = .Admitted(id)

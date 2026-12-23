@@ -9,11 +9,11 @@ pub fn Agent.new_run(a: Agent, id: str, conversation_id: str, key: str, input: s
     }
     let first = HistoryEntry.Input(input.clone())
     let cap = a.limits.max_context_bytes
-    if std.json.encode(first).len() + 2 > cap { fail .Input("input exceeds context limit") }
+    if json_size(first) + 2 > cap { fail .Input("input exceeds context limit") }
     let start = previous.len()
     let used: u64 = 2
     while start > 0 {
-        let size = std.json.encode(previous[start - 1]).len()
+        let size = json_size(previous[start - 1])
         if size > cap - used { break }
         start -= 1
         used += size
@@ -82,11 +82,11 @@ pub fn RunState.resolve(mut s: RunState, id: str, r: Resolution) fails { Error }
                 }
             }
             .Input(value) if !settled && op.status is .Waiting(.Input(_)) => {
-                if !bounded(value) || value.encode().len() > cap { fail .Input("reply exceeds limit") }
+                if !bounded(value) || json_size(value) > cap { fail .Input("reply exceeds limit") }
                 op.status = .Complete(.{ call_id: id.clone(), value: value.clone() })
             }
             .Reconcile(result) if op.status is .Unknown(_) => {
-                if result.call_id != id || !bounded(result.value) || result.value.encode().len() > cap {
+                if result.call_id != id || !bounded(result.value) || json_size(result.value) > cap {
                     fail .Input("invalid reconciliation")
                 }
                 op.status = .Complete(result.clone())
@@ -129,7 +129,7 @@ pub fn RunState.enqueue(mut s: RunState, key: str, instruction: str, at_ms: u64)
     }
     if s.is_terminal() || (s.expires_at_ms is .Some(t) && t <= at_ms) { fail .NotWaiting }
     pinned.push(.Steering(item.clone()))
-    if pinned.len() > 129 || std.json.encode(pinned).len() > s.binding.limits.max_context_bytes {
+    if pinned.len() > 129 || json_size(pinned) > s.binding.limits.max_context_bytes {
         fail .Input("steering exceeds context limit")
     }
     s.queued.push(item)

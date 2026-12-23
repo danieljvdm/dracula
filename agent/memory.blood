@@ -92,7 +92,7 @@ pub fn MemoryPolicy.retrieve(policy: MemoryPolicy, conversation: str, query: Vec
     for hit in ranked {
         if out.len() >= policy.max_items { break }
         let item = json(hit.item)?
-        let size = item.encode().len() + 1
+        let size = json_size(item) + 1
         if used + size > policy.max_bytes { continue }
         used += size
         out.push(item)
@@ -102,7 +102,7 @@ pub fn MemoryPolicy.retrieve(policy: MemoryPolicy, conversation: str, query: Vec
 
 priv fn recall(s: RunState, entries: Vec<HistoryEntry>) -> Vec<std.json.Value> needs { Store } fails { Error } {
     let .Some(p) = s.binding.memory else { return [] }
-    let room = std.u64.saturating_sub(s.binding.limits.max_context_bytes, std.json.encode(entries).len())
+    let room = std.u64.saturating_sub(s.binding.limits.max_context_bytes, json_size(entries))
     let policy = MemoryPolicy { max_bytes: std.num.min(room, p.max_bytes), ..p }
     policy.retrieve(s.conversation_id, [])?
 }

@@ -86,7 +86,7 @@ priv fn finish_child(mut root: RunState, index: u64, c: AttachedChild) fails { E
     replace_usage(mut root.child_usage, reserve, c.state.usage)
     let value = json(result)?
     let failed = !(result.outcome is .Completed(_))
-    if !bounded(value) || value.encode().len() > root.binding.limits.max_tool_output_bytes {
+    if !bounded(value) || json_size(value) > root.binding.limits.max_tool_output_bytes {
         value = .Null
         failed = true
     }
@@ -110,17 +110,21 @@ priv fn child_checkpoint(mut child: RunState, parent: ParentRun) needs { Store }
     fail .Stale
 }
 
-priv fn advance_child(mut root: RunState, index: u64, id: str) needs { Runtime, Store } fails { Error } {
+priv fn advance_child(mut root: RunState, index: u64, id: str, journal: Journal) needs { Runtime, Store } fails { Error } {
     for i in 0..root.children.len() {
         if root.children[i].state.id != id { continue }
         let child = root.children[i].state.clone()
         let before = child.revision
         child.generation = root.generation
-        let result = try step(mut child)
+        let result = try step(mut child, journal)
         if child.revision != before {
-            let updated = status(root.id)?
-            if updated.generation != root.generation || updated.revision != root.revision + 1 { fail .Stale }
-            root.revision = updated.revision
+            if journal is .Local {
+                advance_revision(mut root)?
+            } else {
+                let updated = status(root.id)?
+                if updated.generation != root.generation || updated.revision != root.revision + 1 { fail .Stale }
+                root.revision = updated.revision
+            }
         }
         if result is .Err(e) { handle_error(mut child, e)? }
         child.revision += 1

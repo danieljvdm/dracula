@@ -97,23 +97,57 @@ priv fn restore(r: Record) -> RunState fails { Error } {
     let s = std.json.decode<RunState>(r.data) catch {
         std.json.Bad { .. } => fail .Storage("unreadable checkpoint")
     }
-    if s.version != 1 { fail .Incompatible }
-    if s.parent.is_some() || s.id != r.id || s.conversation_id != r.group || s.revision != r.revision ||
-        s.history.is_empty() || s.history[0] != HistoryEntry.Input(s.input.clone()) {
+    if s.id != r.id || s.conversation_id != r.group || s.revision != r.revision {
         fail .Storage("inconsistent checkpoint")
     }
+    validate_root(s)?
+    if s.version == 2 && !s.prior_context.is_empty() { fail .Storage("duplicate prior context") }
     s
+}
+
+priv fn validate_root(s: RunState) fails { Error } {
+    if s.version != 1 && s.version != 2 { fail .Incompatible }
+    if s.parent.is_some() || s.history.is_empty() || s.history[0] != HistoryEntry.Input(s.input.clone()) {
+        fail .Storage("inconsistent checkpoint")
+    }
+}
+
+priv fn advance_revision(mut s: RunState) fails { Error } {
+    if s.revision == std.u64.MAX { fail .Storage("revision exhausted") }
+    s.revision += 1
 }
 
 priv fn persist(mut s: RunState) needs { Store } fails { Error } {
     let revision = s.revision
-    if revision == std.u64.MAX { fail .Storage("revision exhausted") }
-    s.revision += 1
-    Store.commit([run_write(s, .Some(revision))])?
+    advance_revision(mut s)?
+    // Version 1 embeds its history prefix. Version 2 wrote that immutable
+    // prefix once at acceptance and keeps it out of every subsequent write.
+    let write = if s.version == 2 {
+        let prior = std.mem.take(mut s.prior_context)
+        let row = run_write(s, .Some(revision))
+        s.prior_context = prior
+        row
+    } else { run_write(s, .Some(revision)) }
+    Store.commit([write])?
 }
 
 pub fn status(id: str) -> RunState needs { Store } fails { Error } {
-    restore(Store.read("runs", id)?)?
+    let s = restore(Store.read("runs", id)?)?
+    if s.version == 2 {
+        let row = match (try Store.read("prior_context", id)) {
+            .Ok(value) => value
+            .Err(.NotFound) => fail .Storage("missing prior context")
+            .Err(e) => fail e.clone()
+        }
+        if row.id != id || row.group != s.conversation_id || row.revision != 0 {
+            fail .Storage("inconsistent prior context")
+        }
+        s.prior_context = std.json.decode<Vec<HistoryEntry>>(row.data) catch {
+            std.json.Bad { .. } => fail .Storage("unreadable prior context")
+        }
+        if s.prior_context.is_empty() { fail .Storage("empty prior context") }
+    }
+    s
 }
 
 pub fn history(conversation_id: str) -> Vec<HistoryEntry> needs { Store } fails { Error } {
@@ -126,7 +160,7 @@ pub fn history(conversation_id: str) -> Vec<HistoryEntry> needs { Store } fails 
 }
 
 priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, expires_at_ms: Option<u64>)
-    -> (str, Option<Write>) needs { Store, std.sys.Random } fails { Error } {
+    -> (str, Vec<Write>) needs { Store, std.sys.Random } fails { Error } {
     a.validate()?
     if key.is_empty() || key.len() > 1024 || conversation.is_empty() || conversation.len() > 1024 {
         fail .Input("conversation and request key must be 1..1024 bytes")
@@ -137,7 +171,7 @@ priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, exp
         let s = restore(row)?
         if s.key == key {
             if s.input != input || s.binding != a || s.expires_at_ms != expires_at_ms { fail .Conflict }
-            return (s.id.clone(), .None)
+            return (s.id.clone(), [])
         }
         if !s.is_terminal() || s.has_uncertainty() { busy = true }
         for entry in s.history { previous.push(entry.clone()) }
@@ -145,13 +179,23 @@ priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, exp
     if busy { fail .Busy }
     let id = new_id()?
     let state = a.new_run(id, conversation, key, input, previous, expires_at_ms)?
-    (id, .Some(run_write(state, .None)))
+    let writes: Vec<Write> = []
+    if !state.prior_context.is_empty() {
+        state.version = 2
+        writes.push(.{ expected: .None, record: .{
+            collection: "prior_context", id: id.clone(), group: conversation.clone(),
+            revision: 0, data: std.json.encode(state.prior_context)
+        } })
+        state.prior_context.clear()
+    }
+    writes.push(run_write(state, .None))
+    (id, writes)
 }
 
 pub fn Agent.submit(a: Agent, conversation: str, key: str, input: std.json.Value, expires_at_ms: Option<u64>)
     -> str needs { Store, std.sys.Random } fails { Error } {
-    let (id, write) = accept(a, conversation, key, input, expires_at_ms)?
-    if write is .Some(w) { Store.commit([w.clone()])? }
+    let (id, writes) = accept(a, conversation, key, input, expires_at_ms)?
+    if !writes.is_empty() { Store.commit(writes)? }
     id
 }
 

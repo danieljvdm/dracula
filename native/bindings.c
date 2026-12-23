@@ -109,6 +109,11 @@ int ab_write(Store *s, const uint8_t *collection, size_t cn, const uint8_t *id, 
              int64_t expected) {
     const char *sql = expected < 0 ?
         "INSERT INTO agent_records VALUES(?1,?2,?3,?4,?5) ON CONFLICT(collection,id) DO NOTHING" :
+        // A run's conversation is immutable. Keep the bucket index out
+        // of checkpoint updates, and reject a mismatched conversation.
+        cn == 4 && memcmp(collection, "runs", 4) == 0 ?
+        "UPDATE agent_records SET revision=?4,body=?5"
+        " WHERE collection=?1 AND id=?2 AND bucket=?3 AND revision=?6" :
         "UPDATE agent_records SET bucket=?3,revision=?4,body=?5"
         " WHERE collection=?1 AND id=?2 AND revision=?6";
     sqlite3_stmt *q = NULL;

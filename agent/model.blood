@@ -1,47 +1,52 @@
 namespace agent
 
+@inline
+priv fn entry_at(s: RunState, index: u64) -> view HistoryEntry from { s } {
+    if index < s.prior_context.len() { s.prior_context[index] }
+    else { s.history[index - s.prior_context.len()] }
+}
+
 /// Select complete exchanges. Optional history is a contiguous suffix after pinning
 /// the current input, steering instructions and last exchange.
 pub fn RunState.context(s: RunState) -> Vec<HistoryEntry> fails { Error } {
     let size = s.prior_context.len()
-    let all_entries = s.prior_context.clone()
+    let total = size + s.history.len()
     let last = std.u64.MAX
-    for entry in s.history {
-        if entry is .Exchange { .. } { last = all_entries.len() }
-        all_entries.push(entry.clone())
+    for i in 0..s.history.len() {
+        if s.history[i] is .Exchange { .. } { last = size + i }
     }
     let anchor = std.u64.MAX
     let floor: u64 = 0
-    for i in 0..all_entries.len() {
-        if all_entries[i] is .Compaction { kept, .. } {
+    for i in 0..total {
+        if entry_at(s, i) is .Compaction { kept, .. } {
             anchor = i
             floor = std.u64.saturating_sub(i, kept)
         }
     }
-    let keep: Vec<bool> = []
+    let keep: Vec<bool> = Vec.with_capacity(total)
     let room = s.binding.limits.max_context_bytes - 1
-    for i in 0..all_entries.len() {
-        let pin = i == anchor || i == size || i == last || (i > size && all_entries[i] is .Steering(_))
+    for i in 0..total {
+        let pin = i == anchor || i == size || i == last || (i > size && entry_at(s, i) is .Steering(_))
         if pin {
-            let cost = std.json.encode(all_entries[i]).len() + 1
+            let cost = json_size(entry_at(s, i)) + 1
             if cost > room { fail .Input("required history exceeds context limit") }
             room -= cost
         }
         keep.push(pin)
     }
-    let at = all_entries.len()
+    let at = total
     while at > 0 {
         at -= 1
         if at < floor { break }
-        if keep[at] || all_entries[at] is .Compaction { .. } { continue }
-        let cost = std.json.encode(all_entries[at]).len() + 1
+        if keep[at] || entry_at(s, at) is .Compaction { .. } { continue }
+        let cost = json_size(entry_at(s, at)) + 1
         if cost > room { break }
         room -= cost
         keep[at] = true
     }
-    let out: Vec<HistoryEntry> = []
-    if anchor < all_entries.len() { out.push(all_entries[anchor].clone()) }
-    for i in 0..all_entries.len() { if keep[i] && i != anchor { out.push(all_entries[i].clone()) } }
+    let out: Vec<HistoryEntry> = Vec.with_capacity(total)
+    if anchor < total { out.push(entry_at(s, anchor).to_owned()) }
+    for i in 0..total { if keep[i] && i != anchor { out.push(entry_at(s, i).to_owned()) } }
     out
 }
 
@@ -53,34 +58,34 @@ priv fn charge(mut u: Usage, mut high: TokenUsage, snapshot: TokenUsage) fails {
     if decreased { fail .Provider("usage decreased") }
 }
 
-priv fn collect(mut s: RunState, events: Vec<ModelEvent>) -> ModelResponse needs { Progress } fails { Error } {
+priv fn collect(mut s: RunState, move events: Vec<ModelEvent>) -> ModelResponse needs { Progress } fails { Error } {
     let high = TokenUsage {}
     let cap = s.binding.limits.max_response_bytes
     let bytes: u64 = 0
     let result: Option<ModelResponse> = .None
-    for event in events {
+    for event in move events {
         if result.is_some() { fail .Provider("event after response") }
-        match event {
+        match move event {
             .TextDelta(text) => {
                 bytes += text.len()
                 if bytes > cap { fail .Provider("stream too large") }
-                Progress.emit(s.id, .TextDelta(text.clone()))
+                Progress.emit(s.id, .TextDelta(text))
             }
             .ReasoningDelta(text) => {
                 bytes += text.len()
                 if bytes > cap { fail .Provider("stream too large") }
-                Progress.emit(s.id, .ReasoningDelta(text.clone()))
+                Progress.emit(s.id, .ReasoningDelta(text))
             }
             .Usage(u) => charge(mut s.usage, mut high, u)?
-            .Failure(message) => fail .Provider(message.clone())
+            .Failure(message) => fail .Provider(message)
             .Response(r) => {
                 charge(mut s.usage, mut high, r.usage)?
-                if std.json.encode(r).len() > cap { fail .ModelOutput("response too large") }
-                result = .Some(r.clone())
+                if json_size(r) > cap { fail .ModelOutput("response too large") }
+                result = .Some(r)
             }
         }
     }
-    let .Some(r) = result else { fail .Provider("stream ended without response") }
+    let .Some(r) = move result else { fail .Provider("stream ended without response") }
     r
 }
 
@@ -92,7 +97,7 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
             for call in prior { let _ = ids.insert(call.id.clone()) }
         }
     }
-    let ops: Vec<Operation> = []
+    let ops: Vec<Operation> = Vec.with_capacity(calls.len())
     for call in calls {
         if !valid_id(call.id) || !ids.insert(call.id.clone()) { fail .ModelOutput("invalid or repeated call ID") }
         let found = for spec in s.binding.tools {
@@ -114,8 +119,8 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
 }
 
 priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, std.tasks.Tasks } fails { Error } {
-    with_timeout(std.time.millis(request.timeout_ms.to_i64())) {
-        Model.stream(request)?
+    timed(request.timeout_ms) {
+        try Model.stream(request)
     } catch {
         std.tasks.Timeout { .. } => fail .Provider("model timeout")
         _ => fail .Provider("model request failed")
@@ -123,15 +128,15 @@ priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, std.tasks
 }
 
 priv fn cleanup_model(id: str, timeout: u64) needs { Model, std.tasks.Tasks } fails { Error } {
-    with_timeout(std.time.millis(timeout.to_i64())) {
-        Model.cleanup(id)?
+    timed(timeout) {
+        try Model.cleanup(id)
     } catch {
         std.tasks.Timeout { .. } => fail .Provider("cleanup timeout")
         _ => fail .Provider("model cleanup failed")
     }
 }
 
-priv fn model_turn(mut s: RunState) needs { Runtime, Store } fails { Error } {
+priv fn model_turn(mut s: RunState, journal: Journal) needs { Runtime, Store } fails { Error } {
     if exhausted(s, true, 0) is .Some(reason) { fail .Stopped(reason) }
     for item in s.queued { s.history.push(.Steering(item.clone())) }
     s.queued.clear()
@@ -140,14 +145,14 @@ priv fn model_turn(mut s: RunState) needs { Runtime, Store } fails { Error } {
     let plan = plan_turn(s, history, derived)?
     if plan.compact {
         history.push(.Input(.Str(plan.prompt.clone())))
-        if std.json.encode(history).len() + std.json.encode(derived).len() > s.binding.limits.max_context_bytes {
+        if json_size(history) + json_size(derived) > s.binding.limits.max_context_bytes {
             fail .Input("summary prompt exceeds context limit")
         }
     }
     let (amount, timeout) = reserve(mut s)
     s.usage.model_calls += 1
     s.phase = .ModelInFlight
-    checkpoint(mut s)?
+    checkpoint(mut s, journal)?
     let binding = s.binding.clone()
     if plan.compact {
         binding.output_schema = std.json.Value.parse(r#"{"type":"string"}"#) ?? .Bool(true)
@@ -168,9 +173,9 @@ priv fn model_turn(mut s: RunState) needs { Runtime, Store } fails { Error } {
     }
     if expired(s) { fail .Stopped(.Expired) }
     if cleanup is .Err(e) { fail e }
-    let r = match response {
-        .Ok(value) => value.clone()
-        .Err(e) => fail e.clone()
+    let r = match move response {
+        .Ok(value) => value
+        .Err(e) => fail e
     }
     let max_tokens = s.binding.limits.max_tokens
     if s.usage.input_tokens > max_tokens || s.usage.output_tokens > max_tokens - s.usage.input_tokens {
@@ -188,7 +193,7 @@ priv fn model_turn(mut s: RunState) needs { Runtime, Store } fails { Error } {
             }
             s.pending_response = .None
             s.phase = .Settled(.Completed(value.clone()))
-            s.history.push(.Exchange { response: r.clone(), results: [] })
+            s.history.push(.Exchange { response: r, results: [] })
         }
         .Tools(calls) => {
             let ops = prepare(s, calls)?

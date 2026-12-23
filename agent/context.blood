@@ -29,9 +29,9 @@ priv struct TurnPlan { tokens: u64, compact: bool = false, kept: u64 = 0, prompt
 priv fn plan_turn(s: RunState, history: Vec<HistoryEntry>, derived: Vec<std.json.Value>) -> TurnPlan fails { Error } {
     let left = s.binding.limits.max_tokens - s.usage.input_tokens - s.usage.output_tokens
     let .Some(w) = s.binding.context_window else { return .{ tokens: left } }
-    let overhead = s.binding.instructions.len() + std.json.encode(s.binding.tools).len() +
-        s.binding.output_schema.encode().len() + std.json.encode(derived).len()
-    let bytes = std.json.encode(history).len()
+    let overhead = s.binding.instructions.len() + json_size(s.binding.tools) +
+        json_size(s.binding.output_schema) + json_size(derived)
+    let bytes = json_size(history)
     let estimate = (overhead + bytes + 2) / 3
     let plan = TurnPlan { tokens: std.num.min(left, std.u64.saturating_sub(w.tokens, estimate)) }
     if estimate >= w.tokens - w.reserve_tokens && s.usage.model_calls + 1 < s.binding.limits.max_model_calls &&
@@ -40,7 +40,7 @@ priv fn plan_turn(s: RunState, history: Vec<HistoryEntry>, derived: Vec<std.json
         let cost: u64 = 0
         while at > 0 {
             if history[at - 1] is .Compaction { .. } { break }
-            let n = std.json.encode(history[at - 1]).len() + 1
+            let n = json_size(history[at - 1]) + 1
             if cost > 0 && (cost + n) / 3 > w.keep_recent_tokens { break }
             at -= 1
             cost += n

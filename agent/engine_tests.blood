@@ -277,6 +277,20 @@ test "child waits within the parent fence and returns unused budget" {
         assert done.usage.tool_calls == 2 && done.child_usage.tool_calls == 1
         assert done.children[0].result()?.outcome is .Completed(.Str("evidence"))
         assert done.children[0].state.id == child_id
+
+        // Local checkpoints still fence parent and child progress in order.
+        let c = Conversation.new("local")
+        assert (try a.run(mut c, .Null)) is .Err(.Waiting)
+        let .Some(local) = std.mem.replace(mut c.last_run, .None) else { fail Error.NotFound }
+        let local_id = local.children[0].state.id.clone()
+        local.resolve_child(local_id, "question", .Input(.Str("approved")))?
+        c.last_run = .Some(local)
+        assert a.resume(mut c)? == std.json.Value.Str("plan")
+        let .Some(final_run) = c.last_run else { fail Error.NotFound }
+        // The store commits one additional transaction on resolve_child.
+        assert final_run.revision + 1 == done.revision
+        assert final_run.children[0].state.revision == done.children[0].state.revision
+        assert final_run.usage.tool_calls == done.usage.tool_calls
     }
 }
 

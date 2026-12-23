@@ -40,6 +40,8 @@ An in-memory wait raises `agent.Error.Waiting`. Inspect `c.last_run`, call `c.re
 
 ## A workflow across restarts
 
+Current builds can resume version 1 Blood checkpoints. New runs with prior conversation history use version 2 and require this build or later. See [storage compatibility](PORT.md#operational-boundaries) before upgrading.
+
 Build with `make build`. Use a fresh path for each walkthrough. Each invocation opens the same database, uses the same request key and prints its checkpoint as JSON.
 
 ```sh

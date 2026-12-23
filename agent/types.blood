@@ -190,6 +190,15 @@ pub fn RunState.output(s: RunState) -> std.json.Value fails { Error } {
     }
 }
 
+// The JSON writer counts bytes past the end of its destination. Size
+// checks use the exact same escaping and framing without allocating a string.
+priv fn json_size<T: std.Json>(value: T) -> u64 {
+    let out: [u8; 0] = []
+    let bytes: u64 = 0
+    std.Json.to_json(value, mut out, mut bytes)
+    bytes
+}
+
 pub fn json<T: std.Json>(v: T) -> std.json.Value fails { Error } {
     std.json.Value.parse(std.json.encode(v)) catch { std.json.Bad { .. } => fail .Input("invalid JSON") }
 }

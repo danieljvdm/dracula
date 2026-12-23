@@ -42,7 +42,7 @@ pub fn Host.poll(h: Host, limit: u64) -> Poll needs { Store, Runtime } fails { E
             report.incompatible.push(id.clone())
             continue
         }
-        let _ = a.drive(id)?
+        drive_state(a, mut s, .Durable)?
         report.advanced.push(id.clone())
     }
     report

@@ -1,14 +1,15 @@
 namespace agent
 
 priv fn authorized(ctx: ToolContext) -> bool needs { Tools, std.tasks.Tasks } {
-    with_timeout(std.time.millis(ctx.timeout_ms.to_i64())) {
-        Tools.authorize(ctx)
-    } catch { std.tasks.Timeout { .. } => false }
+    let allowed: Option<bool> = try timed(ctx.timeout_ms) {
+        Result.Ok(Tools.authorize(ctx))
+    }
+    allowed ?? false
 }
 
 priv fn execute_tool(ctx: ToolContext) -> ToolOutput needs { Tools, std.tasks.Tasks } fails { Error } {
-    with_timeout(std.time.millis(ctx.timeout_ms.to_i64())) {
-        Tools.execute(ctx)?
+    timed(ctx.timeout_ms) {
+        try Tools.execute(ctx)
     } catch {
         std.tasks.Timeout { .. } => fail .Tool("tool timeout")
         _ => fail .Tool("tool execution failed")
@@ -16,8 +17,8 @@ priv fn execute_tool(ctx: ToolContext) -> ToolOutput needs { Tools, std.tasks.Ta
 }
 
 priv fn cleanup_tool(ctx: ToolContext, timeout: u64) needs { Tools, std.tasks.Tasks } fails { Error } {
-    with_timeout(std.time.millis(timeout.to_i64())) {
-        Tools.cleanup(ctx)?
+    timed(timeout) {
+        try Tools.cleanup(ctx)
     } catch {
         std.tasks.Timeout { .. } => fail .Tool("cleanup timeout")
         _ => fail .Tool("tool cleanup failed")
@@ -32,31 +33,30 @@ priv fn outcome(ctx: ToolContext, cleanup_ms: u64) -> OperationStatus needs { To
     let is_error = output is .Failed(_)
     match output {
         .Wait(wait) => {
-            if std.json.encode(wait).len() > cap { return .Unknown("wait too large") }
+            if json_size(wait) > cap { return .Unknown("wait too large") }
             .Waiting(wait.clone())
         }
         .Complete(value) | .Failed(value) => {
-            if !bounded(value) || value.encode().len() > cap { return .Unknown("tool output exceeds limit") }
+            if !bounded(value) || json_size(value) > cap { return .Unknown("tool output exceeds limit") }
             .Complete(.{ call_id: ctx.call.id.clone(), value: value.clone(), is_error })
         }
     }
 }
 
 priv fn finish_batch(mut s: RunState) fails { Error } {
-    let results: Vec<ToolResult> = []
+    let results: Vec<ToolResult> = Vec.with_capacity(s.operations.len())
     for op in s.operations {
         let .Complete(result) = op.status else { fail .Storage("incomplete operation") }
         results.push(result.clone())
     }
-    let .Some(r) = s.pending_response else { fail .Storage("missing tool turn") }
-    s.history.push(.Exchange { response: r.clone(), results })
+    let .Some(r) = std.mem.replace(mut s.pending_response, .None) else { fail .Storage("missing tool turn") }
+    s.history.push(.Exchange { response: r, results })
     s.operations.clear()
-    s.pending_response = .None
     s.phase = .Ready
 }
 
 /// Commit the intents for a bounded window before starting any external work.
-priv fn tool_batch(mut s: RunState) needs { Runtime, Store } fails { Error } {
+priv fn tool_batch(mut s: RunState, journal: Journal) needs { Runtime, Store } fails { Error } {
     let now = now_ms()
     let l = s.binding.limits.clone()
     let count: u64 = 0
@@ -66,7 +66,7 @@ priv fn tool_batch(mut s: RunState) needs { Runtime, Store } fails { Error } {
         let op = s.operations[i]
         if op.status is .Child(id) {
             let child_id = id.clone()
-            advance_child(mut s, i, child_id)?
+            advance_child(mut s, i, child_id, journal)?
             return
         }
         if op.status is .Waiting(.Until(t)) && t <= now {
@@ -90,7 +90,7 @@ priv fn tool_batch(mut s: RunState) needs { Runtime, Store } fails { Error } {
     }
     let (amount, timeout) = reserve(mut s)
     let started = std.sys.Clock.now()
-    let jobs: Vec<ToolContext> = []
+    let jobs: Vec<ToolContext> = Vec.with_capacity(indices.len())
     for i in indices {
         let op = s.operations[i]
         let ctx = ToolContext {
@@ -115,7 +115,7 @@ priv fn tool_batch(mut s: RunState) needs { Runtime, Store } fails { Error } {
     for ctx in mut jobs { ctx.timeout_ms = timeout - elapsed }
     for i in indices { s.operations[i].status = .Dispatched }
     s.usage.tool_calls += jobs.len()
-    checkpoint(mut s)?
+    checkpoint(mut s, journal)?
     Progress.emit(s.id, .ToolsStarted(jobs.len()))
     let statuses = std.tasks.par_map<ToolContext, OperationStatus>(jobs) { ctx => outcome(ctx, l.cleanup_timeout_ms) }
     refund(mut s, amount, started)
