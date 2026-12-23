@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import hashlib
+from itertools import permutations
 import json
 from math import ceil
 import os
@@ -17,7 +18,6 @@ from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 BLOCKS = 8
-ENGINES = ("rust", "blood")
 
 
 class Case(NamedTuple):
@@ -51,13 +51,16 @@ def output(cmd, cwd, env=None):
     return subprocess.check_output(cmd, cwd=cwd, env=env, text=True, timeout=120).strip()
 
 
-def build(roots, tmp, out):
-    dirs = {engine: tmp / engine for engine in ENGINES}
+def build(roots, tmp, out, before=None):
+    if before:
+        roots = dict(roots, before=roots["blood"])
+    dirs = {engine: tmp / engine for engine in roots}
     revisions = {}
     for engine, repo in roots.items():
         dest = dirs[engine]
         dest.mkdir()
-        revisions[engine] = output(["git", "rev-parse", "HEAD"], repo)
+        ref = before if engine == "before" else "HEAD"
+        revisions[engine] = output(["git", "rev-parse", "--verify", "--end-of-options", ref + "^{commit}"], repo)
         with tempfile.TemporaryFile() as archive:
             subprocess.run(["git", "archive", revisions[engine]], cwd=repo,
                            stdout=archive, check=True, timeout=60)
@@ -74,6 +77,12 @@ def build(roots, tmp, out):
         "blood": [str(blood), "build", "examples.matched.main", "--release", "--opt", "3",
                   "-o", str(bins["blood"])],
     }
+    if before:
+        # Each version must compile the driver matching its tool argument API.
+        previous = dirs["before"] / "benchmarks/matched.blood"
+        shutil.copyfile(previous, dirs["before"] / "examples/matched.blood")
+        bins["before"] = tmp / "before-driver"
+        commands["before"] = [*commands["blood"][:-1], str(bins["before"])]
     meta = {
         "revisions": revisions,
         "platform": platform.platform(),
@@ -85,9 +94,11 @@ def build(roots, tmp, out):
         "harness_sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                            for p in (HERE / "matched.rs", HERE / "matched.blood", Path(__file__))},
         "workers": 4,
-        "blocks": BLOCKS,
+        "blocks": 12 if before else BLOCKS,
         "cases": [case._asdict() for case in CASES],
     }
+    if before:
+        meta["harness_sha256"]["previous.blood"] = hashlib.sha256(previous.read_bytes()).hexdigest()
     for engine, command in commands.items():
         print(f"Building {engine} {revisions[engine][:10]}", flush=True)
         with (out / f"{engine}-build.log").open("w") as log:
@@ -99,15 +110,18 @@ def build(roots, tmp, out):
 
 
 def measure(bins, tmp, out):
-    data = {case.name: {engine: [] for engine in ENGINES} for case in CASES}
+    engines = tuple(bins)
+    orders = list(permutations(engines))
+    blocks = 12 if "before" in bins else BLOCKS
+    data = {case.name: {engine: [] for engine in engines} for case in CASES}
     env = dict(os.environ, BLOOD_THREADS="4")
     with (out / "samples.jsonl").open("w") as log:
-        for b in range(BLOCKS):
-            # Rotate the first case. Within each pair alternate who goes first per block.
+        for b in range(blocks):
+            # Rotate the first case and balance every engine order per case.
             first = (b * 5) % len(CASES)
             for i in list(range(first, len(CASES))) + list(range(first)):
                 case = CASES[i]
-                order = ENGINES if (i + b) % 2 == 0 else ENGINES[::-1]
+                order = orders[(i + b) % len(orders)]
                 for engine in order:
                     with tempfile.TemporaryDirectory(dir=tmp) as db:
                         args = [case.mode, case.rounds, case.width, case.seed,
@@ -118,7 +132,7 @@ def measure(bins, tmp, out):
                     data[case.name][engine].append(samples)
                     print(json.dumps(dict(block=b + 1, case=case.name, engine=engine,
                                           ns=samples)), file=log, flush=True)
-            print(f"Finished block {b + 1}/{BLOCKS}", flush=True)
+            print(f"Finished block {b + 1}/{blocks}", flush=True)
     return data
 
 
@@ -166,13 +180,19 @@ def report(data, out):
         ratio = blood["p50_ns"] / rust["p50_ns"]
         wins = sum(b < r for r, b in zip(rust["block_medians_ns"], blood["block_medians_ns"]))
         summary[name] = dict(**row, ratio=ratio, blood_wins=wins)
+        blocks = len(blood["block_medians_ns"])
         print(f"{name:23} {rust['n']:5}  {rust['p50_ns']/1e3:10.2f} {rust['p95_ns']/1e3:10.2f} "
-              f"{blood['p50_ns']/1e3:10.2f} {blood['p95_ns']/1e3:10.2f} {ratio:6.2f}  {wins}/{BLOCKS}")
+              f"{blood['p50_ns']/1e3:10.2f} {blood['p95_ns']/1e3:10.2f} {ratio:6.2f}  {wins}/{blocks}")
+        if "before" in row:
+            old = row["before"]
+            gain = old["p50_ns"] / blood["p50_ns"]
+            print(f"  previous Blood p50 {old['p50_ns']/1e3:.2f}, p95 {old['p95_ns']/1e3:.2f}, speedup {gain:.2f}x")
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--before", help="Also run an earlier Blood commit and its matched driver in 12 balanced blocks")
     parser.add_argument("--blood", type=Path, default=HERE.parent)
     parser.add_argument("--rust", type=Path, default=HERE.parent.parent / "agent-rs")
     parser.add_argument("--out", type=Path, required=True, help="New directory for results")
@@ -182,7 +202,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(prefix="agent-bench-") as work:
         tmp = Path(work)
-        bins = build(roots, tmp, out)
+        bins = build(roots, tmp, out, args.before)
         report(measure(bins, tmp, out), out)
         wal_growth(bins, tmp, out)
 

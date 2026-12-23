@@ -1,10 +1,10 @@
-# agent-blood
+# Dracula
 
-A resumable agent engine for [Blood](https://blood-lang.org/). An agent calls a model, validates whole batches of tool calls, waits for people or deadlines, and can resume from a SQLite checkpoint. The engine, protocol parsers, tool contracts, scheduler and recovery rules are Blood code.
+Dracula is a resumable agent engine for [Blood](https://blood-lang.org/). An agent calls a model, validates whole batches of tool calls, waits for people or deadlines, and can resume from a SQLite checkpoint. The engine, protocol parsers, tool contracts, scheduler and recovery rules are Blood code.
 
 This is a port of the [agent-rs 0.3.0 library](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820). It has its own API and database format. See [port coverage](PORT.md) before migrating a workflow.
 
-See the [matched Rust and Blood benchmarks](benchmarks/optimized.md) for latency and SQLite log growth. The separate [Blood-native experiment](lab/README.md) explores borrowed JSON bytes, typed journals and crash recovery. It uses its own workspace and database format.
+See the [matched Rust and Blood benchmarks](benchmarks/borrowed.md) for latency, provider costs and the effect of local execution. The separate [Blood-native experiment](lab/README.md) explores borrowed JSON bytes, typed journals and crash recovery. It uses its own workspace and database format.
 
 ## Try it
 
@@ -36,9 +36,26 @@ pub fn main() fails { agent.Error, std.sys.IoError } {
 }
 ```
 
-The [calculator](examples/demo.blood) implements `agent.Tools` with a typed `Add` argument. Declare JSON schemas on the agent and tool specs, and use `agent.decode<T>` in `validate` to catch type errors before any tool in the batch runs. `authorize` is a separate check at dispatch. `execute` returns a completion, a model-visible failure, or an input or timer wait.
+The [calculator](examples/demo.blood) implements `agent.Tools` with a typed `Add` argument. Declare JSON schemas on the agent and tool specs, and use `agent.decode_args<T>` in `validate` to catch type errors before any tool in the batch runs. `authorize` is a separate check at dispatch. `execute` returns a completion, a model-visible failure, or an input or timer wait.
 
 An in-memory wait raises `agent.Error.Waiting`. Inspect `c.last_run`, call `c.resolve` for the exact call ID, then `assistant.resume(mut c)`. Each exchange enters conversation history once.
+
+## Tool arguments and borrowed requests
+
+`ToolCall.arguments` now holds an `agent.Arguments`. Provider streams validate one complete JSON value after assembling the fragments. Tool authors can construct and read the same type directly.
+
+```blood
+let args = agent.arguments(Add { a: 2, b: 3 })?
+let call = agent.ToolCall { id: "sum", name: "add", arguments: args }
+let input = agent.decode_args<Add>(call.arguments)?
+```
+
+- For JSON text use `agent.Arguments.parse(move text)?`. Use `agent.Arguments.null()` for a null argument. For a dynamic tree use `call.arguments.value()?`. The borrowed `raw()` preserves internal whitespace and escapes. `size()` counts encoded bytes, so internal whitespace contributes to byte limits.
+- `ModelRequest` borrows its binding, run ID and selected history. `ToolContext` borrows the call, IDs and version. Read them during the callback. To construct a model request in tests, bind the agent and entries to locals, then use `binding: assistant, history: agent.borrow_history(entries)`. Own any data that must outlive the callback.
+- `Model` and `Tools` layers may implement `fn is_local() -> bool { true }` when **every** operation, including authorization and cleanup, is synchronous, bounded and free of I/O. This skips the timer task and still rejects late results on return. Leave the default for blocking or cancellable handlers.
+- `agent.openai.body_into(api, request, mut buffer)?` writes a request into reusable `std.bytes.Bytes`. The string-returning `body` remains available.
+
+These changes affect Blood source. Saved tool arguments remain ordinary JSON values in both supported checkpoint versions. Run `python3 tests/upgrade.py` to check approvals in both directions between the previous version and the current Git commit.
 
 ## A workflow across restarts
 

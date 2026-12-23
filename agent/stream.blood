@@ -60,14 +60,19 @@ priv fn append_calls(mut pending: Vec<Pending>, list: std.json.Value) fails { ag
     }
 }
 
-priv fn calls_reply(pending: Vec<Pending>) -> agent.Reply fails { agent.Error } {
+priv fn calls_reply(move pending: Vec<Pending>) -> agent.Reply fails { agent.Error } {
     let calls: Vec<agent.ToolCall> = []
     let ids: Set<str> = []
-    for call in pending {
+    for call in move pending {
         if call.id.is_empty() || call.name.is_empty() || !ids.insert(call.id.clone()) {
             fail .Provider("missing or duplicate call identity")
         }
-        calls.push(.{ id: call.id.clone(), name: call.name.clone(), arguments: parse(call.arguments)? })
+        let Pending { id, name, arguments } = move call
+        let checked = agent.Arguments.parse(move arguments) catch {
+            agent.Error.Input(_) => fail .Provider("invalid tool arguments")
+            _ => ?
+        }
+        calls.push(.{ id, name, arguments: checked })
     }
     .Tools(calls)
 }
@@ -110,7 +115,7 @@ priv fn chat(frames: Vec<str>, raw: bool, local: bool, mut events: Vec<agent.Mod
     let .Some(u) = usage else { fail .Provider("missing usage") }
     if !done { fail .Provider("missing stream end") }
     let reply = if reason == "stop" && pending.is_empty() { final_reply(content, raw)? }
-        else if reason == "tool_calls" && !pending.is_empty() { calls_reply(pending)? }
+        else if reason == "tool_calls" && !pending.is_empty() { calls_reply(move pending)? }
         else { fail .Provider("incomplete response") }
     events.push(.Response(.{ reply, usage: u }))
 }
@@ -170,7 +175,7 @@ priv fn responses(frames: Vec<str>, mut events: Vec<agent.ModelEvent>) fails { a
                     }
                 }
                 if !arguments.is_empty() || (!streamed.is_empty() && streamed != content) { fail .Provider("stream mismatch") }
-                let reply = if pending.is_empty() { final_reply(content, false)? } else { calls_reply(pending)? }
+                let reply = if pending.is_empty() { final_reply(content, false)? } else { calls_reply(move pending)? }
                 events.push(.Response(.{ reply, usage }))
                 done = true
             }
@@ -227,4 +232,16 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
     let events = stream(.Responses, .Bool(true), wire)
     assert events[2] is .Response(r) && r.reply is .Final(v) && v.as_u64() == .Some(1)
     assert stream(.Responses, .Bool(true), wire.replace("assistant", "user"))[2] is .Failure(_)
+}
+
+test "bad or contradictory streamed arguments retain usage and never return calls" {
+    let wire = r#"data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}
+
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":1},"output":[{"type":"function_call","status":"completed","call_id":"x","name":"tool","arguments":"{}"}]}}
+
+"#
+    for bad in [wire.replace("{}", "{}[]"), wire.replace(r#""arguments":"{}""#, r#""arguments":"null""#)] {
+        let events = stream(.Responses, .Bool(true), bad)
+        assert events.len() == 2 && events[0] is .Usage(_) && events[1] is .Failure(_)
+    }
 }

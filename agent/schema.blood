@@ -51,13 +51,18 @@ priv fn size_fits(size: u64, schema: std.json.Value, lo: str, hi: str) -> bool {
     true
 }
 
+priv fn number_fits(n: f64, schema: std.json.Value) -> bool {
+    if schema.get_view("minimum") is .Some(bound) && n < (bound.as_f64() ?? n) { return false }
+    if schema.get_view("maximum") is .Some(bound) && n > (bound.as_f64() ?? n) { return false }
+    if schema.get_view("exclusiveMinimum") is .Some(bound) && n <= (bound.as_f64() ?? n) { return false }
+    if schema.get_view("exclusiveMaximum") is .Some(bound) && n >= (bound.as_f64() ?? n) { return false }
+    true
+}
+
 priv fn constraints(v: std.json.Value, schema: std.json.Value) -> bool {
     if v.is_number() {
         let .Some(n) = v.as_f64() else { return false }
-        if schema.get_view("minimum") is .Some(bound) && n < (bound.as_f64() ?? n) { return false }
-        if schema.get_view("maximum") is .Some(bound) && n > (bound.as_f64() ?? n) { return false }
-        if schema.get_view("exclusiveMinimum") is .Some(bound) && n <= (bound.as_f64() ?? n) { return false }
-        if schema.get_view("exclusiveMaximum") is .Some(bound) && n >= (bound.as_f64() ?? n) { return false }
+        if !number_fits(n, schema) { return false }
     }
     if v is .Str(text) {
         let size: u64 = 0
@@ -134,6 +139,68 @@ priv fn match_value(v: std.json.Value, schema: std.json.Value) -> bool {
     true
 }
 
+// Arguments contain exactly one validated value. Check records directly, and
+// fall back to the existing matcher for subtrees that need structural equality,
+// composition, array handling, or any future constraint.
+priv fn matches_arguments(raw: str, schema: std.json.Value) -> bool {
+    if schema is .Bool(b) { return b }
+    supports_schema(schema) && (match_cursor(std.json.Cursor.new(raw), schema) ?? false)
+}
+
+priv fn match_cursor(c: std.json.Cursor, schema: std.json.Value) -> bool fails { std.json.Bad } {
+    if schema is .Bool(b) { return b }
+    let .Object { keys, .. } = schema else { return false }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "type" | "properties" | "required" | "additionalProperties" | "description" | "title" |
+            "minProperties" | "maxProperties" | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => ()
+            _ => return match_value(c.decode<std.json.Value>()?, schema)
+        }
+    }
+    let kind = c.kind()?
+    if schema.get_view("type") is .Some(.Str(t)) {
+        let ok = match t {
+            "null" => kind is .Null
+            "boolean" => kind is .Bool
+            "string" => kind is .Str
+            "array" => kind is .Array
+            "object" => kind is .Object
+            "number" => kind is .Number
+            "integer" => kind is .Number && ((try c.as_i64()).is_ok() || (try c.as_u64()).is_ok())
+            _ => false
+        }
+        if !ok { return false }
+    }
+    if kind is .Number { return number_fits(c.as_f64()?, schema) }
+    if !(kind is .Object) { return true }
+
+    let required = schema.get_view("required")
+    let props = schema.get_view("properties")
+    let extra = schema.get_view("additionalProperties")
+    let seen: [bool; 64] = [false; 64]
+    if required is .Some(req) && req.len() > seen.len() { return match_value(c.decode<std.json.Value>()?, schema) }
+    let fields = c
+    let count: u64 = 0
+    while true {
+        let .Some(field) = fields.next_field()? else { break }
+        count += 1
+        if required is .Some(req) {
+            for i in 0..req.len() {
+                if req.at_view(i) is .Some(.Str(name)) && field.key_eq(name) { seen[i] = true }
+            }
+        }
+        // Check every occurrence of a duplicate input key. As in match_value,
+        // duplicate property definitions in the schema are last-key-wins.
+        if props is .Some(p) && p.get_view(field.key_str()?) is .Some(prop) {
+            if !match_cursor(field.value, prop)? { return false }
+        } else if extra is .Some(rest) && !match_cursor(field.value, rest)? { return false }
+    }
+    if required is .Some(req) {
+        for i in 0..req.len() { if !seen[i] { return false } }
+    }
+    size_fits(count, schema, "minProperties", "maxProperties")
+}
+
 test "schema vocabulary, numeric bounds and Unicode length" {
     let schema = std.json.Value.parse(r#"{"anyOf":[{"type":"string","maxLength":1},{"type":"integer","minimum":4}]}"#)?
     assert matches_schema(.Str("🦀"), schema)
@@ -144,4 +211,41 @@ test "schema vocabulary, numeric bounds and Unicode length" {
     assert !supports_schema(unsupported)
     let a = Agent { id: "x", input_schema: unsupported }
     assert (try a.validate()) is .Err(.Config(_))
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn check_record(raw: str, schema: std.json.Value) -> bool {
+    matches_arguments(raw, schema)
+}
+
+test "argument schema accepts typed records without building a tree" {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"n":{"type":"integer","minimum":0},"date":{"type":"string"}},"required":["n","date"],"additionalProperties":false}"#)?
+    assert check_record(r#"{"date":"a string too long for inline storage","\u006e":23}"#, schema)
+    assert !check_record(r#"{"n":1,"n":2}"#, schema)
+    assert !check_record(r#"{"n":-5,"n":4,"date":"ok"}"#, schema)
+    assert !check_record(r#"{"n":1,"date":"ok","extra":false}"#, schema)
+}
+
+test "argument schema agrees with the existing matcher on duplicate keys, bounds and fallback" {
+    let schemas: Vec<str> = [
+        "true", "false", "{}", r#"{"type":"integer"}"#, r#"{"type":"number","exclusiveMinimum":-1,"maximum":2}"#,
+        r#"{"type":"object","properties":{"x":{"type":"integer","minimum":0}},"required":["x","x"],"additionalProperties":false}"#,
+        r#"{"properties":{"x":false,"x":{"type":"number","exclusiveMaximum":1}},"additionalProperties":{"type":"string"}}"#,
+        r#"{"type":"object","minProperties":1,"maxProperties":1,"properties":{"x":{"enum":[1,"🦀"]}}}"#,
+        r#"{"properties":{"x":{"type":"string","minLength":1,"maxLength":1}}}"#,
+        r#"{"oneOf":[{"const":null},{"type":"array","items":{"not":{"const":0}}}]}"#,
+        r#"{"properties":{"x":{"pattern":"unsupported"}}}"#
+    ]
+    let inputs: Vec<str> = [
+        "null", "true", "0", "-0", "1.0", "1e0", "-1", "1e309", "-9223372036854775808", "-9223372036854775809",
+        "18446744073709551615", "18446744073709551616", "[]", "[0,1]", "[1,2]", "{}", r#"{"x":1}"#, r#"{"x":2.0}"#,
+        r#"{"x":-1,"x":0}"#, r#"{"x":0,"\u0078":-1}"#, r#"{"x":0,"x":1}"#, r#"{"x":0,"other":"ok"}"#,
+        r#"{"x":"🦀"}"#, r#"{"x":"\ud83e\udd80"}"#, r#"{"x":"éé"}"#, r#"{"x":[]}"#, r#"{"x":{}}"#
+    ]
+    for source in schemas {
+        let schema = std.json.Value.parse(source)?
+        for raw in inputs {
+            assert matches_arguments(raw, schema) == matches_schema(std.json.Value.parse(raw)?, schema)
+        }
+    }
 }

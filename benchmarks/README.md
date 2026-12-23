@@ -1,6 +1,6 @@
-# agent-rs and agent-blood latency
+# agent-rs and Dracula latency
 
-**[See the optimized engine results](optimized.md)** for a three-way comparison with the original port and Rust. The figures below describe the first Blood implementation before optimization.
+The [latest measurements](borrowed.md) compare borrowed requests and inline execution with Rust and the [first optimization pass](optimized.md). The figures below describe the original Blood port.
 
 On this Mac, Rust completed all six in-memory workloads faster. For four sequential tool rounds on a new conversation, the median was 20.62 µs in Rust and 235.42 µs in Blood. The extra 215 µs is engine overhead with immediate replies. A remote model or tool would add its own latency.
 
@@ -62,7 +62,7 @@ To check how this scales, a separate run measured the SQLite write-ahead log bef
 ## Method
 
 - Apple M3 Ultra, 32 logical CPUs, 512 GiB RAM, macOS 27.2.1 (26B131), arm64. Single machine with normal background activity.
-- agent-rs `227bda9`, Cargo release with locked dependencies, SQLite and Tokio multi-thread enabled. The installed Homebrew rustc was 1.100.0 (LLVM 23.1.6). The repository pins 1.99.1. agent-blood `f82b7ba`, Blood 0.0.19 (`54f5e63e`), release with optimization level 3.
+- agent-rs `227bda9`, Cargo release with locked dependencies, SQLite and Tokio multi-thread enabled. The installed Homebrew rustc was 1.100.0 (LLVM 23.1.6). The repository pins 1.99.1. Dracula `f82b7ba`, Blood 0.0.19 (`54f5e63e`), release with optimization level 3.
 - Two independent builds and passes of eight paired blocks each. Each pair ran sequentially, alternating which engine went first and rotating case order. Each engine started one process per block per case and ran 2–80 untimed warmups before collecting samples. The second pass added a separate log diagnostic outside the timers. Both passes used the same cases and revisions.
 - Four workers, at most four concurrent tools, one active run. Each engine used its own scripted model and a read-only integer echo tool. The drivers verify the answer, model and tool counts, ordered IDs and values, and history lengths. SQLite runs also check the revision and previous input sizes. No network, token streaming, real inference, tool I/O or artificial delays.
 - In memory, the timer covers `Agent.run` on a new conversation. Preparing the prior history of alternating questions and answers happens before timing.
@@ -72,7 +72,7 @@ To check how this scales, a separate run measured the SQLite write-ahead log bef
 
 ## Reproduce
 
-Run from the agent-blood root with a sibling agent-rs checkout, a working Rust toolchain, locally cached Cargo dependencies and the [Blood build prerequisites](../README.md#try-it). If needed, run `cargo fetch --locked` in agent-rs once. Choose a new results directory each time.
+Run from the Dracula root with a sibling agent-rs checkout, a working Rust toolchain, locally cached Cargo dependencies and the [Blood build prerequisites](../README.md#try-it). If needed, run `cargo fetch --locked` in agent-rs once. Choose a new results directory each time.
 
 ```sh
 python3 benchmarks/compare.py --rust ../agent-rs --out build/benchmarks-1

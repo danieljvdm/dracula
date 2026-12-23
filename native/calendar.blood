@@ -106,9 +106,13 @@ priv fn property(obj: std.json.Value, name: str) -> str fails { agent.Error } {
 
 priv fn events_path(id: str) -> str { "/calendars/${component(id)}/events" }
 
+@derive(std.Json)
+priv struct ReadDate { date: str }
+
 priv fn read_calendar(scope: CalendarScope, ctx: agent.ToolContext) -> agent.ToolOutput
     needs { CalendarTransport } fails { agent.Error } {
-    let date = property(ctx.call.arguments, "date")?
+    let date = agent.decode_args<ReadDate>(ctx.call.arguments)?.date
+    if date.is_empty() { fail .Tool("missing calendar text") }
     if date != scope.day_start[0..10] { return .Failed(.Str("date outside calendar scope")) }
     let start = stamp(scope.day_start)?
     let end = stamp(scope.day_end)?
@@ -214,7 +218,7 @@ pub fn CalendarScope.reconcile(scope: CalendarScope, op: agent.Operation, timeou
     -> agent.ToolResult needs { CalendarTransport } fails { agent.Error } {
     if !(op.status is .Unknown(_)) || op.spec.name != "create_reminder" ||
         op.spec.version != calendar_version(scope) { fail .Incompatible }
-    let r = agent.decode<Reminder>(op.call.arguments)?
+    let r = agent.decode_args<Reminder>(op.call.arguments)?
     let expected = reminder_event(scope, r, op.idempotency_key)?
     let id = property(expected, "id")?
     let event = CalendarTransport.request("${events_path(scope.reminder_calendar_id)}/$id", "", timeout_ms)?
@@ -224,15 +228,17 @@ pub fn CalendarScope.reconcile(scope: CalendarScope, op: agent.Operation, timeou
 pub layer GoogleCalendar(move scope: CalendarScope): agent.Tools needs { CalendarTransport } {
     fn validate(call: agent.ToolCall) fails { agent.Error } {
         if call.name == "create_reminder" {
-            let r = agent.decode<Reminder>(call.arguments)?
+            let r = agent.decode_args<Reminder>(call.arguments)?
             let _ = reminder_event(scope, r, "check")?
-        } else if call.name != "read_calendar" { fail .ModelOutput("unknown calendar tool") }
+        } else if call.name == "read_calendar" {
+            let _ = agent.decode_args<ReadDate>(call.arguments)?
+        } else { fail .ModelOutput("unknown calendar tool") }
     }
     fn authorize(ctx: agent.ToolContext) -> bool { ctx.version == calendar_version(scope) }
     fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
         if ctx.call.name == "read_calendar" { return read_calendar(scope, ctx)? }
-        let r = agent.decode<Reminder>(ctx.call.arguments)?
-        let key = ctx.idempotency_key.clone()
+        let r = agent.decode_args<Reminder>(ctx.call.arguments)?
+        let key = ctx.idempotency_key.to_owned()
         let expected = reminder_event(scope, r, key)?
         let path = events_path(scope.reminder_calendar_id)
         let actual = CalendarTransport.request("$path?sendUpdates=none", expected.encode(), ctx.timeout_ms) catch {
@@ -270,8 +276,8 @@ test "calendar filters events and requires approval for a one-minute private pop
     let specs = config.tools()?
     let a = agent.Agent { id: "calendar", tools: specs }
     let calls: Vec<agent.ToolCall> = [
-        .{ name: "read_calendar", id: "1", arguments: std.json.Value.parse(r#"{"date":"2026-01-01"}"#)? }
-        .{ name: "create_reminder", id: "2", arguments: agent.json(Reminder { title: "Go", at: "2026-01-01T15:00:00Z" })? }
+        .{ name: "read_calendar", id: "1", arguments: agent.Arguments.parse(r#"{"date":"2026-01-01"}"#)? }
+        .{ name: "create_reminder", id: "2", arguments: agent.arguments(Reminder { title: "Go", at: "2026-01-01T15:00:00Z" })? }
     ]
     provide { agent.Store.Memory, std.sys.Host, std.tasks.PoolTasks, agent.Progress.Quiet,
               CalendarTransport.Fixture, GoogleCalendar(move config),

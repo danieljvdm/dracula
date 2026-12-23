@@ -1,9 +1,9 @@
 namespace agent
 
 pub struct ModelRequest {
-    pub run_id: str
-    pub binding: Agent
-    pub history: Vec<HistoryEntry>
+    pub run_id: view str
+    pub binding: view Agent
+    pub history: Vec<view HistoryEntry>
     pub derived_context: Vec<std.json.Value> = []
     pub turn: u64
     pub remaining_tokens: u64
@@ -20,11 +20,15 @@ pub enum ModelEvent {
 }
 
 pub shareable service Model {
+    /// Opt in only for bounded, synchronous work with no waiting or I/O.
+    /// The engine still checks elapsed time on return.
+    fn is_local() -> bool { false }
     fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { Error }
     fn cleanup(run_id: str) fails { Error }
 }
 
 pub layer Model.Scripted(move turns: Vec<ModelResponse>): Model {
+    fn is_local() -> bool { true }
     fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { Error } {
         if request.turn == 0 { fail .Provider("invalid turn") }
         let .Some(response) = turns.get_cloned(request.turn - 1) else { fail .Provider("script exhausted") }
@@ -34,6 +38,7 @@ pub layer Model.Scripted(move turns: Vec<ModelResponse>): Model {
 }
 
 pub layer Model.Events(move turns: Vec<Vec<ModelEvent>>): Model {
+    fn is_local() -> bool { true }
     fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { Error } {
         if request.turn == 0 { fail .Provider("invalid turn") }
         let .Some(events) = turns.get_cloned(request.turn - 1) else { fail .Provider("script exhausted") }
@@ -43,10 +48,10 @@ pub layer Model.Events(move turns: Vec<Vec<ModelEvent>>): Model {
 }
 
 pub struct ToolContext {
-    pub version: str
-    pub run_id: str
-    pub call: ToolCall
-    pub idempotency_key: str
+    pub version: view str
+    pub run_id: view str
+    pub call: view ToolCall
+    pub idempotency_key: view str
     pub max_output_bytes: u64
     pub timeout_ms: u64
 }
@@ -59,6 +64,9 @@ pub enum ToolOutput {
 
 /// validate is side-effect free. authorize runs again on each attempt, including retries.
 pub shareable service Tools {
+    /// Opt in only for bounded, synchronous work with no waiting or I/O.
+    /// The engine still checks elapsed time on return.
+    fn is_local() -> bool { false }
     fn validate(call: ToolCall) fails { Error }
     fn authorize(context: ToolContext) -> bool
     fn execute(context: ToolContext) -> ToolOutput fails { Error }
@@ -170,4 +178,13 @@ test "validation and scripted turns" {
         let events = Model.stream(.{ run_id: "r", binding: a, history: [], turn: 1, remaining_tokens: 20, timeout_ms: 100 })?
         assert events.len() == 1
     }
+}
+
+pub fn borrow_history(entries: [HistoryEntry]) -> Vec<view HistoryEntry> from { entries } {
+    let history: Vec<view HistoryEntry> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let item: view HistoryEntry = entries[i]
+        history.push(item)
+    }
+    history
 }

@@ -1,0 +1,127 @@
+// Copied into examples/wire.blood in each isolated Blood checkout.
+namespace examples.wire
+
+@derive(std.Json)
+priv struct Sample {
+    block: u64, name: str, iterations: u64, ns: u64, allocations: u64, bytes: u64
+}
+
+// Split the arguments inside an array, after a string with quoting and UTF-8.
+priv fn fixture(api: agent.openai.Api) -> (str, str) {
+    let first = r#"{"query":"Find \"café\"\nnotes","filters":{"active":true,"tags":["docs","#
+    let last = r#""api","v2"],"range":[10,20]},"limit":12,"cursor":null}"#
+    let args = first.clone()
+    args.push(last)
+    let wire = if api is .Chat {
+        r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-0","type":"function","function":{"name":"search","arguments":FIRST}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":LAST}}]},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":15}}
+
+data: [DONE]
+
+"#
+    } else {
+        r#"data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":FIRST}
+
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":LAST}
+
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":42,"output_tokens":15},"output":[{"type":"function_call","status":"completed","call_id":"call-0","name":"search","arguments":ALL}]}}
+
+"#
+    }
+    (wire.replace("FIRST", std.json.encode(first)).replace("LAST", std.json.encode(last))
+        .replace("ALL", std.json.encode(args)), args)
+}
+
+priv fn history(api: agent.openai.Api, wire: str) -> Vec<agent.HistoryEntry> fails { agent.Error } {
+    let entries: Vec<agent.HistoryEntry> = [.Input(.Str("Find notes"))]
+    for i in 0..8 {
+        let id = "call-$i"
+        let events = agent.openai.stream(api, .Bool(true), wire.replace("call-0", id))
+        assert events.len() == 2 && events[0] is .Usage(_)
+        let .Response(r) = events[1] else { fail agent.Error.Provider("bad stream") }
+        assert r.usage.input == 42 && r.usage.output == 15
+        assert r.reply is .Tools(calls) && calls.len() == 1 && calls[0].id == id && calls[0].name == "search"
+        entries.push(.Exchange { response: r.clone(), results: [.{ call_id: id, value: .from_u64(i) }] })
+    }
+    entries
+}
+
+// Verify every decoded argument, ID and output after rendering. No validation
+// or fixture construction runs inside either timing loop.
+priv fn verify(api: agent.openai.Api, body: str, args: str) fails { std.json.Bad, NotFound } {
+    let parsed = std.json.Value.parse(body)?
+    let chat = api is .Chat
+    let rows = parsed.get(if chat { "messages" } else { "input" })?
+    let start = if chat { 2u64 } else { 1u64 }
+    assert rows.len() == start + 16
+    for i in 0..8 {
+        let item = rows.at(start + i * 2)?
+        let call = if chat { item.get("tool_calls")?.at(0)? } else { item.clone() }
+        assert call.get(if chat { "id" } else { "call_id" })? == std.json.Value.Str("call-$i")
+        let f = if chat { call.get("function")? } else { call.clone() }
+        assert f.get("name")? == std.json.Value.Str("search")
+        assert f.get("arguments")? == std.json.Value.Str(args.clone())
+        let result = rows.at(start + i * 2 + 1)?
+        assert result.get(if chat { "tool_call_id" } else { "call_id" })? == std.json.Value.Str("call-$i")
+        assert result.get(if chat { "content" } else { "output" })? == std.json.Value.Str("$i")
+    }
+}
+
+@inline(never)
+priv fn parse(api: agent.openai.Api, wire: str) -> u64 {
+    let events = agent.openai.stream(api, .Bool(true), wire)
+    if events[1] is .Response(r) && r.reply is .Tools(calls) { return calls.len() }
+    0
+}
+
+@inline(never)
+priv fn render(api: agent.openai.Api, q: agent.ModelRequest) -> u64 fails { agent.Error } {
+    agent.openai.body(api, q)?.len()
+}
+
+priv fn measure(block: u64, api: agent.openai.Api, stream: bool, n: u64, wire: str, q: agent.ModelRequest,
+    body_len: u64) -> Sample fails { agent.Error } {
+    let sum: u64 = 0
+    let before = std.perf.heap_allocs()
+    let start = std.perf.now_ns()
+    if stream {
+        for _ in 0..n { sum += parse(api, wire).black_box() }
+    } else {
+        for _ in 0..n { sum += render(api, q)?.black_box() }
+    }
+    let ns = std.perf.now_ns() - start
+    let allocations = std.perf.heap_allocs() - before
+    assert sum == if stream { n } else { n * body_len }
+    let dialect = if api is .Chat { "chat" } else { "responses" }
+    let name = if stream { "$dialect-stream" } else { "$dialect-body" }
+    .{ block, name, iterations: n, ns, allocations, bytes: if stream { wire.len() } else { body_len } }
+}
+
+pub fn main() fails { agent.Error, std.json.Bad, NotFound, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let samples: Vec<Sample> = []
+        for b in 0..12 {
+            for k in 0..2 {
+                let api = if (b + k) % 2 == 0 { agent.openai.Api.Chat } else { agent.openai.Api.Responses }
+                let (wire, args) = fixture(api)
+                let binding = agent.Agent { id: "bench", tools: [.{ name: "search", version: "1" }] }
+                let entries = history(api, wire)?
+                let q = agent.ModelRequest {
+                    run_id: "run", binding, history: agent.borrow_history(entries), turn: 9, remaining_tokens: 512, timeout_ms: 30000
+                }
+                let body = agent.openai.body(api, q)?
+                verify(api, body, args)?
+                for j in 0..2 {
+                    let stream = (b + j) % 2 == 0
+                    let n = if stream { 128u64 } else { 32u64 }
+                    let _ = measure(b, api, stream, n / 8, wire, q, body.len())?
+                    samples.push(measure(b, api, stream, n, wire, q, body.len())?)
+                }
+            }
+        }
+        std.sys.Stdio.write_out(std.json.encode(samples))?
+    }
+}

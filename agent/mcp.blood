@@ -65,7 +65,7 @@ priv fn required(item: std.json.Value, name: str) -> std.json.Value fails { agen
 }
 
 priv fn catalog(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, cap: u64) -> Catalog fails { agent.Error } {
-    send(mut child, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"agent-blood","version":"0.1.0"}}}"#)?
+    send(mut child, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"dracula","version":"0.1.0"}}}"#)?
     let init = required(read(mut child, mut buf, 1, cap)?, "result")?
     let protocol = required(init, "protocolVersion")?
     if !(protocol is .Str("2024-11-05") | .Str("2025-03-26") | .Str("2025-06-18") | .Str("2025-11-25")) {
@@ -114,6 +114,22 @@ pub fn Server.discover(server: Server, names: Vec<str>) -> Vec<agent.ToolSpec>
     specs
 }
 
+// MCP stdio uses one line per message. Literal line breaks in a validated
+// JSON value can only be whitespace between tokens. Escaped ones stay intact.
+priv fn call_line(call: agent.ToolCall) -> str {
+    let line = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"#
+    line.push(std.json.encode(call.name))
+    line.push(r#","arguments":"#)
+    let raw = call.arguments.raw()
+    if raw.contains("\n") || raw.contains("\r") {
+        line.push(raw.to_owned().replace("\n", " ").replace("\r", " "))
+    } else {
+        line.push(raw)
+    }
+    line.push("}}")
+    line
+}
+
 /// Open a fresh session for each dispatched call and re-check the entire selected
 /// definition before sending arguments. An ambiguous post-send error stays unknown.
 pub layer Client(move server: Server): agent.Tools needs { std.sys.Process } {
@@ -131,13 +147,7 @@ pub layer Client(move server: Server): agent.Tools needs { std.sys.Process } {
         let .Ok(list) = try catalog(mut child, mut buf, server.max_frame_bytes) else { return .Failed(.Str("MCP listing failed")) }
         let .Ok(contract) = try select(server, list, ctx.call.name) else { return .Failed(.Str("MCP tool unavailable")) }
         if std.json.encode(contract) != ctx.version { return .Failed(.Str("MCP contract changed")) }
-        let params = std.json.object()
-        params.push("name", .Str(ctx.call.name.clone()))
-        params.push("arguments", ctx.call.arguments)
-        let args = std.json.ObjectBuilder.finish(move params).encode()
-        let line = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":"#
-        line.push(args)
-        line.push("}")
+        let line = call_line(ctx.call)
         if line.len() > server.max_frame_bytes { return .Failed(.Str("MCP request too large")) }
         send(mut child, line)?
         let reply = read(mut child, mut buf, 3, server.max_frame_bytes)?

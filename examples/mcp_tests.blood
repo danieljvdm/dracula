@@ -8,7 +8,7 @@ test "MCP discovers, gates and invokes an explicit echo tool through stdio" {
         let server = agent.mcp.Server { identity: "echo-1", command: cmd }
         let tools = server.discover(["echo"])?
         let a = agent.Agent { id: "mcp", tools }
-        let call = agent.ToolCall { id: "1", name: "echo", arguments: std.json.Value.parse(r#"{"text":"hello"}"#)? }
+        let call = agent.ToolCall { id: "1", name: "echo", arguments: agent.Arguments.parse("{\r\n  \"text\": \"hello\"\n}")? }
         provide { agent.mcp.Client(move server),
                   agent.Model.Scripted([.{ reply: .Tools([call]) }, .{ reply: .Final(.Str("ok")) }]) } {
             let id = a.submit("scope", "request", .Null, .None)?

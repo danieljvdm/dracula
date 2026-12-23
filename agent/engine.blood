@@ -64,7 +64,12 @@ priv fn exhausted(s: RunState, model: bool, count: u64) -> Option<StopReason> {
     .None
 }
 
-priv fn reserve(mut s: RunState) -> (u64, u64) needs { std.sys.Clock } {
+// A reservation must be refunded on refusal or committed before dispatch.
+// After commit only the outcome handlers consume the dispatched token.
+priv linear struct BudgetReservation { amount: u64, timeout: u64 }
+priv linear struct DispatchedIntent { charge: BudgetReservation }
+
+priv fn reserve(mut s: RunState) -> BudgetReservation needs { std.sys.Clock } {
     let l = s.binding.limits.clone()
     let amount = std.num.min(l.active_budget_ms - s.usage.active_ms, l.operation_timeout_ms + l.cleanup_timeout_ms)
     s.usage.active_ms += amount
@@ -72,10 +77,20 @@ priv fn reserve(mut s: RunState) -> (u64, u64) needs { std.sys.Clock } {
     if s.expires_at_ms is .Some(at) {
         timeout = std.num.min(timeout, std.u64.saturating_sub(at, now_ms()))
     }
-    (amount, timeout)
+    .{ amount, timeout }
 }
 
-priv fn refund(mut s: RunState, amount: u64, started: u64) needs { std.sys.Clock } {
+priv fn commit_intent(mut s: RunState, journal: Journal, move charge: BudgetReservation)
+    -> DispatchedIntent needs { Store, Progress } fails { Error } {
+    // If the write fails its outcome may be ambiguous. Discard speculative
+    // accounting and leave recovery to the last authoritative checkpoint.
+    let BudgetReservation { amount, timeout } = move charge
+    checkpoint(mut s, journal)?
+    .{ charge: .{ amount, timeout } }
+}
+
+priv fn refund(mut s: RunState, move charge: BudgetReservation, started: u64) needs { std.sys.Clock } {
+    let BudgetReservation { amount, timeout: _ } = move charge
     let ns = std.u64.saturating_sub(std.sys.Clock.now(), started)
     let elapsed = std.u64.saturating_add(ns, 999_999) / 1_000_000
     s.usage.active_ms -= std.u64.saturating_sub(amount, elapsed)
@@ -85,12 +100,12 @@ priv fn expired(s: RunState) -> bool needs { std.sys.Clock } {
     s.expires_at_ms is .Some(at) && at <= now_ms()
 }
 
-priv fn step(mut s: RunState, journal: Journal) needs { Runtime, Store } fails { Error } {
+priv fn step(mut s: RunState, journal: Journal, mut sizes: Vec<u64>) needs { Runtime, Store } fails { Error } {
     if expired(s) {
         interrupt(mut s, "expired during execution")
         s.phase = .Settled(.Stopped(.Expired))
     } else if s.phase is .Ready {
-        model_turn(mut s, journal)?
+        model_turn(mut s, journal, mut sizes)?
     } else if s.phase is .Tools {
         tool_batch(mut s, journal)?
     } else { fail .Storage("unexpected phase") }
@@ -110,8 +125,11 @@ priv fn drive_state(a: Agent, mut s: RunState, journal: Journal) needs { Store, 
     recover(mut s)?
     s.generation += 1
     checkpoint(mut s, journal)?
+    // Prior context and history are append-only during a single drive.
+    // Never reuse lengths after returning a publicly mutable RunState.
+    let sizes: Vec<u64> = []
     while s.is_runnable(now_ms()) {
-        let result = try step(mut s, journal)
+        let result = try step(mut s, journal, mut sizes)
         if result is .Err(e) {
             handle_error(mut s, e)?
         }
