@@ -1,5 +1,11 @@
 namespace agent
 
+priv fn authorized(ctx: ToolContext) -> bool needs { Tools, std.tasks.Tasks } {
+    with_timeout(std.time.millis(ctx.timeout_ms.to_i64())) {
+        Tools.authorize(ctx)
+    } catch { std.tasks.Timeout { .. } => false }
+}
+
 priv fn execute_tool(ctx: ToolContext) -> ToolOutput needs { Tools, std.tasks.Tasks } fails { Error } {
     with_timeout(std.time.millis(ctx.timeout_ms.to_i64())) {
         Tools.execute(ctx)?
@@ -83,6 +89,7 @@ priv fn tool_batch(mut s: RunState) needs { Runtime, Store } fails { Error } {
         return
     }
     let (amount, timeout) = reserve(mut s)
+    let started = std.sys.Clock.now()
     let jobs: Vec<ToolContext> = []
     for i in indices {
         let op = s.operations[i]
@@ -90,17 +97,26 @@ priv fn tool_batch(mut s: RunState) needs { Runtime, Store } fails { Error } {
             run_id: s.id.clone(), call: op.call.clone(), idempotency_key: op.idempotency_key.clone(), version: op.spec.version.clone(),
             max_output_bytes: l.max_tool_output_bytes, timeout_ms: timeout
         }
-        if !Tools.authorize(ctx) {
-            s.usage.active_ms -= amount
+        if !authorized(ctx) {
+            refund(mut s, amount, started)
             fail .Unauthorized
         }
         jobs.push(ctx)
     }
+    if expired(s) {
+        refund(mut s, amount, started)
+        fail .Stopped(.Expired)
+    }
+    let elapsed = std.u64.saturating_sub(std.sys.Clock.now(), started) / 1_000_000
+    if elapsed >= timeout {
+        refund(mut s, amount, started)
+        fail .Tool("authorization deadline elapsed")
+    }
+    for ctx in mut jobs { ctx.timeout_ms = timeout - elapsed }
     for i in indices { s.operations[i].status = .Dispatched }
     s.usage.tool_calls += jobs.len()
     checkpoint(mut s)?
     Progress.emit(s.id, .ToolsStarted(jobs.len()))
-    let started = std.sys.Clock.now()
     let statuses = std.tasks.par_map<ToolContext, OperationStatus>(jobs) { ctx => outcome(ctx, l.cleanup_timeout_ms) }
     refund(mut s, amount, started)
     for j in 0..indices.len() {

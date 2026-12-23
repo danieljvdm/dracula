@@ -54,7 +54,10 @@ pub fn main() fails { agent.Error, std.sys.IoError } {
             if args.len() > 1 {
                 match args[1] {
                     "approve" => agent.resolve(id, "review", .Approve(true))?
-                    "deny" => agent.resolve(id, "review", .Approve(false))?
+                    "deny" => {
+                        agent.resolve(id, "review", .Approve(false))?
+                        agent.cancel(id)?
+                    }
                     "reply" if args.len() == 3 => agent.resolve(id, "details", .Input(.Str(args[2].clone())))?
                     "reconcile" if args.len() == 3 => agent.resolve(id, "record", .Reconcile(.{
                         call_id: "record", value: .Str(args[2].clone())

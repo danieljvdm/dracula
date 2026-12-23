@@ -47,12 +47,12 @@ priv fn replace_usage(mut u: Usage, old: Usage, next: Usage) {
     u.active_ms = std.u64.saturating_add(u.active_ms - old.active_ms, next.active_ms)
 }
 
-priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { std.sys.Random, Tools } fails { Error } {
+priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { std.sys.Random, Tools, std.tasks.Tasks } fails { Error } {
     let op = root.operations[index].clone()
     let limit = root.binding.limits.clone()
     let ctx = ToolContext { run_id: root.id.clone(), call: op.call.clone(), idempotency_key: op.idempotency_key.clone(), version: op.spec.version.clone(),
         max_output_bytes: limit.max_tool_output_bytes, timeout_ms: limit.operation_timeout_ms }
-    if !Tools.authorize(ctx) { fail .Unauthorized }
+    if !authorized(ctx) { fail .Unauthorized }
     root.usage.tool_calls += 1
     let u = root.usage
     let reserve = allocation(worker.limits)

@@ -88,3 +88,46 @@ test "SQLite acceptance survives closing and reopening" {
         }
     }
 }
+
+test "SQLite lease excludes another writer and a failed transaction rolls back" {
+    provide { std.sys.Host, SqliteDriver } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("records.sqlite")?
+        provide { Sqlite(path.clone()) } {
+            assert (try open_db(path)) is .Err(.Storage(_))
+            let row = agent.Record { collection: "items", group: "g", id: "1", revision: 0, data: "before" }
+            let other = agent.Record { id: "2", ..row.clone() }
+            agent.Store.commit([.{ record: row.clone(), expected: .None }])?
+            let next = agent.Record { revision: 1, data: "after", ..row.clone() }
+            let writes: Vec<agent.Write> = [.{ record: other, expected: .None }, .{ record: next, expected: .Some(7) }]
+            assert (try agent.Store.commit(writes)) is .Err(.Stale)
+            assert agent.Store.read("items", "1")? == row
+            assert (try agent.Store.read("items", "2")) is .Err(.NotFound)
+        }
+    }
+}
+
+test "SQLite atomic automation advance, input history and large checkpoints" {
+    provide { std.sys.Host, SqliteDriver, agent.Tools.None, agent.Progress.Quiet, std.tasks.PoolTasks,
+              agent.Model.Scripted([.{ reply: .Final(.Null) }]) } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("schedules.sqlite")?
+        let a = agent.Agent { id: "scheduler" }
+        let h = agent.Host.start([a.clone()])?
+        let text = ""
+        for _ in 0..2000 { text.push("🛠") }
+        provide { Sqlite(path.clone()) } {
+            let _ = a.create_automation("daily", .{ conversation_id: "c", input: .Str(text.clone()), first_at_ms: 1, interval_ms: 100 })?
+            assert h.fire_automations(105, .{})?.occurrences.len() == 1
+        }
+        provide { Sqlite(path.clone()) } {
+            assert h.fire_automations(105, .{})?.occurrences.is_empty()
+            assert agent.occurrences("daily", 0, 10)?.len() == 1
+            let ids = h.poll(2)?.advanced
+            assert ids.len() == 1 && agent.status(ids[0])?.output()?.is_null()
+            assert agent.history("c")?[0] == agent.HistoryEntry.Input(.Str(text.clone()))
+        }
+    }
+}

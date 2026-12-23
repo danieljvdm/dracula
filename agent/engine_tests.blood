@@ -279,3 +279,151 @@ test "child waits within the parent fence and returns unused budget" {
         assert done.children[0].state.id == child_id
     }
 }
+
+priv layer Store.RefuseIntent: Store needs { Store } {
+    fn commit(writes: Vec<Write>) fails { Error } {
+        for w in writes {
+            let s = restore(w.record)?
+            for op in s.operations {
+                if op.status is .Dispatched { fail .Storage("refused tool intent") }
+            }
+        }
+        Store.commit(writes)?
+    }
+    ..
+}
+
+test "pre-dispatch failure leaves the complete batch and no tool charge" {
+    let a = Agent { id: "a", tools: [spec("read")] }
+    provide { Store.Memory, Tools.Demo, Model.Scripted([batch([call("r", "read")]), answer("ok")]),
+              std.sys.Host, std.tasks.PoolTasks, Progress.Quiet } {
+        let id = a.submit("c", "k", .Null, .None)?
+        provide { Store.RefuseIntent } {
+            assert (try a.drive(id)) is .Err(.Storage(_))
+        }
+        let s = status(id)?
+        assert s.phase is .Tools && s.pending_response.is_some()
+        assert s.usage.model_calls == 1 && s.usage.tool_calls == 0
+        assert s.operations[0].status is .Pending
+        let done = a.drive(id)?
+        assert done.output()? == std.json.Value.Str("ok")
+        assert done.usage.tool_calls == 1
+    }
+}
+
+test "second tool batch cannot exceed the cumulative call limit" {
+    let a = Agent { id: "a", tools: [spec("read")], limits: .{ max_tool_calls: 2 } }
+    let turns: Vec<ModelResponse> = [batch([call("1", "read")]), batch([call("2", "read"), call("3", "read")])]
+    provide { Store.Memory, Tools.Demo, Model.Scripted(move turns), std.sys.Host, std.tasks.PoolTasks, Progress.Quiet } {
+        let s = a.drive(a.submit("c", "k", .Null, .None)?)?
+        assert s.phase is .Settled(.Stopped(.ToolCalls))
+        assert s.usage.tool_calls == 1 && s.operations.len() == 2
+        assert s.operations[0].status is .Pending
+    }
+}
+
+test "byte caps, JSON depth and context pinning" {
+    let a = Agent { id: "a", limits: .{ max_response_bytes: 10, max_context_bytes: 100 } }
+    provide { Store.Memory, Tools.None, Model.Scripted([answer("too long")]), std.sys.Host,
+              std.tasks.PoolTasks, Progress.Quiet } {
+        let s = a.drive(a.submit("c", "k", .Null, .None)?)?
+        assert s.phase is .Settled(.Failed(_))
+        let nested = "null"
+        for _ in 0..65 { nested = "[$nested]" }
+        assert (try a.submit("c", "deep", std.json.Value.parse(nested)?, .None)) is .Err(.Input(_))
+        let prior: Vec<HistoryEntry> = [.Input(.Str("older")), .Input(.Str("recent"))]
+        let state = a.new_run("id", "c", "req", .Str("current"), prior, .None)?
+        let _ = state.enqueue("key", "pinned", 0)?
+        state.history.push(.Steering(state.queued[0].clone()))
+        let entries = state.context()?
+        assert entries.contains(.Input(.Str("current"))) && entries.contains(.Steering(state.queued[0].clone()))
+        assert std.json.encode(entries).len() <= 100
+    }
+}
+
+priv layer Model.BadCleanup: Model {
+    fn stream(_q: ModelRequest) -> Vec<ModelEvent> {
+        [.Response(.{ reply: .Final(.Null), usage: .{ input: 4, output: 1 } })]
+    }
+    fn cleanup(_id: str) fails { Error } { fail .Provider("cleanup failed") }
+}
+
+test "failed model cleanup preserves usage and response evidence" {
+    provide { Store.Memory, Model.BadCleanup, Tools.None, std.sys.Host, std.tasks.PoolTasks, Progress.Quiet } {
+        let a = Agent { id: "a" }
+        let s = a.drive(a.submit("c", "k", .Null, .None)?)?
+        assert s.phase is .Settled(.Failed(_))
+        assert s.pending_response.is_some()
+        assert s.usage.input_tokens == 4 && s.usage.output_tokens == 1
+    }
+}
+
+test "a cancelled parent releases the child reservation and never resumes it" {
+    provide { Store.Memory, Model.Team, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let worker = Agent { id: "worker", tools: [spec("ask")], limits: .{
+            max_model_calls: 4, max_tool_calls: 4, max_tokens: 5000, active_budget_ms: 90000
+        } }
+        let a = Agent { id: "planner" }
+        a.delegate("delegate", "ask a worker", worker, false)?
+        let id = a.submit("team", "k", .Null, .None)?
+        let s = a.drive(id)?
+        cancel(id)?
+        let done = status(id)?
+        assert done.child_usage.model_calls == 1 && done.usage.model_calls == 2
+        assert done.children[0].state.phase is .Settled(.Cancelled)
+        assert (try resolve_child(id, s.children[0].state.id, "question", .Input(.Null))) is .Err(.NotWaiting)
+    }
+}
+
+priv layer Tools.Slow: Tools needs { std.sys.Clock } {
+    fn validate(_call: ToolCall) {}
+    fn authorize(_ctx: ToolContext) -> bool { true }
+    fn execute(_ctx: ToolContext) -> ToolOutput {
+        std.sys.Clock.sleep(std.time.millis(250))
+        .Complete(.Null)
+    }
+    fn cleanup(_ctx: ToolContext) {}
+}
+
+test "a timeout after dispatch keeps a mutation uncertain" {
+    let a = Agent { id: "slow", tools: [spec("write")], limits: .{ operation_timeout_ms: 30 } }
+    provide { Store.Memory, Model.Scripted([batch([call("one", "write")])]), Tools.Slow, Progress.Quiet,
+              std.sys.Host, std.tasks.PoolTasks } {
+        let s = a.drive(a.submit("c", "k", .Null, .None)?)?
+        assert s.usage.tool_calls == 1 && s.has_uncertainty()
+        assert s.operations[0].status is .Unknown(_)
+    }
+}
+
+test "a wait with no deadline still expires" {
+    let gate = ToolSpec { requires_approval: true, ..spec("write") }
+    let a = Agent { id: "expires", tools: [gate] }
+    provide { Store.Memory, Model.Scripted([batch([call("one", "write")])]), Tools.Demo,
+              Progress.Quiet, std.sys.Clock.Test, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let id = a.submit("c", "k", .Null, .Some(500))?
+        assert a.drive(id)?.wake_at() == .Some(500)
+        std.sys.Clock.TestControl.advance(std.time.millis(501))
+        let done = a.drive(id)?
+        assert done.phase is .Settled(.Stopped(.Expired))
+        assert done.usage.tool_calls == 0
+    }
+}
+
+test "conversation keeps its binding and only publishes history once" {
+    let a = Agent { id: "a", tools: [spec("ask")] }
+    provide { Model.Scripted([batch([call("1", "ask")]), answer("ok")]), Tools.Demo,
+              Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        let c = Conversation.new("c")
+        assert (try a.run(mut c, .Null)) is .Err(.Waiting)
+        assert (try a.run(mut c, .Null)) is .Err(.Busy)
+        assert (try a.resume(mut c)) is .Err(.Waiting)
+        assert c.history.len() == 1
+        c.id = "different"
+        assert (try a.resume(mut c)) is .Err(.Incompatible)
+        c.id = "c"
+        c.resolve("1", .Input(.Str("yes")))?
+        let _ = a.resume(mut c)?
+        let _ = a.resume(mut c)?
+        assert c.history.len() == 3
+    }
+}

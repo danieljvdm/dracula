@@ -1,0 +1,147 @@
+namespace agent
+
+/// Check the accepted schema vocabulary at registration so a constraint the
+/// engine cannot enforce is never silently ignored.
+pub fn supports_schema(schema: std.json.Value) -> bool {
+    if schema.is_bool() { return true }
+    let .Object { keys, values } = schema else { return false }
+    for i in 0..keys.len() {
+        let arg = values[i]
+        match keys[i] {
+            r"$schema" | r"$id" | r"$comment" | "description" | "title" | "default" | "examples" |
+            "deprecated" | "readOnly" | "writeOnly" | "const" => ()
+            "type" => {
+                if !(arg is .Str("null") | .Str("boolean") | .Str("number") | .Str("integer") |
+                    .Str("string") | .Str("object") | .Str("array")) { return false }
+            }
+            "properties" => {
+                let .Object { values: children, .. } = arg else { return false }
+                for j in 0..children.len() { if !supports_schema(children[j]) { return false } }
+            }
+            "required" => {
+                if !arg.is_array() { return false }
+                for j in 0..arg.len() {
+                    if !(arg.at_view(j) is .Some(.Str(_))) { return false }
+                }
+            }
+            "enum" => { if !arg.is_array() || arg.len() == 0 { return false } }
+            "items" | "additionalProperties" | "not" => { if !supports_schema(arg) { return false } }
+            "allOf" | "anyOf" | "oneOf" => {
+                if !arg.is_array() || arg.len() == 0 { return false }
+                for j in 0..arg.len() {
+                    let .Some(choice) = arg.at_view(j) else { return false }
+                    if !supports_schema(choice) { return false }
+                }
+            }
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" => {
+                if arg.as_u64().is_none() { return false }
+            }
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
+                if arg.as_f64().is_none() { return false }
+            }
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn size_fits(size: u64, schema: std.json.Value, lo: str, hi: str) -> bool {
+    if schema.get_view(lo) is .Some(n) && size < (n.as_u64() ?? 0) { return false }
+    if schema.get_view(hi) is .Some(n) && size > (n.as_u64() ?? 0) { return false }
+    true
+}
+
+priv fn constraints(v: std.json.Value, schema: std.json.Value) -> bool {
+    if v.is_number() {
+        let .Some(n) = v.as_f64() else { return false }
+        if schema.get_view("minimum") is .Some(bound) && n < (bound.as_f64() ?? n) { return false }
+        if schema.get_view("maximum") is .Some(bound) && n > (bound.as_f64() ?? n) { return false }
+        if schema.get_view("exclusiveMinimum") is .Some(bound) && n <= (bound.as_f64() ?? n) { return false }
+        if schema.get_view("exclusiveMaximum") is .Some(bound) && n >= (bound.as_f64() ?? n) { return false }
+    }
+    if v is .Str(text) {
+        let size: u64 = 0
+        for _ in text.chars() { size += 1 }
+        if !size_fits(size, schema, "minLength", "maxLength") { return false }
+    }
+    if v.is_array() && !size_fits(v.len(), schema, "minItems", "maxItems") { return false }
+    if v.is_object() && !size_fits(v.len(), schema, "minProperties", "maxProperties") { return false }
+    if schema.get_view("not") is .Some(excluded) && match_value(v, excluded) { return false }
+    let combinations: Vec<str> = ["anyOf", "oneOf", "allOf"]
+    for name in combinations {
+        if schema.get_view(name) is .Some(schemas) {
+            let hits: u64 = 0
+            for i in 0..schemas.len() {
+                if schemas.at_view(i) is .Some(item) && match_value(v, item) { hits += 1 }
+            }
+            if hits == 0 || (name == "oneOf" && hits != 1) || (name == "allOf" && hits != schemas.len()) { return false }
+        }
+    }
+    true
+}
+
+// Validate the common JSON Schema subset locally. Typed tools can impose any additional
+// shape or semantic checks in Tools.validate before the first intent is recorded.
+pub fn matches_schema(v: std.json.Value, schema: std.json.Value) -> bool {
+    supports_schema(schema) && match_value(v, schema)
+}
+
+priv fn match_value(v: std.json.Value, schema: std.json.Value) -> bool {
+    if schema is .Bool(b) { return b }
+    if !schema.is_object() || !constraints(v, schema) { return false }
+    if schema.get_view("type") is .Some(t) {
+        let ok = match t.as_str() {
+            .Some("null") => v.is_null()
+            .Some("string") => v.is_str()
+            .Some("number") => v.is_number()
+            .Some("integer") => v.as_i64().is_some() || v.as_u64().is_some()
+            .Some("boolean") => v.is_bool()
+            .Some("object") => v.is_object()
+            .Some("array") => v.is_array()
+            _ => false
+        }
+        if !ok { return false }
+    }
+    if schema.get_view("const") is .Some(c) && c != v { return false }
+    if schema.get_view("enum") is .Some(choices) {
+        let found = false
+        for i in 0..choices.len() {
+            if choices.at_view(i) is .Some(choice) && choice == v { found = true }
+        }
+        if !found { return false }
+    }
+    if v.is_array() && schema.get_view("items") is .Some(items) {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(x) && !match_value(x, items) { return false }
+        }
+    }
+    if v is .Object { keys, values } {
+        if schema.get_view("required") is .Some(req) {
+            for i in 0..req.len() {
+                let .Some(field) = req.at_view(i) else { return false }
+                let .Some(name) = field.as_str() else { return false }
+                if v.get_view(name).is_none() { return false }
+            }
+        }
+        for i in 0..keys.len() {
+            if schema.get_view("properties") is .Some(props) && props.get_view(keys[i]) is .Some(prop) {
+                if !match_value(values[i], prop) { return false }
+            } else if schema.get_view("additionalProperties") is .Some(extra) && !match_value(values[i], extra) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "schema vocabulary, numeric bounds and Unicode length" {
+    let schema = std.json.Value.parse(r#"{"anyOf":[{"type":"string","maxLength":1},{"type":"integer","minimum":4}]}"#)?
+    assert matches_schema(.Str("🦀"), schema)
+    assert !matches_schema(.Str("two"), schema)
+    assert matches_schema(.from_u64(4), schema)
+    assert !matches_schema(.from_u64(3), schema)
+    let unsupported = std.json.Value.parse(r#"{"pattern":"[0-9]+"}"#)?
+    assert !supports_schema(unsupported)
+    let a = Agent { id: "x", input_schema: unsupported }
+    assert (try a.validate()) is .Err(.Config(_))
+}

@@ -3,7 +3,7 @@ namespace agent_native
 pub bundle HttpDriver = { Http }
 
 priv shareable extern service Http {
-    fn post(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64, mut out: [u8]) -> i64 = "ab_post"
+    fn request(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64, mut out: [u8]) -> i64 = "ab_request"
 }
 
 pub layer OpenAi(move route: agent.openai.Route, move key: str): agent.Model needs { Http } {
@@ -22,7 +22,7 @@ pub layer OpenAi(move route: agent.openai.Route, move key: str): agent.Model nee
             let token = std.ffi.CStr.from_str(key) catch {
                 std.Malformed { .. } => fail .Config("invalid key")
             }
-            Http.post(url, token, body, q.timeout_ms, mut buf)
+            Http.request(url, token, body, q.timeout_ms, mut buf)
         }
         if n < 0 || n.to_u64() > cap { fail .Provider("request failed or exceeded wire limit") }
         let wire = std.text.from_utf8_slice(buf[0..n.to_u64()]) catch {

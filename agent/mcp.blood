@@ -103,6 +103,10 @@ pub fn Server.discover(server: Server, names: Vec<str>) -> Vec<agent.ToolSpec>
     for name in names {
         let contract = select(server, list, name)?
         let schema = required(contract.definition, "inputSchema")?
+        if !agent.supports_schema(schema) { fail .Config("unsupported MCP input schema") }
+        if contract.definition.get_view("outputSchema") is .Some(output) && !agent.supports_schema(output) {
+            fail .Config("unsupported MCP output schema")
+        }
         let description = contract.definition.get("description") ?? std.json.Value.Null
         specs.push(.{ name: name.clone(), version: std.json.encode(contract),
             description: description.as_str() ?? "", input_schema: schema, requires_approval: true })

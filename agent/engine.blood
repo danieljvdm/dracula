@@ -31,6 +31,13 @@ priv fn recover(mut s: RunState) fails { Error } {
             let op = s.operations[i]
             if calls[i] != op.call || !s.binding.tools.contains(op.spec) || op.call.name != op.spec.name ||
                 op.idempotency_key != "${s.id}:${s.usage.model_calls - s.child_usage.model_calls}:${op.call.id}" { fail .Incompatible }
+            if op.status is .Child(id) {
+                let valid = for child in s.children {
+                    if child.state.id == id && child.call_id == op.call.id && !child.state.is_terminal() &&
+                        worker_for(s.binding, op.call.name) == .Some(child.state.binding.clone()) { break true }
+                } else { false }
+                if !valid { fail .Storage("inconsistent child checkpoint") }
+            }
             if op.status is .Dispatched {
                 s.operations[i].status = if op.spec.retry is .Never {
                     OperationStatus.Unknown("dispatched without a recorded outcome")
@@ -125,6 +132,7 @@ pub fn Conversation.new(id: str) -> Conversation { .{ id: id.clone() } }
 
 pub fn Conversation.resolve(mut c: Conversation, id: str, r: Resolution) fails { Error } {
     let .Some(s) = c.last_run else { fail .NotFound }
+    if s.conversation_id != c.id { fail .Incompatible }
     let next = s.clone()
     next.resolve(id, r)?
     c.last_run = .Some(next)
@@ -132,6 +140,7 @@ pub fn Conversation.resolve(mut c: Conversation, id: str, r: Resolution) fails {
 
 pub fn Agent.resume(a: Agent, mut c: Conversation) -> std.json.Value needs { Runtime } fails { Error } {
     let .Some(s) = c.last_run else { fail .NotFound }
+    if s.conversation_id != c.id { fail .Incompatible }
     provide { Store.Memory } {
         Store.commit([run_write(s, .None)])?
         let next = a.drive(s.id)?
@@ -144,6 +153,7 @@ pub fn Agent.resume(a: Agent, mut c: Conversation) -> std.json.Value needs { Run
 
 pub fn Agent.run(a: Agent, mut c: Conversation, input: std.json.Value)
     -> std.json.Value needs { Runtime } fails { Error } {
+    if c.last_run is .Some(prior) && prior.conversation_id != c.id { fail .Incompatible }
     if c.last_run is .Some(previous) && (!previous.is_terminal() || previous.has_uncertainty()) { fail .Busy }
     let id = new_id()?
     let s = a.new_run(id, c.id, id, input, c.history, .None)?

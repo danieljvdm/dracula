@@ -98,7 +98,7 @@ priv fn restore(r: Record) -> RunState fails { Error } {
         std.json.Bad { .. } => fail .Storage("unreadable checkpoint")
     }
     if s.version != 1 { fail .Incompatible }
-    if s.id != r.id || s.conversation_id != r.group || s.revision != r.revision ||
+    if s.parent.is_some() || s.id != r.id || s.conversation_id != r.group || s.revision != r.revision ||
         s.history.is_empty() || s.history[0] != HistoryEntry.Input(s.input.clone()) {
         fail .Storage("inconsistent checkpoint")
     }

@@ -1,0 +1,28 @@
+# Port coverage and behavioral differences
+
+The reference is [agent-rs at 227bda9](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820). The port targets its library, including the default SQLite and OpenAI features. It is experimental. Use a new database. Rust checkpoints, serialized enums, bindings and reminder IDs have different representations.
+
+## What runs here
+
+| Rust contract | Blood implementation and evidence |
+| --- | --- |
+| Agent, conversation and run control | [Engine](agent/engine.blood), [state](agent/state.blood) and [tests](agent/engine_tests.blood) cover waits, approvals, denial, budgets, expiry, cancellation, steering, duplicate IDs and typed tools. |
+| Commit and recovery | [Store](agent/store.blood), [SQLite](native/sqlite.blood) and [process test](tests/recovery.py) cover idempotent acceptance, revision checks, rollback, exclusive ownership, dispatch intent, retry policy and reconciliation. |
+| Host and recurring work | [Host](agent/host.blood) and [interval scheduling](agent/automation.blood) handle due work, overlap, coalescing, capacity, revision checks, changes and tombstones. A single transaction writes the new runs, occurrences and cursors. |
+| Attached children | [Child operations](agent/children.blood) inherit expiry, reserve budget, commit inside the root, pause for resolution and return unused allocation. Only the parent is scheduled. |
+| Context and memory | [Context](agent/context.blood) and [memory](agent/memory.blood) pin current input, steering and latest exchange, compact old context, extract lead sentences and rank approved sources by cosine similarity. |
+| Model adapters | [Request encoding](agent/openai.blood), [SSE parsing](agent/stream.blood), [HTTP](native/http.blood) and [loopback fixtures](tests/providers.py) cover Chat Completions, Responses and llama.cpp. |
+| MCP | [Client](agent/mcp.blood) and [stdio test](examples/mcp_tests.blood) exercise initialization, tool selection, approval and contract verification before dispatch. |
+| Google Calendar | [Calendar adapter and fixtures](native/calendar.blood) cover scoped meeting reads, approval-gated private popups and read-only reconciliation. |
+
+## Operational boundaries
+
+- The host advances runs synchronously on demand. Use one writer and one driver per store. Calls on a single host are serialized. Steering and cancellation take effect between drive calls. There is no background supervisor, lease failover, in-flight steering or automatic retry of store errors. After a storage failure, reload the authoritative checkpoint.
+- The SQLite adapter stores a versioned JSON snapshot for each root, including child state, in a dedicated table. Each commit rewrites that snapshot. Discovery scans records and acceptance scans the conversation. This has higher I/O and memory costs than Rust's split history and checkpoint tables. Use a trusted local filesystem and protect the database, WAL and lock sidecars together. Application data is stored in plaintext.
+- Calls in a parallel segment run in bounded groups using Blood tasks. Each group records its outcomes together once every member returns. Sequential calls and child delegations form barriers. Children run one at a time. A crash can leave multiple intents without results. Only `ReadOnly` and `Idempotent` work can automatically repeat. Idempotency requires the external system to deduplicate the supplied key. An uncertain `Never` operation requires a factual reconciliation, even after cancellation.
+- Deadlines rely on cooperative Blood tasks and native transport timeouts. A blocking third-party handler can outlive its deadline. Approval and input waits use no active budget. A crash retains the active time reservation. Usage a provider never reported cannot be recovered.
+- Providers buffer a bounded SSE response and deliver events after the HTTP request finishes. The wire cap is eight times the configured response size, up to 64 MiB. Progress delivery is synchronous. Use a fast sink. Live provider compatibility, billing and throughput have not been tested.
+- Explicit schemas replace Rust's schema derivation. [The validator](agent/schema.blood) accepts primitive types, enums, constants, object properties, array items, bounds and common combinators. Unsupported constraints, including references and patterns, fail registration. Numeric comparisons use floating point. JSON object member order and number spelling affect equality. Provide an output schema when a typed decoding failure must prevent successful settlement.
+- Compaction estimates tokens using encoded bytes. It omits usage-calibrated estimation, automatic context-overflow retries and fallback summaries. A bad summary fails the run. The built-in memory policy injects approved lead sentences from the active store. Use `MemoryPolicy.retrieve` with a vector for explicit ranked retrieval. Index sources through the same store as the durable run. In-memory conversation convenience calls create a fresh store per drive.
+- MCP starts a fresh process per call and supports a single catalog page. Supply an explicit trusted command and restrict its environment. Change the server identity when its deployment or permissions change. The adapter defaults to approval and never automatically retries writes. Calendar requires a caller-supplied access token. Its HTTP path was tested with a fixture transport only.
+- PostgreSQL, SQLCipher, QuickJS code mode, Rust tracing spans, the separate personal-agent application, release tooling and benchmark suites are outside this port. No release has been published.

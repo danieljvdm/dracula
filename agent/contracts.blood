@@ -114,6 +114,7 @@ pub fn Agent.validate(a: Agent) fails { Error } {
         fail .Config("invalid parallelism, byte limits or timeouts")
     }
     if !bounded(a.input_schema) || !bounded(a.output_schema) { fail .Config("schema too deep") }
+    if !supports_schema(a.input_schema) || !supports_schema(a.output_schema) { fail .Config("unsupported agent schema") }
     let delegates: Set<str> = []
     for sub in a.subagents {
         if !sub.worker.subagents.is_empty() || !delegates.insert(sub.name.clone()) { fail .Config("invalid child") }
@@ -133,57 +134,8 @@ pub fn Agent.validate(a: Agent) fails { Error } {
             fail .Config("idempotent tools require a contract")
         }
         if !bounded(spec.input_schema) { fail .Config("tool schema too deep") }
+        if !supports_schema(spec.input_schema) { fail .Config("unsupported tool schema") }
     }
-}
-
-// Validate the common JSON Schema subset locally. Typed tools can impose any additional
-// shape or semantic checks in Tools.validate before the first intent is recorded.
-pub fn matches_schema(v: std.json.Value, schema: std.json.Value) -> bool {
-    if schema is .Bool(b) { return b }
-    if !schema.is_object() { return false }
-    if schema.get_view("type") is .Some(t) {
-        let ok = match t.as_str() {
-            .Some("null") => v.is_null()
-            .Some("string") => v.is_str()
-            .Some("number") => v.is_number()
-            .Some("integer") => v.as_i64().is_some() || v.as_u64().is_some()
-            .Some("boolean") => v.is_bool()
-            .Some("object") => v.is_object()
-            .Some("array") => v.is_array()
-            _ => false
-        }
-        if !ok { return false }
-    }
-    if schema.get_view("const") is .Some(c) && c != v { return false }
-    if schema.get_view("enum") is .Some(choices) {
-        let found = false
-        for i in 0..choices.len() {
-            if choices.at_view(i) is .Some(choice) && choice == v { found = true }
-        }
-        if !found { return false }
-    }
-    if v.is_array() && schema.get_view("items") is .Some(items) {
-        for i in 0..v.len() {
-            if v.at_view(i) is .Some(x) && !matches_schema(x, items) { return false }
-        }
-    }
-    if v is .Object { keys, values } {
-        if schema.get_view("required") is .Some(req) {
-            for i in 0..req.len() {
-                let .Some(field) = req.at_view(i) else { return false }
-                let .Some(name) = field.as_str() else { return false }
-                if v.get_view(name).is_none() { return false }
-            }
-        }
-        for i in 0..keys.len() {
-            if schema.get_view("properties") is .Some(props) && props.get_view(keys[i]) is .Some(prop) {
-                if !matches_schema(values[i], prop) { return false }
-            } else if schema.get_view("additionalProperties") is .Some(extra) && !matches_schema(values[i], extra) {
-                return false
-            }
-        }
-    }
-    true
 }
 
 test "validation and scripted turns" {

@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <stdio.h>
 #include <limits.h>
+#include <errno.h>
 
 typedef struct {
     sqlite3 *db;
@@ -27,13 +28,18 @@ Store *ab_open(const char *path) {
     Store *s = calloc(1, sizeof(*s));
     if (!s) return NULL;
     s->lease = -1;
-    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) goto fail;
+    // Avoid opening and closing a descriptor on an existing SQLite file.
+    // close() could release another connection's process-scoped POSIX locks.
     char canonical[PATH_MAX], lock[PATH_MAX + 6];
     struct stat st;
-    int invalid = fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1;
-    close(fd);
-    if (invalid || !realpath(path, canonical)) goto fail;
+    if (stat(path, &st) != 0) {
+        if (errno != ENOENT) goto fail;
+        int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0) goto fail;
+        close(fd);
+    }
+    if (!realpath(path, canonical) || stat(canonical, &st) ||
+        !S_ISREG(st.st_mode) || st.st_nlink != 1) goto fail;
     snprintf(lock, sizeof(lock), "%s.lock", canonical);
     s->lease = open(lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (s->lease < 0 || flock(s->lease, LOCK_EX | LOCK_NB)) goto fail;
@@ -142,7 +148,7 @@ static void init_curl(void) { curl_init_status = curl_global_init(CURL_GLOBAL_DE
 
 // Keep credentials out of process arguments, logs, and checkpoints. Never
 // follow redirects, accept embedded user info or use a proxy for loopback.
-int64_t ab_post(const char *url, const char *key, const uint8_t *body, size_t size,
+int64_t ab_request(const char *url, const char *key, const uint8_t *body, size_t size,
                 uint64_t timeout_ms, uint8_t *out, size_t cap) {
     if (!timeout_ms || timeout_ms > LONG_MAX || strpbrk(key, "\r\n")) return -1;
     if (pthread_once(&curl_once, init_curl) || curl_init_status) return -1;
@@ -171,8 +177,10 @@ int64_t ab_post(const char *url, const char *key, const uint8_t *body, size_t si
     SET(CURLOPT_HTTPHEADER, headers);
     SET(CURLOPT_TIMEOUT_MS, (long)timeout_ms);
     SET(CURLOPT_NOSIGNAL, 1L);
-    SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)size);
-    SET(CURLOPT_POSTFIELDS, (const char *)body);
+    if (size) {
+        SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)size);
+        SET(CURLOPT_POSTFIELDS, (const char *)body);
+    }
     SET(CURLOPT_WRITEFUNCTION, receive);
     SET(CURLOPT_WRITEDATA, &buf);
     SET(CURLOPT_FOLLOWLOCATION, 0L);
@@ -180,8 +188,8 @@ int64_t ab_post(const char *url, const char *key, const uint8_t *body, size_t si
 #undef SET
     long status = 0;
     if (curl_easy_perform(curl) == CURLE_OK &&
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK &&
-        status >= 200 && status < 300) result = (int64_t)buf.len;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status >= 100)
+        result = status >= 200 && status < 300 ? (int64_t)buf.len : -status;
 done:
     curl_easy_cleanup(curl);
     curl_url_cleanup(parsed);
