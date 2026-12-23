@@ -40,6 +40,13 @@ def check(tmp, creator, reader, version):
         assert state["operations"][0]["call"]["arguments"] == {"message": "hello 🦀", "n": 42}
     sql.close()
     run(reader, "approve", uid)
+    with sqlite3.connect(db) as sql:
+        # Whichever build settled them, current stores must end with an indexed flag.
+        flags = [name for _, name, *_ in sql.execute("PRAGMA table_info(agent_records)")]
+        assert "done" in flags
+        if reader.parent.name == "HEAD":
+            assert sql.execute("SELECT count(*) FROM agent_records WHERE collection='runs' AND done=0").fetchone() == (0,)
+    sql.close()
     run(creator, "verify", uid)
     run(reader, "verify", uid)
     print(f"v{version} {creator.parent.name} → {reader.parent.name} approval and reopen passed")

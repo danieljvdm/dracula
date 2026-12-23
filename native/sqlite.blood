@@ -8,7 +8,7 @@ priv extern service Sql {
     fn read(db: std.ffi.MutPtr<u8>, collection: [u8], key: [u8], mode: i32, mut out: [u8]) -> i64 = "ab_read"
     fn transaction(db: std.ffi.MutPtr<u8>, op: i32) -> i32 = "ab_transaction"
     fn write(db: std.ffi.MutPtr<u8>, collection: [u8], id: [u8], group: [u8], revision: u64,
-        body: [u8], expected: i64) -> i32 = "ab_write"
+        body: [u8], done: i32, expected: i64) -> i32 = "ab_write"
 }
 
 priv fn open_db(path: str) -> std.ffi.MutPtr<u8> needs { Sql } fails { agent.Error } {
@@ -25,7 +25,8 @@ priv fn close_db(db: std.ffi.MutPtr<u8>) needs { Sql } {
 
 priv fn query(db: std.ffi.MutPtr<u8>, collection: str, key: str, mode: i32)
     -> Vec<agent.Record> needs { Sql } fails { agent.Error } {
-    let bytes: Vec<u8> = Vec.filled(4096, 0)
+    // Large enough for most single records and short conversations, which then need one query.
+    let bytes: Vec<u8> = Vec.filled(65536, 0)
     let n = Sql.read(db, collection, key, mode, mut bytes)
     if n < 0 { fail .Storage("SQLite query failed") }
     let size = n.to_u64()
@@ -51,7 +52,8 @@ priv fn transaction(db: std.ffi.MutPtr<u8>, writes: Vec<agent.Write>) needs { Sq
             if n > std.i64.MAX.to_u64() { fail .Storage("revision exhausted") }
             expected = n.to_i64()
         }
-        let changed = Sql.write(db, row.collection, row.id, row.group, row.revision, std.json.encode(row), expected)
+        let changed = Sql.write(db, row.collection, row.id, row.group, row.revision, std.json.encode(row),
+            if row.done { 1 } else { 0 }, expected)
         if changed == 0 { fail .Stale }
         if changed != 1 { fail .Storage("SQLite write failed") }
     }
@@ -70,6 +72,7 @@ pub layer Sqlite(move path: str): agent.Store needs { Sql } fails { agent.Error 
         if group is .Some(key) { return query(db, collection, key, 1)? }
         query(db, collection, "", 2)?
     }
+    fn pending(collection: str) -> Vec<agent.Record> fails { agent.Error } { query(db, collection, "", 3)? }
     fn commit(writes: Vec<agent.Write>) fails { agent.Error } { transaction(db, writes)? }
 }
 
@@ -104,6 +107,30 @@ test "SQLite lease excludes another writer and a failed transaction rolls back" 
             assert (try agent.Store.commit(writes)) is .Err(.Stale)
             assert agent.Store.read("items", "1")? == row
             assert (try agent.Store.read("items", "2")) is .Err(.NotFound)
+        }
+    }
+}
+
+test "SQLite pending follows the done flag across writes and reopening" {
+    provide { std.sys.Host, SqliteDriver } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("pending.sqlite")?
+        let row = agent.Record { collection: "runs", group: "g", id: "1", revision: 0, data: "a" }
+        let done = agent.Record { revision: 1, done: true, ..row.clone() }
+        let again = agent.Record { revision: 2, ..row.clone() }
+        provide { Sqlite(path.clone()) } {
+            agent.Store.commit([.{ record: row.clone(), expected: .None },
+                .{ record: .{ id: "2", ..done.clone() }, expected: .None }])?
+            assert agent.Store.pending("runs")? == [row.clone()]
+            assert agent.Store.pending("other")?.is_empty()
+            agent.Store.commit([.{ record: done.clone(), expected: .Some(0) }])?
+            assert agent.Store.pending("runs")?.is_empty()
+        }
+        provide { Sqlite(path.clone()) } {
+            assert agent.Store.pending("runs")?.is_empty() && agent.Store.read("runs", "1")? == done
+            agent.Store.commit([.{ record: again.clone(), expected: .Some(1) }])?
+            assert agent.Store.pending("runs")? == [again]
         }
     }
 }

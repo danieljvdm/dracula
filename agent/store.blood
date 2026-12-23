@@ -9,6 +9,8 @@ pub struct Record {
     pub group: str
     pub revision: u64
     pub data: str
+    /// Nothing is left to do for this record, so `pending` skips it.
+    pub done: bool = false
 }
 
 @derive(std.Json)
@@ -17,6 +19,8 @@ pub struct Write { pub record: Record, pub expected: Option<u64> }
 pub service Store {
     fn read(collection: str, id: str) -> Record fails { Error }
     fn scan(collection: str, group: Option<str>) -> Vec<Record> fails { Error }
+    /// Records not marked done, in insertion order. The cost must not grow with done records.
+    fn pending(collection: str) -> Vec<Record> fails { Error }
     fn commit(writes: Vec<Write>) fails { Error }
 }
 
@@ -71,6 +75,13 @@ pub layer Store.Memory: Store {
             out
         }
     }
+    fn pending(collection: str) -> Vec<Record> {
+        rows.with { mut data =>
+            let out: Vec<Record> = []
+            for r in data { if r.collection == collection && !r.done { out.push(r.clone()) } }
+            out
+        }
+    }
     fn commit(writes: Vec<Write>) fails { Error } {
         let result = rows.with { mut data => try apply(mut data, writes) }
         if result is .Err(e) { fail e }
@@ -89,7 +100,7 @@ priv fn new_id() -> str needs { std.sys.Random } fails { Error } {
 priv fn run_write(s: RunState, expected: Option<u64>) -> Write {
     .{ record: .{
         collection: "runs", id: s.id.clone(), group: s.conversation_id.clone(),
-        revision: s.revision, data: std.json.encode(s)
+        revision: s.revision, data: std.json.encode(s), done: s.is_terminal() && !s.has_uncertainty()
     }, expected }
 }
 
@@ -102,6 +113,31 @@ priv fn restore(r: Record) -> RunState fails { Error } {
     }
     validate_root(s)?
     if s.version == 2 && !s.prior_context.is_empty() { fail .Storage("duplicate prior context") }
+    s
+}
+
+// What a new run needs from a done one. Decoding skips the binding, whose tool
+// schemas usually outweigh the history, and every other field.
+@derive(std.Json)
+priv struct DoneRun {
+    version: u64
+    id: str
+    conversation_id: str
+    key: str
+    revision: u64
+    input: std.json.Value
+    history: Vec<HistoryEntry>
+}
+
+priv fn restore_done(r: Record) -> DoneRun fails { Error } {
+    let s = std.json.decode<DoneRun>(r.data) catch {
+        std.json.Bad { .. } => fail .Storage("unreadable checkpoint")
+    }
+    if s.version != 1 && s.version != 2 { fail .Incompatible }
+    if s.id != r.id || s.conversation_id != r.group || s.revision != r.revision ||
+        s.history.is_empty() || s.history[0] != HistoryEntry.Input(s.input.clone()) {
+        fail .Storage("inconsistent checkpoint")
+    }
     s
 }
 
@@ -168,6 +204,13 @@ priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, exp
     let previous: Vec<HistoryEntry> = []
     let busy = false
     for row in Store.scan("runs", .Some(conversation.clone()))? {
+        if row.done {
+            let earlier = restore_done(row)?
+            if earlier.key != key {
+                for entry in move earlier.history { previous.push(entry) }
+                continue
+            }
+        }
         let s = restore(row)?
         if s.key == key {
             if s.input != input || s.binding != a || s.expires_at_ms != expires_at_ms { fail .Conflict }
@@ -220,7 +263,7 @@ pub fn steer(id: str, key: str, instruction: str) needs { Store, std.sys.Clock }
 
 pub fn due(at_ms: u64) -> Vec<str> needs { Store } fails { Error } {
     let ids: Vec<str> = []
-    for row in Store.scan("runs", .None)? {
+    for row in Store.pending("runs")? {
         let s = restore(row)?
         if s.is_runnable(at_ms) || s.needs_recovery() { ids.push(s.id.clone()) }
     }

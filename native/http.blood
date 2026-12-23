@@ -3,7 +3,7 @@ namespace agent_native
 pub bundle HttpDriver = { Http }
 
 priv shareable extern service Http {
-    fn request(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64, mut out: [u8]) -> i64 = "ab_request"
+    fn request(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64, reuse: i32, mut out: [u8]) -> i64 = "ab_request"
 }
 
 pub layer OpenAi(move route: agent.openai.Route, move key: str): agent.Model needs { Http } {
@@ -29,7 +29,7 @@ pub layer OpenAi(move route: agent.openai.Route, move key: str): agent.Model nee
             let token = std.ffi.CStr.from_str(key) catch {
                 std.Malformed { .. } => fail .Config("invalid key")
             }
-            Http.request(url, token, body.view_of(), q.timeout_ms, mut buf)
+            Http.request(url, token, body.view_of(), q.timeout_ms, 1, mut buf)
         }
         if body.cap() <= 2 * 1024 * 1024 {
             body.clear()

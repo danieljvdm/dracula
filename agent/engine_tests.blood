@@ -198,6 +198,33 @@ test "unknown outcomes can still be reconciled after cancellation" {
     }
 }
 
+test "pending keeps runs with work left and drops done ones" {
+    let a = Agent { id: "a", tools: [spec("lost")] }
+    let turns: Vec<ModelResponse> = [batch([call("1", "lost")]), answer("done")]
+    provide { Store.Memory, Tools.Demo, Progress.Quiet, std.sys.Host, std.tasks.PoolTasks } {
+        provide { Model.Scripted(move turns) } {
+            let id = a.submit("c", "1", .Null, .None)?
+            assert Store.pending("runs")?.len() == 1
+            assert a.drive(id)?.operations[0].status is .Unknown(_)
+            cancel(id)?
+            // Settled, but its lost outcome still blocks the conversation.
+            assert status(id)?.is_terminal() && Store.pending("runs")?.len() == 1
+            assert due(0)?.is_empty()
+            let schedule = IntervalAutomation { conversation_id: "c", input: .Null, first_at_ms: 1, interval_ms: 1 }
+            let _ = a.create_automation("tick", schedule)?
+            let h = Host.start([a.clone()])?
+            assert h.fire_automations(1, .{})?.occurrences[0].outcome is .SkippedOverlap
+            resolve(id, "1", .Reconcile(.{ call_id: "1", value: .Null }))?
+            assert Store.pending("runs")?.is_empty()
+            // The next run still sees the done run's history and request key.
+            assert a.submit("c", "1", .Null, .None)? == id
+            assert (try a.submit("c", "1", .Bool(true), .None)) is .Err(.Conflict)
+            let next = a.submit("c", "2", .Null, .None)?
+            assert status(next)?.prior_context == status(id)?.history
+        }
+    }
+}
+
 test "usage snapshots are cumulative and remain charged on rejection" {
     let bad: Vec<ModelEvent> = [.Usage(.{ input: 7, output: 1 }), .Usage(.{ input: 6, output: 4 })]
     let extra: Vec<ModelEvent> = [.Response(answer("done")), .TextDelta("late")]
