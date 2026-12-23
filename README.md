@@ -2,150 +2,139 @@
 
 # Dracula
 
-**AI agents that can stop, wait and pick up where they left off.**
+**Agents that stop, wait and pick up where they left off. Written in [Blood](https://blood-lang.org/).**
 
-[Try it](#try-it) · [Examples](#examples) · [Port notes](PORT.md) · [Benchmarks](benchmarks/borrowed.md)
+[Examples](examples/) · [Port notes](PORT.md) · [Benchmarks](benchmarks/borrowed.md)
 
 </div>
 
-> [!WARNING]
-> **Dracula is experimental, and so is [Blood](https://blood-lang.org/), the pre-alpha language it's written in.** Live model providers haven't been tested yet, and saved data is stored in plain text.
+## Give an agent a tool
 
-Dracula is a library for building agents in Blood. An agent asks a model what to do, runs the tools the model picks, and repeats until it has an answer. Dracula can save that progress to SQLite, so a run can wait for a person or a timer and survive a crash.
+A refund tool that only runs once a person says yes.
 
-- **Approvals and questions.** A run can pause until someone approves a tool call or answers a question.
-- **Restarts.** A new process picks up a saved run. If a crash leaves it unclear whether an action happened, and that action isn't safe to repeat, Dracula waits for you to say instead of guessing.
-- **Typed tools.** Every call in a batch is validated before any of them runs.
-- **Limits.** Runs have budgets for model calls, tool calls, tokens and time.
-- **More than one run.** Schedule recurring work and hand tasks to child agents.
-- **Your choice of model.** Adapters for OpenAI (Chat Completions and Responses) and llama.cpp, plus a scripted model for tests.
+```rust
+@derive(Copy, std.Json)
+priv struct Refund { order: u64 }
 
-Dracula is a port of [agent-rs 0.3.0](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820). The API and database format are different, so read the [port notes](PORT.md) before moving anything over.
+priv layer Shop: agent.Tools {
+    fn validate(call: agent.ToolCall) fails { agent.Error } {
+        let _ = agent.decode_args<Refund>(call.arguments)?
+    }
+    fn authorize(_ctx: agent.ToolContext) -> bool { true }
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.Error } {
+        let refund = agent.decode_args<Refund>(ctx.call.arguments)?
+        // Call your payment provider here.
+        .Complete(.Str("refunded order ${refund.order}"))
+    }
+    fn cleanup(_ctx: agent.ToolContext) {}
+}
 
-## Try it
-
-```sh
-git clone https://github.com/danieljvdm/dracula && cd dracula
-make demo
-```
-
-The demo prints `2 + 3 = 5`. It uses a scripted model, so you don't need an account or an API key.
-
-You need Clang, Make, Python 3, SQLite 3 and the libcurl development headers.
-
-| Platform | How to get them |
-|---|---|
-| macOS on Apple Silicon | Install the Xcode Command Line Tools |
-| Ubuntu (x86-64 or arm64) | Install `clang`, `make`, `python3`, `libsqlite3-dev` and `libcurl4-openssl-dev` |
-
-You don't need to install Blood. If Blood 0.0.19 is missing, `./bloodw` downloads the [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.19), checks its SHA-256 digest and keeps it in `.toolchain/`.
-
-## Examples
-
-### Say hello
-
-The smallest agent. The model here is scripted to reply "Hello".
-
-```blood
-namespace hello
-
-pub fn main() fails { agent.Error, std.sys.IoError } {
-    let assistant = agent.Agent { id: "assistant-v1" }
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.Tools.None, agent.Progress.Quiet,
-              agent.Model.Scripted([.{ reply: .Final(.Str("Hello")) }]) } {
-        let c = agent.Conversation.new("chat")
-        let answer = assistant.run_typed<str, str>(mut c, "Hi")?
-        std.sys.Stdio.write_out("$answer\n")?
+priv fn support(config: agent.ModelConfig) -> agent.Agent fails { std.json.Bad } {
+    .{
+        id: "support-v1"
+        config: config.clone()
+        instructions: "Help customers with their orders."
+        output_schema: std.json.Value.parse(r#"{"type":"string"}"#)?
+        tools: [.{
+            name: "refund", version: "1", description: "Refund an order."
+            requires_approval: true // a person has to say yes
+            retry: .Never           // never silently refund twice
+            input_schema: std.json.Value.parse(r#"{"type":"object","properties":{"order":{"type":"integer"}},"required":["order"]}"#)?
+        }]
     }
 }
 ```
 
-### Give it a tool
+## Run it
 
-A tool is a layer that implements `agent.Tools`:
+The run stops at the refund. Approve it and the agent carries on.
 
-| Function | What it does |
-|---|---|
-| `validate` | Rejects bad arguments before anything in the batch runs |
-| `authorize` | Decides whether this call is allowed to run |
-| `execute` | Returns a result, a failure the model can see, or a wait for input or a timer |
-| `cleanup` | Tidies up after the call |
+```rust
+let route = agent.openai.Route { api: .Responses, base_url: "https://api.openai.com/v1" }
+let key = std.sys.Env.var("OPENAI_API_KEY") ?? ""
+let assistant = support(route.config("gpt-6.2-sol"))?
 
-The [calculator example](examples/demo.blood) is a complete one with an `add` tool.
+provide { agent_native.OpenAi(move route, move key) } {
+    let chat = agent.Conversation.new("alice")
 
-### Pause, quit and resume
+    // The model asks for a refund, so the run stops here.
+    let first = try assistant.run(mut chat, .Str("Please refund order 42"))
+    if first is .Err(.Waiting) {
+        let .Some(run) = chat.last_run else { return }
+        let call = run.operations[0].call.id.clone()
 
-The [workflow example](examples/workflow.blood) needs approval, asks a question, waits on a timer and then records something. Each command below is a separate process using the same database.
-
-```sh
-make build
-db="$(mktemp -d)/agent.sqlite"
-
-build/workflow "$db"                              # stops: needs approval
-build/workflow "$db" approve                      # stops: asks what to record
-build/workflow "$db" reply 'Review the proposal'  # stops: waits on a timer
-sleep 1
-build/workflow "$db"                              # finishes
+        // Ask a human, then carry on where it left off.
+        chat.resolve(call, .Approve(true))?
+        let answer = assistant.resume(mut chat)?
+        std.sys.Stdio.write_out("${std.json.encode(answer)}\n")?
+    }
 ```
 
-Each command prints the saved run as JSON. The "recording" is only a line of output, so nothing outside the database changes. The [recovery test](tests/recovery.py) kills the process right after that line and checks that the action isn't run again.
+## Survive a restart
 
-### Chat with a real model
+Swap the in-memory conversation for SQLite, and the approval can arrive hours later.
 
-> [!NOTE]
-> Hosted models can cost money.
+```rust
+provide { agent_native.Sqlite("support.sqlite") } {
+    // The same key finds the same run, even after a restart.
+    let id = assistant.submit("alice", "ticket-981", .Str("Refund order 42"), .None)?
+    let waiting = assistant.drive(id)? // saved, waiting for approval
 
-```sh
-make build
-build/chat chat gpt-4.1 'Why is the sky blue?'       # OpenAI Chat Completions
-build/chat responses gpt-4.1 'Why is the sky blue?'  # OpenAI Responses
-build/chat llama local-model 'Why is the sky blue?'  # llama.cpp
+    // Hours later, from any process:
+    agent.resolve(id, "c1", .Approve(true))?
+    let done = assistant.drive(id)?
+}
 ```
 
-The OpenAI modes read `OPENAI_API_KEY`. The llama.cpp mode connects to `http://127.0.0.1:8080/v1` and reads `LLAMA_API_KEY` if set. `AGENT_BASE_URL` changes the server. Only point it at one you trust, because it receives your key and your conversation.
+## Test it without a model
 
-## Use it in your project
+Script the model's replies and assert on what happens.
 
-Add `agent/` to your Blood workspace and declare `Dep { name: "agent" }`. For SQLite, HTTP and Calendar support, also add `native/` and `Dep { name: "agent_native", allow_ffi: true }`. [This package file](examples/package.blood) shows both.
+```rust
+test "refunds wait for a person" {
+    let call = agent.ToolCall { id: "c1", name: "refund", arguments: agent.arguments(Refund { order: 42 })? }
+    let replies: Vec<agent.ModelResponse> = [
+        .{ reply: .Tools([call]) },
+        .{ reply: .Final(.Str("Done")) },
+    ]
+    let assistant = support(.{ model: "scripted", route: "scripted" })?
 
-For an application:
-
-1. Choose storage: `agent.Store.Memory`, or `agent_native.SqliteDriver` with `agent_native.Sqlite(path)`.
-2. Start a run with `submit`, then call `drive` until it finishes or needs input.
-3. Check on it with `agent.status(id)`.
-
-To manage several agents, use `agent.Host` and call `host.poll` from your event loop. There's no background worker, so runs only move forward when you call it.
-
-To use another model, implement [`agent.Model`](agent/contracts.blood). Keep `ModelConfig.route` stable and free of secrets, and change the agent ID or tool version when behavior changes.
-
-> [!IMPORTANT]
-> Back up your database before upgrading. New runs that carry earlier conversation history can't be read by older builds. See [storage compatibility](PORT.md#operational-boundaries).
-
-## Repository
-
-| Directory | Contents |
-|---|---|
-| [`agent/`](agent) | The engine, scheduling, memory, MCP and model formats. No FFI or Rust dependencies |
-| [`native/`](native) | SQLite, HTTP and Calendar adapters |
-| [`examples/`](examples) | Calculator, workflow, chat and an MCP test |
-| [`tests/`](tests) | Recovery, provider and upgrade tests |
-| [`benchmarks/`](benchmarks/borrowed.md) | Comparisons with the Rust original |
-| [`lab/`](lab/README.md) | A separate experiment with its own database format |
-
-## Development
-
-```sh
-make all                         # check, lint, test, build and integration tests
-make integration                 # only the examples, recovery and HTTP tests
-./bloodw test -k 'interrupted'   # tests matching a name
-./bloodw test --engine native --asan
-./bloodw map --sig 'agent.*'     # list the API
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Progress.Quiet, Shop,
+              agent.Model.Scripted(move replies) } {
+        let chat = agent.Conversation.new("alice")
+        assert (try assistant.run(mut chat, .Str("Refund order 42"))) is .Err(.Waiting)
+        chat.resolve("c1", .Approve(true))?
+        assert assistant.resume(mut chat)? == std.json.Value.Str("Done")
+    }
+}
 ```
 
-The tests run locally with temporary files and dummy credentials.
+## Also in the box
 
-If you write tools or model adapters, also read [tool arguments and borrowed requests](docs/tool-arguments.md).
+- **Questions and timers.** A tool can wait for an answer or a deadline, not only an approval.
+- **Crash recovery.** If an action that isn't safe to repeat may or may not have happened, Dracula asks instead of guessing.
+- **Budgets** for model calls, tool calls, tokens and time.
+- **Scheduled runs, child agents, memory and MCP.**
+- **OpenAI and llama.cpp adapters.** Or implement [`agent.Model`](agent/contracts.blood) yourself.
 
-## License
+## Add it to your project
 
-[MIT](LICENSE)
+Put `agent/` in your workspace, plus `native/` for SQLite and HTTP.
+
+```rust
+Package {
+    name: "my_app"
+    deps: [Dep { name: "agent" }, Dep { name: "agent_native", allow_ffi: true }]
+}
+```
+
+## Good to know
+
+Dracula is experimental, and Blood is pre-alpha. Live model providers haven't been tested, and saved runs are stored in plain text.
+
+- **Requirements:** Clang, Make, Python 3, SQLite and libcurl headers, on Apple Silicon or Linux. `make demo` fetches Blood for you.
+- **Coming from [agent-rs](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820)?** The API and database format differ. See the [port notes](PORT.md).
+- **Upgrading?** Back up your database and check [storage compatibility](PORT.md#operational-boundaries).
+- **Writing tools or adapters?** Read [tool arguments and borrowed requests](docs/tool-arguments.md).
+
+[MIT licensed](LICENSE).
