@@ -147,6 +147,9 @@ priv struct ProgressEnvelope {
     text: Option<str> = .None
     count: Option<u64> = .None
     revision: Option<u64> = .None
+    attempt: Option<u64> = .None
+    resume_at_ms: Option<u64> = .None
+    span: Option<agent.SpanRecord> = .None
 }
 
 pub layer Progress.Worker: agent.Progress needs { Sys } {
@@ -156,12 +159,27 @@ pub layer Progress.Worker: agent.Progress needs { Sys } {
             .TextDelta(t) => ProgressEnvelope { kind: "text_delta", text: .Some(t.clone()) }
             .ReasoningDelta(t) => ProgressEnvelope { kind: "reasoning_delta", text: .Some(t.clone()) }
             .ToolsStarted(n) => ProgressEnvelope { kind: "tools_started", count: .Some(n) }
+            .RetryScheduled { attempt, resume_at_ms } => ProgressEnvelope {
+                kind: "retry_scheduled", attempt: .Some(attempt), resume_at_ms: .Some(resume_at_ms)
+            }
             .Committed(rev) => ProgressEnvelope { kind: "committed", revision: .Some(rev) }
             .Compacted => ProgressEnvelope { kind: "compacted" }
             .Settled => ProgressEnvelope { kind: "settled" }
         }
         let encoded = std.json.encode(env)
         Sys.progress_emit(run_id, encoded)
+    }
+}
+
+/// Emits completed W3C spans over `dracula_progress_emit` (`kind: "trace_span"`) so JS hosts
+/// can forward Blood engine spans to OpenTelemetry / Cloudflare observability without extra imports.
+pub layer Tracer.Worker: agent.Tracer needs { Sys } {
+    fn record(span: agent.SpanRecord) {
+        let run_id = for attr in span.attributes {
+            if attr.key == "dracula.run_id" { break attr.value.clone() }
+        } else { "" }
+        let env = ProgressEnvelope { kind: "trace_span", span: .Some(span.clone()) }
+        Sys.progress_emit(run_id, std.json.encode(env))
     }
 }
 
@@ -175,6 +193,7 @@ priv struct BridgeModelRequest {
     remaining_tokens: u64
     timeout_ms: u64
     allow_tool_calls: bool
+    traceparent: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -205,6 +224,10 @@ priv fn stream_bridge(q: agent.ModelRequest) -> Vec<agent.ModelEvent> needs { Sy
         remaining_tokens: q.remaining_tokens,
         timeout_ms: q.timeout_ms,
         allow_tool_calls: q.allow_tool_calls,
+        traceparent: match q.trace {
+            .Some(tc) => .Some(tc.traceparent())
+            .None => .None
+        },
     }
     let encoded = std.json.encode(req)
     let cap = std.num.min(std.u64.saturating_mul(q.binding.limits.max_response_bytes, 8u64), 64u64 * 1024u64 * 1024u64)
@@ -268,6 +291,7 @@ priv struct ToolExecReq {
     arguments: std.json.Value
     timeout_ms: u64
     max_output_bytes: u64
+    traceparent: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -277,6 +301,9 @@ priv struct ToolExecResp {
     at_ms: Option<u64> = .None
     prompt: Option<str> = .None
     reason: Option<str> = .None
+    signal_name: Option<str> = .None
+    signal_key: Option<str> = .None
+    deadline_ms: Option<u64> = .None
 }
 
 pub layer Tools.Worker: agent.Tools needs { Sys } {
@@ -293,6 +320,7 @@ pub layer Tools.Worker: agent.Tools needs { Sys } {
             arguments: args,
             timeout_ms: ctx.timeout_ms,
             max_output_bytes: ctx.max_output_bytes,
+            traceparent: if ctx.traceparent.is_empty() { .None } else { .Some(ctx.traceparent.to_owned()) },
         }
         let encoded = std.json.encode(req)
         let n = Sys.tool_exec(encoded)
@@ -312,6 +340,10 @@ pub layer Tools.Worker: agent.Tools needs { Sys } {
             .Wait(.Until(at))
         } else if resp.kind == "wait_input" {
             .Wait(.Input(resp.prompt ?? ""))
+        } else if resp.kind == "wait_signal" {
+            let .Some(sname) = resp.signal_name else { fail .Failed("missing wait_signal signal_name") }
+            let .Some(skey) = resp.signal_key else { fail .Failed("missing wait_signal signal_key") }
+            .Wait(.Signal { name: sname, key: skey, deadline_ms: resp.deadline_ms })
         } else {
             fail .Failed("unknown tool response kind")
         }

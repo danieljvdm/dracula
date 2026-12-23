@@ -50,30 +50,289 @@ priv fn ascii_lower(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
-priv fn split_terms(query: str) -> Vec<str> {
-    let lowered = ascii_lower(query)
-    let terms: Vec<str> = []
-    let start: u64 = 0
-    let in_word = false
-    for i in 0..lowered.len() {
-        let b = lowered.byte(i)
-        let space = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == ','
-        if space {
-            if in_word {
-                terms.push(lowered[start..i].clone())
-                in_word = false
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_stop_word(w: str) -> bool {
+    w == "a" || w == "an" || w == "the" || w == "of" || w == "to" || w == "in"
+        || w == "for" || w == "on" || w == "and" || w == "or" || w == "is"
+        || w == "are" || w == "with" || w == "by" || w == "from" || w == "at"
+        || w == "this" || w == "that" || w == "be" || w == "as" || w == "it"
+}
+
+priv fn singularize(word: str) -> str {
+    let n = word.len()
+    if n <= 3 { return word.clone() }
+    if n > 4 && word.ends_with("ies") {
+        return "${word[0..n - 3]}y"
+    }
+    if n > 4 && (word.ends_with("ches") || word.ends_with("shes") || word.ends_with("xes") || word.ends_with("zes")) {
+        return word[0..n - 2].clone()
+    }
+    if word.ends_with("s") && !word.ends_with("ss") && !word.ends_with("us") && !word.ends_with("is") {
+        return word[0..n - 1].clone()
+    }
+    word.clone()
+}
+
+/// Tokenize text on identifier boundaries (`snake_case`, `mcp__ns__tool`, `camelCase`,
+/// punctuation), lowercasing, dropping common English stop words, and singularizing plurals.
+pub fn tokenize_search(input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let buf = std.bytes.Bytes.with_capacity(24)
+    let prev_lower = false
+    for i in 0..input.len() {
+        let b = input.byte(i)
+        if !is_ascii_alnum(b) {
+            if !buf.is_empty() {
+                let tok = std.text.from_utf8_lossy(buf.view_of())
+                buf.clear()
+                if !tok.is_empty() && !is_stop_word(tok) {
+                    out.push(singularize(tok))
+                }
             }
-        } else if !in_word {
-            start = i
-            in_word = true
+            prev_lower = false
+            continue
+        }
+        // Split camelCase boundary (`readFile` -> `read`, `file`).
+        if prev_lower && is_ascii_upper(b) && !buf.is_empty() {
+            let tok = std.text.from_utf8_lossy(buf.view_of())
+            buf.clear()
+            if !tok.is_empty() && !is_stop_word(tok) {
+                out.push(singularize(tok))
+            }
+        }
+        let lo = if is_ascii_upper(b) { b + 32u8 } else { b }
+        buf.push_byte(lo)
+        prev_lower = b >= 'a' && b <= 'z'
+    }
+    if !buf.is_empty() {
+        let tok = std.text.from_utf8_lossy(buf.view_of())
+        if !tok.is_empty() && !is_stop_word(tok) {
+            out.push(singularize(tok))
         }
     }
-    if in_word { terms.push(lowered[start..lowered.len()].clone()) }
-    terms
+    out
+}
+
+priv fn local_tool_name(name: str) -> str {
+    let pos: u64 = 0
+    let last_sep = std.u64.MAX
+    while pos + 1 < name.len() {
+        let found = name.find_from("__", pos) catch { std.NotFound { .. } => break }
+        last_sep = found
+        pos = found + 2
+    }
+    if last_sep == std.u64.MAX || last_sep + 2 >= name.len() { name.clone() }
+    else { name[last_sep + 2..name.len()].clone() }
+}
+
+priv fn schema_search_text(schema: std.json.Value) -> str {
+    let out = ""
+    if schema.get_view("properties") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            out.push(" ")
+            out.push(keys[i])
+            if values[i].get_view("description") is .Some(.Str(d)) {
+                out.push(" ")
+                out.push(d)
+            }
+        }
+    }
+    out
+}
+
+/// Pure-Blood natural logarithm for Okapi BM25 IDF (no libm dependency; works on wasm32).
+priv fn fast_ln(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let m = x
+    let k: i64 = 0
+    while m > 1.5 {
+        m = m * 0.5
+        k += 1
+    }
+    while m < 0.75 {
+        m = m * 2.0
+        k -= 1
+    }
+    let y = (m - 1.0) / (m + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = y
+    term = term * y2; sum += term / 3.0
+    term = term * y2; sum += term / 5.0
+    term = term * y2; sum += term / 7.0
+    term = term * y2; sum += term / 9.0
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+priv struct IndexedDoc {
+    tool_index: u64
+    name_l: str
+    local_l: str
+    name_tokens: Vec<str>
+    group_tokens: Vec<str>
+    text_tokens: Vec<str>
 }
 
 @derive(Copy)
-priv struct ScoredTool { index: u64, score: u64 }
+priv struct RankedTool {
+    tool_index: u64
+    exact_rank: u64
+    coverage: u64
+    score: f64
+}
+
+priv fn contains_tok(tokens: [str], needle: str) -> bool {
+    for t in tokens {
+        if t == needle { return true }
+    }
+    false
+}
+
+priv fn count_tok(tokens: [str], needle: str) -> u64 {
+    let c: u64 = 0
+    for t in tokens {
+        if t == needle { c += 1 }
+    }
+    c
+}
+
+priv fn ranks_before(a: RankedTool, b: RankedTool) -> bool {
+    if a.exact_rank != b.exact_rank { return a.exact_rank > b.exact_rank }
+    if a.coverage != b.coverage { return a.coverage > b.coverage }
+    if a.score != b.score { return a.score > b.score }
+    a.tool_index < b.tool_index
+}
+
+/// Rank deferred tools using field-aware Okapi BM25 (`k1 = 1.2`, `b = 0.75`):
+/// 1. Exact tool name or local name (after `__`) matches rank first.
+/// 2. Higher distinct query-term coverage ranks above lower coverage.
+/// 3. Name tokens > group tokens > length-normalized BM25 over description & parameter schema.
+pub fn rank_deferred_tools(query: str, tools: [ToolSpec], limit: u64) -> Vec<u64> {
+    let q_raw = ascii_lower(query.trim())
+    let q_tokens_all = tokenize_search(query)
+    let q_terms: Vec<str> = []
+    let seen_q: Set<str> = []
+    for t in q_tokens_all {
+        if seen_q.insert(t.clone()) { q_terms.push(t.clone()) }
+    }
+    if q_terms.is_empty() && q_raw.is_empty() { return [] }
+
+    let docs: Vec<IndexedDoc> = []
+    let total_text_len: u64 = 0
+    for i in 0..tools.len() {
+        let spec = tools[i]
+        if !spec.deferred { continue }
+        let name_l = ascii_lower(spec.name)
+        let local_l = ascii_lower(local_tool_name(spec.name))
+        let body = "${spec.description} ${schema_search_text(spec.input_schema)}"
+        let text_tokens = tokenize_search(body)
+        total_text_len += text_tokens.len()
+        docs.push(.{
+            tool_index: i,
+            name_l,
+            local_l,
+            name_tokens: tokenize_search(spec.name),
+            group_tokens: tokenize_search(spec.group),
+            text_tokens,
+        })
+    }
+    if docs.is_empty() { return [] }
+
+    let n_docs = docs.len()
+    let avg_dl = if total_text_len == 0 { 1.0 } else { total_text_len.to_f64() / n_docs.to_f64() }
+
+    // Precompute document frequency across all fields for each unique query term.
+    let idfs: Vec<f64> = Vec.with_capacity(q_terms.len())
+    for term in q_terms {
+        let df: u64 = 0
+        for doc in docs {
+            if contains_tok(doc.name_tokens, term)
+                || contains_tok(doc.group_tokens, term)
+                || contains_tok(doc.text_tokens, term) {
+                df += 1
+            }
+        }
+        let num = (n_docs - df).to_f64() + 0.5
+        let den = df.to_f64() + 0.5
+        idfs.push(fast_ln(num / den + 1.0))
+    }
+
+    let k1 = 1.2
+    let b = 0.75
+    let ranked: Vec<RankedTool> = []
+    for doc in docs {
+        let exact_rank: u64 = if !q_raw.is_empty() && doc.name_l == q_raw { 2 }
+            else if !q_raw.is_empty() && doc.local_l == q_raw { 1 }
+            else { 0 }
+        let coverage: u64 = 0
+        let score = 0.0
+        let dl = doc.text_tokens.len().to_f64()
+        let norm = 1.0 - b + b * (dl / avg_dl)
+
+        for qi in 0..q_terms.len() {
+            let term = q_terms[qi]
+            let idf = idfs[qi]
+            let in_name = contains_tok(doc.name_tokens, term) || doc.name_l.contains(term)
+            let in_group = contains_tok(doc.group_tokens, term)
+            let tf_text = count_tok(doc.text_tokens, term)
+            if in_name || in_group || tf_text > 0 {
+                coverage += 1
+            }
+            if in_name { score += 8.0 * (idf + 0.5) }
+            if in_group { score += 3.0 * (idf + 0.25) }
+            if tf_text > 0 {
+                let tf = tf_text.to_f64()
+                score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * norm))
+            }
+        }
+
+        // Bonus when the whole local tool name (after `__`) appears as a query token/substring.
+        if !doc.local_l.is_empty() && q_raw.contains(doc.local_l) {
+            score += 6.0
+        }
+
+        if exact_rank > 0 || coverage > 0 {
+            ranked.push(.{ tool_index: doc.tool_index, exact_rank, coverage, score })
+        }
+    }
+
+    for i in 1..ranked.len() {
+        let j = i
+        while j > 0 && ranks_before(ranked[j], ranked[j - 1]) {
+            let tmp = ranked[j - 1]
+            ranked[j - 1] = ranked[j]
+            ranked[j] = tmp
+            j -= 1
+        }
+    }
+
+    let take = std.num.min(limit, ranked.len())
+    let out: Vec<u64> = Vec.with_capacity(take)
+    for k in 0..take { out.push(ranked[k].tool_index) }
+    out
+}
+
+/// Pluggable tool-ranking effect service; defaults to Okapi BM25 via `ToolRanker.Bm25`.
+pub shareable service ToolRanker {
+    fn rank(query: str, tools: [ToolSpec], limit: u64) -> Vec<u64>
+}
+
+pub layer ToolRanker.Bm25: ToolRanker {
+    fn rank(query: str, tools: [ToolSpec], limit: u64) -> Vec<u64> {
+        rank_deferred_tools(query, tools, limit)
+    }
+}
 
 priv fn execute_tool_search(a: Agent, call: ToolCall) -> ToolResult {
     let args = call.arguments.value() catch {
@@ -88,41 +347,12 @@ priv fn execute_tool_search(a: Agent, call: ToolCall) -> ToolResult {
         .None => 10u64
     }
     let limit = std.num.clamp(raw_limit, 1u64, 30u64)
-    let terms = split_terms(query)
-
-    let scored: Vec<ScoredTool> = []
-    for i in 0..a.tools.len() {
-        let spec = a.tools[i]
-        if !spec.deferred { continue }
-        let name_l = ascii_lower(spec.name)
-        let ns_l = ascii_lower(spec.group)
-        let desc_l = ascii_lower(spec.description)
-        let score: u64 = 0
-        for term in terms {
-            if term.is_empty() { continue }
-            if name_l.contains(term) { score += 5 }
-            else if !ns_l.is_empty() && ns_l.contains(term) { score += 3 }
-            else if desc_l.contains(term) { score += 1 }
-        }
-        if score > 0 { scored.push(.{ index: i, score }) }
-    }
-
-    // Simple insertion sort by descending score (tool counts are small, < 200).
-    for i in 1..scored.len() {
-        let j = i
-        while j > 0 && scored[j].score > scored[j - 1].score {
-            let tmp = scored[j - 1]
-            scored[j - 1] = scored[j]
-            scored[j] = tmp
-            j -= 1
-        }
-    }
+    let picked = rank_deferred_tools(query, a.tools, limit)
 
     let loaded_names: Vec<str> = []
     let lines = ""
-    let take = std.num.min(limit, scored.len())
-    for k in 0..take {
-        let spec = a.tools[scored[k].index]
+    for idx in picked {
+        let spec = a.tools[idx]
         loaded_names.push(spec.name.clone())
         let end = spec.description.floor_char_boundary(std.num.min(180u64, spec.description.len()))
         if !lines.is_empty() { lines.push("\n") }
@@ -380,4 +610,29 @@ test "built-in tool_search discovers deferred tools, truncates output, and persi
         let done2 = a.drive(id2)?
         assert done2.output()? == .Str("still-active")
     }
+}
+
+test "BM25 tool_search ranks coverage, local names, camelCase, and schema params accurately" {
+    let toks = tokenize_search("readFile mcp__sentry__search_issues queries")
+    assert toks.contains("read") && toks.contains("file") && toks.contains("issue") && toks.contains("query")
+
+    let schema_win = std.json.Value.parse(r#"{"type":"object","properties":{"window_title":{"type":"string","description":"Target window name"}}}"#) ?? .Bool(true)
+    let tools: Vec<ToolSpec> = [
+        .{ name: "window", version: "1", description: "Manage desktop layout", deferred: true }
+        .{ name: "capture_screen", version: "1", description: "Take a screenshot of a window", input_schema: schema_win, deferred: true }
+        .{ name: "mcp__peekaboo__app", version: "1", description: "Inspect macOS applications", group: "peekaboo", deferred: true }
+        .{ name: "mcp__sentry__search_issues", version: "1", description: "Search Sentry error reports", group: "sentry", deferred: true }
+    ]
+
+    // Coverage beats single-term name match: `screenshot window` -> capture_screen first!
+    let r1 = rank_deferred_tools("screenshot window", tools, 5)
+    assert r1.len() >= 2 && tools[r1[0]].name == "capture_screen"
+
+    // Exact local name after `__`: `search_issues` -> mcp__sentry__search_issues first!
+    let r2 = rank_deferred_tools("search_issues", tools, 5)
+    assert !r2.is_empty() && tools[r2[0]].name == "mcp__sentry__search_issues"
+
+    // Namespace + local name: `peekaboo app` -> mcp__peekaboo__app first!
+    let r3 = rank_deferred_tools("peekaboo app", tools, 5)
+    assert !r3.is_empty() && tools[r3[0]].name == "mcp__peekaboo__app"
 }

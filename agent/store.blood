@@ -200,6 +200,7 @@ priv struct Accepted {
     parent: Option<ParentRun>
     /// Earlier entries of the same stream that the run starts from.
     context: Span
+    trace: Option<TraceContext> = .None
 }
 
 @derive(std.Json)
@@ -209,6 +210,7 @@ priv struct Checkpoint {
     wake_at_ms: Option<u64>
     generation: u64
     phase: Phase
+    retry_attempts: u64 = 0
     usage: Usage
     child_usage: Usage
     entries: u64
@@ -243,7 +245,8 @@ priv fn checkpoint_of(s: RunState) -> Checkpoint {
     .{
         key: s.key.clone()
         wake_at_ms: if s.needs_recovery() { .Some(0) } else { s.wake_at() }
-        generation: s.generation, phase: s.phase.clone(), usage: s.usage, child_usage: s.child_usage
+        generation: s.generation, phase: s.phase.clone(), retry_attempts: s.retry_attempts
+        usage: s.usage, child_usage: s.child_usage
         entries: s.history.len(), pending_response: s.pending_response.clone()
         operations: [StoredOperation { call: op.call.clone(), idempotency_key: op.idempotency_key.clone(),
             status: op.status.clone() } for op in s.operations]
@@ -269,7 +272,7 @@ priv fn add_new_parts(s: RunState, mut t: Transaction) {
         let accepted = Accepted {
             format: FORMAT, run_id: s.id.clone(), conversation_id: s.conversation_id.clone(), key: s.key.clone()
             binding: s.binding.clone(), input: s.input.clone(), expires_at_ms: s.expires_at_ms
-            parent: s.parent.clone(), context: s.stored.context
+            parent: s.parent.clone(), context: s.stored.context, trace: s.trace.clone()
         }
         let id = if s.parent.is_some() { s.id.clone() } else { request_id(s.conversation_id, s.key) }
         t.writes.push(.{ expected: .None, record: .{ collection: "accepted", id, group: s.conversation_id.clone()
@@ -353,10 +356,16 @@ priv fn load(id: str, request: str, revision: u64, move c: Checkpoint) -> RunSta
         .Err(e) => fail e.clone()
     }
     if accepted.run_id != id { fail .Corrupt("inconsistent run") }
+    let trace_header = match accepted.trace {
+        .Some(tc) => tc.traceparent()
+        .None => ""
+    }
     let s = RunState {
         id: id.clone(), conversation_id: accepted.conversation_id, key: accepted.key, binding: accepted.binding
         input: accepted.input, expires_at_ms: accepted.expires_at_ms, parent: accepted.parent
-        generation: c.generation, revision, phase: c.phase, usage: c.usage, child_usage: c.child_usage
+        trace: accepted.trace, trace_header
+        generation: c.generation, revision, phase: c.phase, retry_attempts: c.retry_attempts
+        usage: c.usage, child_usage: c.child_usage
         pending_response: c.pending_response, queued: c.queued
         stored: .{ context: accepted.context, entries: c.entries }
     }
@@ -396,7 +405,7 @@ pub fn history(conversation_id: str) -> Vec<HistoryEntry> needs { StoreReader } 
 
 /// Add a new run to `t`, unless the same request was accepted before. The caller commits it.
 priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, expires_at_ms: Option<u64>,
-    mut t: Transaction) -> str needs { StoreReader, std.sys.Random } fails { Error, StoreError } {
+    trace: Option<TraceContext>, mut t: Transaction) -> str needs { StoreReader, std.sys.Random } fails { Error, StoreError } {
     a.validate()?
     if key.is_empty() || key.len() > 1024 || conversation.is_empty() || conversation.len() > 1024 {
         fail .Input("conversation and request key must be 1..1024 bytes")
@@ -412,6 +421,11 @@ priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, exp
     }
     if !StoreReader.scan("runs", .Some(conversation.clone()))?.is_empty() { fail .Busy }
     let s = a.new_run(new_id()?, conversation, key, input, [], expires_at_ms)?
+    s.trace = trace.clone()
+    s.trace_header = match trace {
+        .Some(tc) => tc.traceparent()
+        .None => ""
+    }
     // The context is sent as one JSON array, which adds two brackets.
     let context = StoreReader.newest(conversation_stream(conversation), a.limits.max_context_bytes - 2)?
     if context.end > 0 && context.start == context.end { fail .Input("newest exchange exceeds context limit") }
@@ -422,8 +436,15 @@ priv fn accept(a: Agent, conversation: str, key: str, input: std.json.Value, exp
 
 pub fn Agent.submit(a: Agent, conversation: str, key: str, input: std.json.Value, expires_at_ms: Option<u64>)
     -> str needs { Store, std.sys.Random } fails { Error, StoreError } {
+    a.submit_traced(conversation, key, input, expires_at_ms, .None)?
+}
+
+/// Submit a durable run carrying a W3C `TraceContext` persisted across checkpoints, alarms, and child subagents.
+pub fn Agent.submit_traced(a: Agent, conversation: str, key: str, input: std.json.Value,
+    expires_at_ms: Option<u64>, trace: Option<TraceContext>)
+    -> str needs { Store, std.sys.Random } fails { Error, StoreError } {
     let t = Transaction {}
-    let id = provide { StoreReader.FromStore } { accept(a, conversation, key, input, expires_at_ms, mut t)? }
+    let id = provide { StoreReader.FromStore } { accept(a, conversation, key, input, expires_at_ms, trace, mut t)? }
     if !t.writes.is_empty() { Store.commit(t)? }
     id
 }

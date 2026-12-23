@@ -70,6 +70,11 @@ priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { Autho
     }
     child.parent = .Some(.{ run_id: root.id.clone(), call_id: op.call.id.clone() })
     child.generation = root.generation
+    if root.trace is .Some(tc) {
+        let derived = tc.child_span()?
+        child.trace_header = derived.traceparent()
+        child.trace = .Some(derived)
+    }
     root.children.push(.{ call_id: op.call.id.clone(), state: child })
     root.operations[index].status = .Child(id)
     replace_usage(mut root.usage, .{}, reserve)

@@ -54,6 +54,7 @@ export interface DraculaToolExecRequest {
   readonly arguments: Record<string, unknown>;
   readonly timeout_ms: number;
   readonly max_output_bytes: number;
+  readonly traceparent?: string | null;
 }
 
 export type DraculaToolExecResponse =
@@ -61,7 +62,13 @@ export type DraculaToolExecResponse =
   | { readonly kind: "failed"; readonly value: unknown }
   | { readonly kind: "rejected"; readonly reason: string }
   | { readonly kind: "wait_until"; readonly at_ms: number }
-  | { readonly kind: "wait_input"; readonly prompt: string };
+  | { readonly kind: "wait_input"; readonly prompt: string }
+  | {
+      readonly kind: "wait_signal";
+      readonly signal_name: string;
+      readonly signal_key: string;
+      readonly deadline_ms?: number | null;
+    };
 
 export interface DraculaStorageStats {
   readonly databaseSize: number;

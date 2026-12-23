@@ -209,6 +209,7 @@ pub fn build_thread_view(conversation: str) -> ThreadView
                 .Ready => "ready"
                 .ModelInFlight => "thinking"
                 .Tools => "tools"
+                .RetryWait { .. } => "retrying"
                 .Settled(.Completed(_)) => "completed"
                 .Settled(.Cancelled) => "cancelled"
                 .Settled(.Stopped(_)) => "stopped"

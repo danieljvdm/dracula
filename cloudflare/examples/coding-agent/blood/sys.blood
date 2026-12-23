@@ -206,6 +206,8 @@ priv struct ProgressEnvelope {
     text: Option<str> = .None
     count: Option<u64> = .None
     revision: Option<u64> = .None
+    attempt: Option<u64> = .None
+    resume_at_ms: Option<u64> = .None
 }
 
 pub layer Progress.Worker: agent.Progress needs { Sys } {
@@ -215,6 +217,9 @@ pub layer Progress.Worker: agent.Progress needs { Sys } {
             .TextDelta(t) => ProgressEnvelope { kind: "text_delta", text: .Some(t.clone()) }
             .ReasoningDelta(t) => ProgressEnvelope { kind: "reasoning_delta", text: .Some(t.clone()) }
             .ToolsStarted(n) => ProgressEnvelope { kind: "tools_started", count: .Some(n) }
+            .RetryScheduled { attempt, resume_at_ms } => ProgressEnvelope {
+                kind: "retry_scheduled", attempt: .Some(attempt), resume_at_ms: .Some(resume_at_ms)
+            }
             .Committed(rev) => ProgressEnvelope { kind: "committed", revision: .Some(rev) }
             .Compacted => ProgressEnvelope { kind: "compacted" }
             .Settled => ProgressEnvelope { kind: "settled" }

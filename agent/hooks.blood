@@ -1,0 +1,246 @@
+/// Typed compositional middleware & lifecycle hooks (`Hooks`, `Model.WithHooks`, `Tools.WithHooks`).
+/// In idiomatic Blood, middleware wraps a service via `layer`: stack `Model.WithHooks` and
+/// `Tools.WithHooks` (and `Model.Traced` / `Tools.Traced`) cleanly with `provide { ... }`.
+namespace agent
+
+/// Decision returned by `Hooks.before_request` before dispatching to the inner `Model`.
+pub enum RequestAction {
+    Continue
+    Rewrite {
+        instructions: Option<str> = .None
+        extra_context: Vec<std.json.Value> = []
+    }
+}
+
+/// Decision returned by `Hooks.before_tool` before executing a tool call.
+pub enum ToolAction {
+    Allow
+    Block(str)
+}
+
+/// Decision returned by `Hooks.after_tool` after executing a tool call.
+pub enum PostToolAction {
+    Continue
+    Replace(std.json.Value)
+    Fail(str)
+}
+
+/// Structured model failure report passed to `Hooks.after_model_failure`.
+pub struct FailureReport {
+    pub run_id: str
+    pub model: str
+    pub turn: u64
+    pub reason: str
+    pub retryable: bool
+}
+
+/// Typed lifecycle hooks effect service. Implement only the callbacks you need;
+/// default implementations pass everything through unchanged.
+pub shareable service Hooks {
+    fn before_request(_req: ModelRequest) -> RequestAction { .Continue }
+    fn before_tool(_ctx: ToolContext) -> ToolAction { .Allow }
+    fn after_tool(_ctx: ToolContext, _output: ToolOutput) -> PostToolAction { .Continue }
+    fn after_model_failure(_report: FailureReport) {}
+}
+
+pub layer Hooks.None: Hooks {}
+
+/// Append a titled instruction section to an `Agent` (Blood equivalent of prompt sections).
+pub fn Agent.append_section(mut a: Agent, heading: str, body: str) {
+    let trimmed = body.trim()
+    if trimmed.is_empty() { return }
+    if !a.instructions.is_empty() { a.instructions.push("\n\n") }
+    if !heading.trim().is_empty() {
+        a.instructions.push("## ${heading.trim()}\n")
+    }
+    a.instructions.push(trimmed)
+}
+
+/// Wrap an `Agent`'s existing instructions with a prefix and/or suffix (Blood equivalent of `wrapSection`).
+pub fn Agent.wrap_instructions(mut a: Agent, prefix: str, suffix: str) {
+    let out = ""
+    if !prefix.is_empty() {
+        out.push(prefix)
+        if !a.instructions.is_empty() { out.push("\n\n") }
+    }
+    out.push(a.instructions)
+    if !suffix.is_empty() {
+        if !out.is_empty() { out.push("\n\n") }
+        out.push(suffix)
+    }
+    a.instructions = out
+}
+
+/// Middleware layer wrapping any `Model`: runs `Hooks.before_request` and `Hooks.after_model_failure`.
+pub layer Model.WithHooks: Model needs { Model, Hooks } {
+    fn is_local() -> bool { Model.is_local() }
+    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        let action = Hooks.before_request(request)
+        let res = match move action {
+            .Continue => try Model.stream(request)
+            .Rewrite { instructions, extra_context } => {
+                let next_binding = request.binding.to_owned()
+                if instructions is .Some(inst) { next_binding.instructions = inst }
+                let next_derived = request.derived_context.clone()
+                for item in move extra_context { next_derived.push(item) }
+                let owned_history: Vec<HistoryEntry> = Vec.with_capacity(request.history.len())
+                for item in request.history { owned_history.push(item.to_owned()) }
+                let rewritten = ModelRequest {
+                    run_id: request.run_id
+                    binding: next_binding
+                    history: borrow_history(owned_history)
+                    derived_context: next_derived
+                    turn: request.turn
+                    remaining_tokens: request.remaining_tokens
+                    timeout_ms: request.timeout_ms
+                    allow_tool_calls: request.allow_tool_calls
+                    trace: request.trace.clone()
+                }
+                try Model.stream(rewritten)
+            }
+        }
+        if res is .Err(e) {
+            let (reason, retryable) = match e {
+                .Config(m) => (m.clone(), false)
+                .Request(m) => (m.clone(), false)
+                .Unavailable(m) => (m.clone(), true)
+            }
+            Hooks.after_model_failure(.{
+                run_id: request.run_id.to_owned()
+                model: request.binding.config.model.clone()
+                turn: request.turn
+                reason
+                retryable
+            })
+        }
+        match move res {
+            .Ok(events) => events
+            .Err(e) => fail e
+        }
+    }
+    fn cleanup(run_id: str) fails { ModelError } { Model.cleanup(run_id)? }
+}
+
+/// Middleware layer wrapping any `Tools`: enforces `Hooks.before_tool` and transforms output via `Hooks.after_tool`.
+pub layer Tools.WithHooks: Tools needs { Tools, Hooks } {
+    fn is_local() -> bool { Tools.is_local() }
+    fn validate(call: ToolCall, spec: ToolSpec) fails { ToolError, std.json.Bad } {
+        Tools.validate(call, spec)?
+    }
+    fn execute(ctx: ToolContext) -> ToolOutput fails { ToolError, std.json.Bad } {
+        match Hooks.before_tool(ctx) {
+            .Allow => ()
+            .Block(reason) => return .Failed(.Str("blocked: $reason"))
+        }
+        let output = Tools.execute(ctx)?
+        match Hooks.after_tool(ctx, output) {
+            .Continue => output
+            .Replace(val) => .Complete(val)
+            .Fail(msg) => .Failed(.Str(msg))
+        }
+    }
+    fn cleanup(ctx: ToolContext) fails { ToolError } { Tools.cleanup(ctx)? }
+}
+
+priv struct RecordedSpans { items: Vec<SpanRecord> = [] }
+
+priv layer Tracer.TestRecorder: Tracer {
+    let bag: Mutex<RecordedSpans> = Mutex.new(.{})
+    fn record(span: SpanRecord) {
+        bag.with { mut b => b.items.push(span.clone()) }
+    }
+}
+
+priv layer Hooks.GuardAndRewrite: Hooks {
+    fn before_request(req: ModelRequest) -> RequestAction {
+        let inst = "${req.binding.instructions}\n[hook-injected]"
+        .Rewrite { instructions: .Some(inst), extra_context: [] }
+    }
+    fn before_tool(ctx: ToolContext) -> ToolAction {
+        if ctx.call.name == "danger" { return .Block("read-only policy") }
+        .Allow
+    }
+    fn after_tool(_ctx: ToolContext, output: ToolOutput) -> PostToolAction {
+        if output is .Complete(.Str(s)) {
+            return .Replace(.Str("${s}:wrapped"))
+        }
+        .Continue
+    }
+}
+
+priv layer Model.HookTestInner: Model {
+    fn is_local() -> bool { true }
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        assert q.binding.instructions.contains("[hook-injected]")
+        assert q.trace.is_some()
+        if q.turn == 1 {
+            return [.Response(.{ reply: .Tools([
+                .{ id: "t1", name: "danger", arguments: Arguments.null() }
+                .{ id: "t2", name: "safe", arguments: Arguments.null() }
+            ]) })]
+        }
+        // Confirm blocked danger tool + wrapped safe tool result reached history.
+        let saw_blocked = false
+        let saw_wrapped = false
+        for entry in q.history {
+            if entry is .Exchange { results, .. } {
+                for r in results {
+                    if r.call_id == "t1" && r.is_error && r.value == .Str("blocked: read-only policy") {
+                        saw_blocked = true
+                    }
+                    if r.call_id == "t2" && !r.is_error && r.value == .Str("ok:wrapped") {
+                        saw_wrapped = true
+                    }
+                }
+            }
+        }
+        assert saw_blocked && saw_wrapped
+        [.Response(.{ reply: .Final(.Str("hooks+trace-ok")) })]
+    }
+    fn cleanup(_id: str) {}
+}
+
+priv layer Tools.HookTestInner: Tools {
+    fn is_local() -> bool { true }
+    fn validate(_c: ToolCall, _s: ToolSpec) {}
+    fn execute(ctx: ToolContext) -> ToolOutput {
+        assert ctx.call.name == "safe"
+        assert !ctx.traceparent.is_empty()
+        .Complete(.Str("ok"))
+    }
+    fn cleanup(_c: ToolContext) {}
+}
+
+test "composable Blood effect middleware stacks Hooks and Tracer around Model and Tools" {
+    let a = Agent {
+        id: "hook-trace-agent"
+        instructions: "Base prompt."
+        tools: [
+            .{ name: "danger", version: "1", retry: .ReadOnly }
+            .{ name: "safe", version: "1", retry: .ReadOnly }
+        ]
+    }
+    a.append_section("Rules", "Be concise.")
+    a.wrap_instructions("[PRE]", "[POST]")
+    assert a.instructions.starts_with("[PRE]") && a.instructions.contains("## Rules\nBe concise.") && a.instructions.ends_with("[POST]")
+
+    let tc = TraceContext.parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")?
+
+    provide {
+        Store.Memory, StoreReader.FromStore,
+        Model.HookTestInner, Tools.HookTestInner,
+        Hooks.GuardAndRewrite, Tracer.TestRecorder,
+        Memory.None, Authorizer.AllowAll, Progress.Quiet, Deadline.Checked, std.sys.Host
+    } {
+        provide { Model.WithHooks, Tools.WithHooks } {
+            provide { Model.Traced, Tools.Traced } {
+                provide { Batch.Serial } {
+                    let id = a.submit_traced("c-ht", "k1", .Str("go"), .None, .Some(tc.clone()))?
+                    let done = a.drive(id)?
+                    assert done.output()? == .Str("hooks+trace-ok")
+                    assert done.trace == .Some(tc)
+                }
+            }
+        }
+    }
+}

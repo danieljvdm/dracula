@@ -12,6 +12,7 @@ priv enum Fault {
     Config(str)
     Input(str)
     Provider(str)
+    TransientProvider(str)
     ModelOutput(str)
     Tool(str)
     Unauthorized
@@ -139,6 +140,10 @@ priv fn step(mut s: RunState, mut sizes: Vec<u64>) needs { Runtime, Journal } fa
         s.phase = .Settled(.Stopped(.Expired))
     } else if s.phase is .Ready {
         model_turn(mut s, mut sizes)?
+    } else if s.phase is .RetryWait { resume_at_ms, .. } {
+        if resume_at_ms > now_ms() { return }
+        s.phase = .Ready
+        model_turn(mut s, mut sizes)?
     } else if s.phase is .Tools {
         tool_batch(mut s)?
     } else { fail .Corrupt("unexpected phase") }
@@ -154,6 +159,7 @@ priv fn attempt(mut s: RunState, mut sizes: Vec<u64>) -> Option<Fault> needs { R
         Fault.Config(message) => .Some(.Config(message))
         Fault.Input(message) => .Some(.Input(message))
         Fault.Provider(message) => .Some(.Provider(message))
+        Fault.TransientProvider(message) => .Some(.TransientProvider(message))
         Fault.ModelOutput(message) => .Some(.ModelOutput(message))
         Fault.Tool(message) => .Some(.Tool(message))
         Fault.Unauthorized => .Some(.Unauthorized)
@@ -162,7 +168,13 @@ priv fn attempt(mut s: RunState, mut sizes: Vec<u64>) -> Option<Fault> needs { R
     }
 }
 
-priv fn settle(mut s: RunState, fault: Fault) {
+priv fn settle(mut s: RunState, fault: Fault) needs { Progress, std.sys.Clock } {
+    if fault is .TransientProvider(message) {
+        if schedule_model_retry(mut s, message) { return }
+        // Out of retries: record as standard Provider fault so wire format stays consistent.
+        settle(mut s, .Provider(message.clone()))
+        return
+    }
     if fault is .Stopped(reason) {
         interrupt(mut s, "run stopped")
         s.phase = .Settled(.Stopped(reason))

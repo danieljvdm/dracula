@@ -56,7 +56,7 @@ priv fn tool_context(s: RunState, i: u64, timeout: u64) -> ToolContext from { s 
     let op: view Operation = s.operations[i]
     .{ run_id: s.id, call: op.call, idempotency_key: op.idempotency_key, version: op.spec.version,
        max_output_bytes: s.binding.limits.max_tool_output_bytes, timeout_ms: timeout,
-       output_limits: op.spec.output_limits }
+       output_limits: op.spec.output_limits, traceparent: s.trace_header }
 }
 
 /// How the engine runs a batch of parallel tool calls.
@@ -109,6 +109,13 @@ priv fn tool_batch(mut s: RunState) needs { Runtime, Journal } fails { Fault, St
         }
         if op.status is .Waiting(.Until(t)) && t <= now {
             s.operations[i].status = .Complete(.{ call_id: op.call.id.clone(), value: .Null })
+            continue
+        }
+        if op.status is .Waiting(.Signal { name, key, deadline_ms: .Some(t) }) && t <= now {
+            let expired_val = std.json.Value.parse(
+                std.json.encode(SignalOutcome.Expired { signal: name.clone(), key: key.clone(), deadline_ms: t })
+            ) ?? .Null
+            s.operations[i].status = .Complete(.{ call_id: op.call.id.clone(), value: expired_val })
             continue
         }
         if op.status is .Complete(_) { continue }

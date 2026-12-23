@@ -9,6 +9,7 @@ pub struct ModelRequest {
     pub remaining_tokens: u64
     pub timeout_ms: u64
     pub allow_tool_calls: bool = true
+    pub trace: Option<TraceContext> = .None
 }
 
 pub enum ModelEvent {
@@ -66,6 +67,8 @@ pub struct ToolContext {
     pub max_output_bytes: u64
     pub timeout_ms: u64
     pub output_limits: Option<OutputLimits> = .None
+    /// W3C `traceparent` header borrowed from the run (empty when untraced).
+    pub traceparent: view str
 }
 
 pub enum ToolOutput {
@@ -125,6 +128,7 @@ pub enum ProgressKind {
     TextDelta(str)
     ReasoningDelta(str)
     ToolsStarted(u64)
+    RetryScheduled { attempt: u64, resume_at_ms: u64 }
     Committed(u64)
     Compacted
     Settled
@@ -182,6 +186,10 @@ pub fn Agent.validate(a: Agent) fails { Error } {
     if a.context_window is .Some(w) { w.validate()? }
     if a.memory is .Some(m) && (m.max_bytes > a.limits.max_context_bytes || m.max_items > 128) {
         fail .Config("invalid memory cap")
+    }
+    if a.retry.max_retries > 0 &&
+        (a.retry.initial_delay_ms == 0 || a.retry.max_delay_ms < a.retry.initial_delay_ms || a.retry.multiplier == 0) {
+        fail .Config("invalid model retry policy")
     }
     let l = a.limits.clone()
     if l.max_parallel_tools == 0 || l.max_response_bytes == 0 || l.max_tool_output_bytes == 0 ||

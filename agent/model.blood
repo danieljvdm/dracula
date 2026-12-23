@@ -97,7 +97,7 @@ priv fn collect(mut s: RunState, move events: Vec<ModelEvent>) -> ModelResponse 
                 Progress.emit(s.id, .ReasoningDelta(text))
             }
             .Usage(u) => charge(mut s.usage, mut high, u)?
-            .Failure(message) => fail .Provider(message)
+            .Failure(message) => fail .TransientProvider(message)
             .Response(r) => {
                 charge(mut s.usage, mut high, r.usage)?
                 if json_size(r) > cap { fail .ModelOutput("response too large") }
@@ -144,15 +144,15 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
 // The provider's own words stay out of the checkpoint. Record which part failed.
 priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, Deadline } fails { Fault } {
     let events = timed(request.timeout_ms, Model.is_local()) { try Model.stream(request) } catch {
-        std.tasks.Timeout { .. } => fail .Provider("model timeout")
+        std.tasks.Timeout { .. } => fail .TransientProvider("model timeout")
     }
     match move events {
         .Ok(items) => items
-        .Err(e) => fail .Provider(match e {
-            .Config(_) => "model adapter is misconfigured"
-            .Request(_) => "model cannot accept this conversation"
-            .Unavailable(_) => "model request failed"
-        })
+        .Err(e) => match e {
+            .Config(_) => fail .Provider("model adapter is misconfigured")
+            .Request(_) => fail .Provider("model cannot accept this conversation")
+            .Unavailable(_) => fail .TransientProvider("model request failed")
+        }
     }
 }
 
@@ -174,7 +174,7 @@ priv fn request_events(s: RunState, intent: DispatchedIntent, selection: Selecti
     let request = ModelRequest {
         run_id: s.id, binding, history, turn: s.usage.model_calls - s.child_usage.model_calls,
         remaining_tokens: plan.tokens, allow_tool_calls: !plan.compact,
-        derived_context: derived, timeout_ms: intent.charge.timeout
+        derived_context: derived, timeout_ms: intent.charge.timeout, trace: s.trace.clone()
     }
     fetch(request)?
 }
@@ -237,6 +237,7 @@ priv fn record_model(mut s: RunState, move intent: DispatchedIntent, started: u6
         .Err(e) => fail e
     }
     if over { fail .Stopped(.Tokens) }
+    s.retry_attempts = 0
     if plan.compact {
         record_summary(mut s, r, plan)?
         Progress.emit(s.id, .Compacted)
