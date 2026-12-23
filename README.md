@@ -1,26 +1,50 @@
+<div align="center">
+
 # Dracula
 
-Dracula is a resumable agent engine for [Blood](https://blood-lang.org/). An agent calls a model, validates whole batches of tool calls, waits for people or deadlines, and can resume from a SQLite checkpoint. The engine, protocol parsers, tool contracts, scheduler and recovery rules are Blood code.
+**AI agents that can stop, wait and pick up where they left off.**
 
-This is a port of the [agent-rs 0.3.0 library](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820). It has its own API and database format. See [port coverage](PORT.md) before migrating a workflow.
+[Try it](#try-it) · [Examples](#examples) · [Port notes](PORT.md) · [Benchmarks](benchmarks/borrowed.md)
 
-See the [matched Rust and Blood benchmarks](benchmarks/borrowed.md) for latency, provider costs and the effect of local execution. The separate [Blood-native experiment](lab/README.md) explores borrowed JSON bytes, typed journals and crash recovery. It uses its own workspace and database format.
+</div>
+
+> [!WARNING]
+> **Dracula is experimental, and so is [Blood](https://blood-lang.org/), the pre-alpha language it's written in.** Live model providers haven't been tested yet, and saved data is stored in plain text.
+
+Dracula is a library for building agents in Blood. An agent asks a model what to do, runs the tools the model picks, and repeats until it has an answer. Dracula can save that progress to SQLite, so a run can wait for a person or a timer and survive a crash.
+
+- **Approvals and questions.** A run can pause until someone approves a tool call or answers a question.
+- **Restarts.** A new process picks up a saved run. If a crash leaves it unclear whether an action happened, and that action isn't safe to repeat, Dracula waits for you to say instead of guessing.
+- **Typed tools.** Every call in a batch is validated before any of them runs.
+- **Limits.** Runs have budgets for model calls, tool calls, tokens and time.
+- **More than one run.** Schedule recurring work and hand tasks to child agents.
+- **Your choice of model.** Adapters for OpenAI (Chat Completions and Responses) and llama.cpp, plus a scripted model for tests.
+
+Dracula is a port of [agent-rs 0.3.0](https://github.com/danieljvdm/agent-rs/tree/227bda9da469703cebae07d5a3e9959c6c7d0820). The API and database format are different, so read the [port notes](PORT.md) before moving anything over.
 
 ## Try it
 
-Use a recent Clang, Make, Python 3, SQLite 3 and libcurl development headers. The Xcode command line tools supply the native dependencies on Apple Silicon. On Ubuntu the corresponding packages include `clang`, `make`, `python3`, `libsqlite3-dev` and `libcurl4-openssl-dev`.
-
 ```sh
+git clone https://github.com/danieljvdm/dracula && cd dracula
 make demo
-# 2 + 3 = 5
-make all
 ```
 
-The wrapper uses Blood 0.0.19. If that compiler is absent, `./bloodw` downloads the matching [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.19) for Apple Silicon or Linux x86-64/arm64, verifies its SHA-256 digest and keeps it under `.toolchain/`. Blood is pre-alpha. Keep the compiler and its standard library together.
+The demo prints `2 + 3 = 5`. It uses a scripted model, so you don't need an account or an API key.
 
-`make all` checks the workspace, lints the code, runs optimized native tests, builds all three examples and exercises process recovery and the HTTP adapters. Tests use temporary files, a local MCP process and a loopback server with dummy credentials. No hosted account is needed.
+You need Clang, Make, Python 3, SQLite 3 and the libcurl development headers.
 
-## An agent in memory
+| Platform | How to get them |
+|---|---|
+| macOS on Apple Silicon | Install the Xcode Command Line Tools |
+| Ubuntu (x86-64 or arm64) | Install `clang`, `make`, `python3`, `libsqlite3-dev` and `libcurl4-openssl-dev` |
+
+You don't need to install Blood. If Blood 0.0.19 is missing, `./bloodw` downloads the [official release](https://github.com/anomalyco/blood/releases/tag/v0.0.19), checks its SHA-256 digest and keeps it in `.toolchain/`.
+
+## Examples
+
+### Say hello
+
+The smallest agent. The model here is scripted to reply "Hello".
 
 ```blood
 namespace hello
@@ -36,73 +60,92 @@ pub fn main() fails { agent.Error, std.sys.IoError } {
 }
 ```
 
-The [calculator](examples/demo.blood) implements `agent.Tools` with a typed `Add` argument. Declare JSON schemas on the agent and tool specs, and use `agent.decode_args<T>` in `validate` to catch type errors before any tool in the batch runs. `authorize` is a separate check at dispatch. `execute` returns a completion, a model-visible failure, or an input or timer wait.
+### Give it a tool
 
-An in-memory wait raises `agent.Error.Waiting`. Inspect `c.last_run`, call `c.resolve` for the exact call ID, then `assistant.resume(mut c)`. Each exchange enters conversation history once.
+A tool is a layer that implements `agent.Tools`:
 
-## Tool arguments and borrowed requests
+| Function | What it does |
+|---|---|
+| `validate` | Rejects bad arguments before anything in the batch runs |
+| `authorize` | Decides whether this call is allowed to run |
+| `execute` | Returns a result, a failure the model can see, or a wait for input or a timer |
+| `cleanup` | Tidies up after the call |
 
-`ToolCall.arguments` now holds an `agent.Arguments`. Provider streams validate one complete JSON value after assembling the fragments. Tool authors can construct and read the same type directly.
+The [calculator example](examples/demo.blood) is a complete one with an `add` tool.
 
-```blood
-let args = agent.arguments(Add { a: 2, b: 3 })?
-let call = agent.ToolCall { id: "sum", name: "add", arguments: args }
-let input = agent.decode_args<Add>(call.arguments)?
-```
+### Pause, quit and resume
 
-- For JSON text use `agent.Arguments.parse(move text)?`. Use `agent.Arguments.null()` for a null argument. For a dynamic tree use `call.arguments.value()?`. The borrowed `raw()` preserves internal whitespace and escapes. `size()` counts encoded bytes, so internal whitespace contributes to byte limits.
-- `ModelRequest` borrows its binding, run ID and selected history. `ToolContext` borrows the call, IDs and version. Read them during the callback. To construct a model request in tests, bind the agent and entries to locals, then use `binding: assistant, history: agent.borrow_history(entries)`. Own any data that must outlive the callback.
-- `Model` and `Tools` layers may implement `fn is_local() -> bool { true }` when **every** operation, including authorization and cleanup, is synchronous, bounded and free of I/O. This skips the timer task and still rejects late results on return. Leave the default for blocking or cancellable handlers.
-- `agent.openai.body_into(api, request, mut buffer)?` writes a request into reusable `std.bytes.Bytes`. The string-returning `body` remains available.
-
-These changes affect Blood source. Saved tool arguments remain ordinary JSON values in both supported checkpoint versions. Run `python3 tests/upgrade.py` to check approvals in both directions between the previous version and the current Git commit.
-
-## A workflow across restarts
-
-Current builds can resume version 1 Blood checkpoints. New runs with prior conversation history use version 2 and require this build or later. See [storage compatibility](PORT.md#operational-boundaries) before upgrading.
-
-Build with `make build`. Use a fresh path for each walkthrough. Each invocation opens the same database, uses the same request key and prints its checkpoint as JSON.
+The [workflow example](examples/workflow.blood) needs approval, asks a question, waits on a timer and then records something. Each command below is a separate process using the same database.
 
 ```sh
+make build
 db="$(mktemp -d)/agent.sqlite"
-build/workflow "$db"
-build/workflow "$db" approve
-build/workflow "$db" reply 'Review the proposal'
+
+build/workflow "$db"                              # stops: needs approval
+build/workflow "$db" approve                      # stops: asks what to record
+build/workflow "$db" reply 'Review the proposal'  # stops: waits on a timer
 sleep 1
-build/workflow "$db"
+build/workflow "$db"                              # finishes
 ```
 
-The [workflow](examples/workflow.blood) uses a scripted model. Its only simulated external effect is printing `recorded record-123`. The [recovery test](tests/recovery.py) kills that process immediately after this line. The next process finds an unknown outcome and waits. After verifying the receipt, the test reconciles it and checks the mutation was dispatched exactly once in this scenario.
+Each command prints the saved run as JSON. The "recording" is only a line of output, so nothing outside the database changes. The [recovery test](tests/recovery.py) kills the process right after that line and checks that the action isn't run again.
 
-For an application, provide `agent.Store.Memory` or `agent_native.SqliteDriver` with `agent_native.Sqlite(path)`. Submit with `a.submit(conversation, key, input, expires_at_ms)` and call `a.drive(id)` until the run needs input or settles. Inspect it with `agent.status(id)`. A host can register several agents with `agent.Host.start`. Call `host.poll(limit)` from the application's event loop to advance due runs, including interrupted work after a restart. A poll returns incompatible IDs separately. `host.fire_automations` accepts due interval runs using an explicit Unix millisecond clock. The application controls poll cadence.
+### Chat with a real model
 
-## Model adapters
-
-[The chat example](examples/chat.blood) reads credentials from the environment. Running a hosted model can incur charges. Both hosted adapters read `OPENAI_API_KEY`. The llama.cpp adapter uses `http://127.0.0.1:8080/v1` and optionally `LLAMA_API_KEY`. Only set `AGENT_BASE_URL` to an API root you trust to receive those credentials and the conversation.
+> [!NOTE]
+> Hosted models can cost money.
 
 ```sh
-build/chat chat gpt-4.1 'Why is the sky blue?'
-build/chat responses gpt-4.1 'Why is the sky blue?'
-build/chat llama local-model 'Why is the sky blue?'
+make build
+build/chat chat gpt-4.1 'Why is the sky blue?'       # OpenAI Chat Completions
+build/chat responses gpt-4.1 'Why is the sky blue?'  # OpenAI Responses
+build/chat llama local-model 'Why is the sky blue?'  # llama.cpp
 ```
 
-For custom models, implement [agent.Model](agent/contracts.blood). Use a stable, non-secret `ModelConfig.route` and change the agent ID or tool version when semantics change. Return cumulative usage snapshots followed by one final response. Text and reasoning deltas go to `Progress` and are excluded from stored history.
+The OpenAI modes read `OPENAI_API_KEY`. The llama.cpp mode connects to `http://127.0.0.1:8080/v1` and reads `LLAMA_API_KEY` if set. `AGENT_BASE_URL` changes the server. Only point it at one you trust, because it receives your key and your conversation.
 
-## Packages and development
+## Use it in your project
 
-| Package | Contents |
-| --- | --- |
-| [agent](agent) | Engine, service interfaces, memory store, host, schedules, children, context, memory, MCP and provider codecs |
-| [agent_native](native) | SQLite, HTTP and Calendar adapters. [bindings.c](native/bindings.c) links system SQLite and libcurl |
-| [examples](examples) | Workspace consumer, calculator, durable workflow, chat and an MCP integration test |
+Add `agent/` to your Blood workspace and declare `Dep { name: "agent" }`. For SQLite, HTTP and Calendar support, also add `native/` and `Dep { name: "agent_native", allow_ffi: true }`. [This package file](examples/package.blood) shows both.
 
-To use the library from a Blood workspace, include `agent/` as a member and declare `Dep { name: "agent" }` in the consumer. For native adapters include `native/` and add `Dep { name: "agent_native", allow_ffi: true }`. [examples/package.blood](examples/package.blood) shows both. The core package has no FFI or Rust dependencies.
+For an application:
+
+1. Choose storage: `agent.Store.Memory`, or `agent_native.SqliteDriver` with `agent_native.Sqlite(path)`.
+2. Start a run with `submit`, then call `drive` until it finishes or needs input.
+3. Check on it with `agent.status(id)`.
+
+To manage several agents, use `agent.Host` and call `host.poll` from your event loop. There's no background worker, so runs only move forward when you call it.
+
+To use another model, implement [`agent.Model`](agent/contracts.blood). Keep `ModelConfig.route` stable and free of secrets, and change the agent ID or tool version when behavior changes.
+
+> [!IMPORTANT]
+> Back up your database before upgrading. New runs that carry earlier conversation history can't be read by older builds. See [storage compatibility](PORT.md#operational-boundaries).
+
+## Repository
+
+| Directory | Contents |
+|---|---|
+| [`agent/`](agent) | The engine, scheduling, memory, MCP and model formats. No FFI or Rust dependencies |
+| [`native/`](native) | SQLite, HTTP and Calendar adapters |
+| [`examples/`](examples) | Calculator, workflow, chat and an MCP test |
+| [`tests/`](tests) | Recovery, provider and upgrade tests |
+| [`benchmarks/`](benchmarks/borrowed.md) | Comparisons with the Rust original |
+| [`lab/`](lab/README.md) | A separate experiment with its own database format |
+
+## Development
 
 ```sh
-./bloodw test -k 'interrupted'
+make all                         # check, lint, test, build and integration tests
+make integration                 # only the examples, recovery and HTTP tests
+./bloodw test -k 'interrupted'   # tests matching a name
 ./bloodw test --engine native --asan
-./bloodw map --sig 'agent.*'
-make integration
+./bloodw map --sig 'agent.*'     # list the API
 ```
 
-MIT. See [LICENSE](LICENSE).
+The tests run locally with temporary files and dummy credentials.
+
+If you write tools or model adapters, also read [tool arguments and borrowed requests](docs/tool-arguments.md).
+
+## License
+
+[MIT](LICENSE)
