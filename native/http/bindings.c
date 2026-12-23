@@ -2,15 +2,38 @@
 #include <limits.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <curl/curl.h>
 #include <curl/mprintf.h>
 #include <pthread.h>
 
 typedef struct {
-    uint8_t *bytes;
     size_t len;
     size_t cap;
+    uint8_t bytes[];
 } Buffer;
+
+// Reserve the wire limit but touch only the pages curl fills. Unmapping at
+// request completion releases them even when the connection stays open.
+Buffer *ab_response(size_t cap) {
+    if (cap > SIZE_MAX - sizeof(Buffer) || cap > INT64_MAX) return NULL;
+    Buffer *buf = mmap(NULL, sizeof(Buffer) + cap, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) return NULL;
+    buf->len = 0;
+    buf->cap = cap;
+    return buf;
+}
+
+void ab_release_response(Buffer *buf) {
+    munmap(buf, sizeof(Buffer) + buf->cap);
+}
+
+int ab_copy_response(const Buffer *buf, uint8_t *out, size_t n) {
+    if (n != buf->len) return -1;
+    if (n) memcpy(out, buf->bytes, n);
+    return 0;
+}
 
 static size_t receive(char *bytes, size_t size, size_t count, void *arg) {
     Buffer *buf = arg;
@@ -63,14 +86,13 @@ static void keep_handle(CURL *curl) {
 // Pass `reuse` only for requests that are safe to send twice: curl resends
 // one when the server turns out to have closed the kept connection.
 int64_t ab_request(const char *url, const char *key, const uint8_t *body, size_t size,
-                uint64_t timeout_ms, int reuse, uint8_t *out, size_t cap) {
+                uint64_t timeout_ms, int reuse, Buffer *buf) {
     if (!timeout_ms || timeout_ms > LONG_MAX || strpbrk(key, "\r\n")) return -1;
     if (pthread_once(&curl_once, init_curl) || curl_init_status) return -1;
     CURL *curl = reuse ? take_handle() : curl_easy_init();
     CURLU *parsed = curl_url();
     char *host = NULL, *scheme = NULL, *auth = NULL;
     struct curl_slist *headers = NULL;
-    Buffer buf = {out, 0, cap};
     int64_t result = -1;
     if (!curl || !parsed || curl_url_set(parsed, CURLUPART_URL, url, CURLU_DISALLOW_USER) ||
         curl_url_get(parsed, CURLUPART_HOST, &host, 0) ||
@@ -97,14 +119,14 @@ int64_t ab_request(const char *url, const char *key, const uint8_t *body, size_t
         SET(CURLOPT_POSTFIELDS, (const char *)body);
     }
     SET(CURLOPT_WRITEFUNCTION, receive);
-    SET(CURLOPT_WRITEDATA, &buf);
+    SET(CURLOPT_WRITEDATA, buf);
     SET(CURLOPT_FOLLOWLOCATION, 0L);
     if (local) SET(CURLOPT_PROXY, "");
 #undef SET
     long status = 0;
     if (curl_easy_perform(curl) == CURLE_OK &&
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && status >= 100)
-        result = status >= 200 && status < 300 ? (int64_t)buf.len : -status;
+        result = status >= 200 && status < 300 ? (int64_t)buf->len : -status;
 done:
     if (reuse && curl && result >= 0) keep_handle(curl);
     else curl_easy_cleanup(curl);

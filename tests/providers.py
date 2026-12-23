@@ -7,15 +7,21 @@ import sys
 import threading
 
 
+WIRE_LIMIT = 8 * 1024 * 1024  # Eight times the default decoded response limit.
+
+
 class Fixture(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     connections = 0
+    requests = 0
+    wire_size = 0
 
     def setup(self):
         Fixture.connections += 1
         super().setup()
 
     def do_POST(self):
+        Fixture.requests += 1
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
         assert body["stream"] and not body["store"]
         assert body["model"] == "fixture"
@@ -50,6 +56,12 @@ class Fixture(http.server.BaseHTTPRequestHandler):
             event({"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 5}})
             wire.append("data: [DONE]\r\n\r\n")
         payload = "".join(wire).encode()
+        if self.wire_size:
+            # Pad with an SSE comment. The decoded answer stays tiny even at the wire limit.
+            payload = b":" + b"x" * (WIRE_LIMIT - len(payload) - 3) + b"\n\n" + payload
+            if self.wire_size > WIRE_LIMIT:
+                payload += b"\n"  # Truncating this byte would leave a valid stream.
+            assert len(payload) == self.wire_size
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(payload)))
@@ -69,6 +81,18 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
                                              env=env, timeout=10, text=True)
             assert output == "blue 🦀\n" * 2, output
             assert Fixture.connections == 1, "the second turn must reuse the first one's connection"
+
+        for size in (WIRE_LIMIT, WIRE_LIMIT + 1):
+            Fixture.requests = 0
+            Fixture.wire_size = size
+            result = subprocess.run([sys.argv[1], "llama", "fixture", "sky?"], env=env,
+                                    timeout=15, capture_output=True, text=True)
+            assert Fixture.requests == 1, "receiving a large response must never repeat a request"
+            if size == WIRE_LIMIT:
+                assert result.returncode == 0 and result.stdout == "blue 🦀\n", result.stderr
+            else:
+                assert result.returncode != 0 and not result.stdout
+                assert "model request failed" in result.stderr, result.stderr
     finally:
         server.shutdown()
         thread.join()
