@@ -5,6 +5,8 @@ export default defineConfig({
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
+      // Tests script the model, so the Workers AI binding needs no Cloudflare login.
+      remoteBindings: false,
     }),
   ],
   test: {

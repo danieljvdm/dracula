@@ -18,7 +18,16 @@ pub struct WorkspaceSnapshot {
     pub total_files: u64
     pub modified_count: u64
     pub diff: str
+    pub diff_stats: Vec<DiffStat>
     pub patches: Vec<SavedPatch>
+}
+
+/// Model calls and tokens across the exchanges in a conversation's history.
+@derive(std.Json, Copy)
+pub struct UsageView {
+    pub model_calls: u64 = 0
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
 }
 
 @derive(std.Json)
@@ -54,6 +63,7 @@ pub struct ThreadView {
     pub pending_approvals: Vec<PendingApprovalView>
     pub active_run_id: Option<str>
     pub active_phase: str
+    pub usage: UsageView
 }
 
 /// Render GitHub-Flavored Markdown to HTML using Blood's built-in `md` package.
@@ -104,12 +114,14 @@ pub fn build_workspace_snapshot() -> WorkspaceSnapshot needs { WsStore } fails {
     }
 
     let diff = workspace_diff("")?
+    let diff_stats = diff_stats(diff)
     .{
         meta,
         files,
         total_files: tree.len(),
         modified_count: edits.len(),
         diff,
+        diff_stats,
         patches,
     }
 }
@@ -126,6 +138,7 @@ pub fn build_thread_view(conversation: str) -> ThreadView
     needs { agent.Store, agent.StoreReader, WsStore } fails { agent.StoreError } {
     let entries = agent.history(conversation)?
     let messages: Vec<RenderedMessage> = []
+    let usage = UsageView {}
 
     for entry in entries {
         match entry {
@@ -144,6 +157,9 @@ pub fn build_thread_view(conversation: str) -> ThreadView
                 })
             }
             .Exchange { response, results } => {
+                usage.model_calls += 1
+                usage.input_tokens += response.usage.input
+                usage.output_tokens += response.usage.output
                 match response.reply {
                     .Final(v) => {
                         let text = value_to_display(v)
@@ -224,5 +240,6 @@ pub fn build_thread_view(conversation: str) -> ThreadView
         pending_approvals,
         active_run_id,
         active_phase,
+        usage,
     }
 }

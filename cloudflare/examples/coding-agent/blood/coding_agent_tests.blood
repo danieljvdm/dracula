@@ -94,6 +94,8 @@ test "coding agent checks out repo, delegates to scout, edits file, runs tool_se
         assert view_before.pending_approvals[0].tool_name == "export_patch"
         assert view_before.workspace.modified_count == 1
         assert view_before.workspace.diff.contains("+    a + b")
+        assert view_before.workspace.diff_stats == [.{ path: "src/math.blood", additions: 1, deletions: 1 }]
+        assert view_before.usage.model_calls == view_before.messages.len() - 1
 
         // Human approves `export_patch`, then run completes!
         agent.resolve(id, "c5", .Approve(true))?
@@ -105,4 +107,15 @@ test "coding agent checks out repo, delegates to scout, edits file, runs tool_se
         assert view_after.workspace.patches[0].name == "fix-add.patch"
         assert view_after.messages[view_after.messages.len() - 1].html.contains("<code>src/math.blood</code>")
     }
+}
+
+test "diff_stats counts changed lines that look like file headers" {
+    let modified = unified_diff("notes.md", "a\n-- old\nz\n", "a\n++ new\nextra\nz\n", .Modified)
+    let added = unified_diff("new.txt", "", "one\ntwo\n", .Added)
+    let deleted = unified_diff("gone.txt", "one\n", "", .Deleted)
+    assert diff_stats("$modified$added$deleted") == [
+        .{ path: "notes.md", additions: 2, deletions: 1 }
+        .{ path: "new.txt", additions: 2, deletions: 0 }
+        .{ path: "gone.txt", additions: 0, deletions: 1 }
+    ]
 }

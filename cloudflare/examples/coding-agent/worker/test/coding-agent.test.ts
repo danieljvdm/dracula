@@ -22,6 +22,15 @@ const FAKE_GITHUB_FIXTURES: Record<string, string> = {
     "pub fn sum(a: i64, b: i64) -> i64 {\n    a - b\n}\n",
 };
 
+describe("workbench page", () => {
+  it("serves inline scripts that parse", async () => {
+    const html = await (await SELF.fetch("https://example.com/")).text();
+    const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    expect(scripts.length).toBeGreaterThan(0);
+    for (const script of scripts) expect(() => new Function(script)).not.toThrow();
+  });
+});
+
 describe("Dracula Coding Agent (Blood wasm32 + JSPI on Cloudflare Durable Objects)", () => {
   it("checks out a public repo, delegates to scout, edits files, computes Blood unified diff, gates export_patch on approval, and renders GFM Markdown via Blood md", async () => {
     const threadId = "coding-e2e-1";
@@ -86,13 +95,20 @@ describe("Dracula Coding Agent (Blood wasm32 + JSPI on Cloudflare Durable Object
     const finalView = (await resolveResp.json()) as {
       active_phase: string;
       messages: Array<{ role: string; html: string; text: string }>;
-      workspace: { patches: Array<{ name: string; diff: string }> };
+      workspace: {
+        patches: Array<{ name: string; diff: string }>;
+        diff_stats: Array<{ path: string; additions: number; deletions: number }>;
+      };
       storage: { openRecords: number };
+      usage: { model_calls: number; input_tokens: number; output_tokens: number };
     };
 
     expect(finalView.active_phase).toBe("idle");
     expect(finalView.workspace.patches).toHaveLength(1);
     expect(finalView.workspace.patches[0].name).toBe("fix-sum.patch");
+    expect(finalView.workspace.diff_stats).toEqual([{ path: "src/calc.blood", additions: 1, deletions: 1 }]);
+    // Five parent turns at the scripted 64 and 24 tokens each; the scout's calls are its own.
+    expect(finalView.usage).toEqual({ model_calls: 5, input_tokens: 320, output_tokens: 120 });
     const lastMsg = finalView.messages[finalView.messages.length - 1];
     expect(lastMsg.role).toBe("assistant");
     expect(lastMsg.html).toContain("<h2>Fixed</h2>");

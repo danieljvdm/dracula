@@ -209,6 +209,45 @@ pub fn unified_diff(path: str, old_text: str, new_text: str, kind: DiffKind) -> 
     out
 }
 
+/// Added and removed line counts for one file of a unified diff.
+@derive(std.Json, Eq)
+pub struct DiffStat {
+    pub path: str
+    pub additions: u64
+    pub deletions: u64
+}
+
+/// Count added and removed lines per file. A `---` or `+++` line is a header only before the
+/// file's first hunk; inside a hunk it is a removed or added line that starts with dashes or pluses.
+pub fn diff_stats(diff: str) -> Vec<DiffStat> {
+    let out: Vec<DiffStat> = []
+    let path = ""
+    let additions: u64 = 0
+    let deletions: u64 = 0
+    let in_hunk = false
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            if !path.is_empty() { out.push(.{ path: path.clone(), additions, deletions }) }
+            path = ""
+            additions = 0
+            deletions = 0
+            in_hunk = false
+        } else if line.starts_with("@@ ") {
+            in_hunk = true
+        } else if !in_hunk {
+            if line.starts_with("--- a/") || line.starts_with("+++ b/") {
+                path = line[6..line.len()].clone()
+            }
+        } else if line.starts_with("+") {
+            additions += 1
+        } else if line.starts_with("-") {
+            deletions += 1
+        }
+    }
+    if !path.is_empty() { out.push(.{ path, additions, deletions }) }
+    out
+}
+
 /// Generate the combined unified diff across all workspace edits (or one specific `path`).
 pub fn workspace_diff(filter_path: str) -> str needs { WsStore } fails { agent.StoreError } {
     let edits = ws_list_edits()?
