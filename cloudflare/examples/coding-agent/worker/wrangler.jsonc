@@ -1,7 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "dracula-coding-agent",
-  "main": "src/index.ts",
+  "main": "test/worker-bridge.ts",
   "compatibility_date": "2026-03-01",
   "compatibility_flags": ["nodejs_compat"],
   "build": {
@@ -18,11 +18,11 @@
   "durable_objects": {
     "bindings": [
       {
-        "name": "AGENTS",
+        "name": "CodingAgentDO",
         "class_name": "CodingAgentDO"
       },
       {
-        "name": "ROUTER",
+        "name": "RouterDO",
         "class_name": "RouterDO"
       }
     ]

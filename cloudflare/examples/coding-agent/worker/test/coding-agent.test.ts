@@ -1,8 +1,7 @@
 import { env, runDurableObjectAlarm, SELF } from "cloudflare:test";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import type { CodingAgentEnv } from "../src/index.ts";
 
-const typedEnv = env as unknown as CodingAgentEnv;
+const typedEnv = env as unknown as { CodingAgentDO: DurableObjectNamespace };
 
 interface ScriptStep {
   readonly kind: "text" | "tools";
@@ -183,34 +182,41 @@ describe("Dracula Coding Agent (Blood wasm32 + JSPI on Cloudflare Durable Object
 
   it("sleeps across DO alarm boundary on deferred sleep_timer and resumes durably", async () => {
     const threadId = "coding-alarm-1";
-    const stub = typedEnv.AGENTS.get(typedEnv.AGENTS.idFromName(threadId));
+    const stub = typedEnv.CodingAgentDO.get(typedEnv.CodingAgentDO.idFromName(threadId));
     modelQueue.push(
       { kind: "tools", calls: [{ id: "ts1", name: "tool_search", arguments: { query: "sleep_timer" } }] },
       { kind: "tools", calls: [{ id: "sl1", name: "sleep_timer", arguments: { seconds: 1 } }] },
       { kind: "text", text: "Resumed cleanly from DO alarm." },
     );
 
-    const submitted = await stub.submit({
-      conversation: threadId,
-      key: "k-sleep",
-      input: "Sleep 1 second then report",
+    const postResp = await SELF.fetch(`https://example.com/api/threads/${threadId}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ input: "Sleep 1 second then report", key: "k-sleep", wait: true }),
     });
-    await stub.waitIdle();
-
-    const mid = (await stub.threadView(threadId)) as { active_phase: string; wake: { at: number | null } };
-    expect(mid.active_phase).toBe("sleeping");
-    expect(mid.wake.at).not.toBeNull();
+    expect(postResp.status).toBe(200);
+    const posted = (await postResp.json()) as {
+      id: string;
+      view: { active_phase: string; wake: { at: number | null } };
+    };
+    expect(posted.id).toBeTruthy();
+    expect(posted.view.active_phase).toBe("sleeping");
+    expect(posted.view.wake.at).not.toBeNull();
 
     await new Promise((r) => setTimeout(r, 1_100));
     await runDurableObjectAlarm(stub);
-    await stub.waitIdle();
-
-    const after = (await stub.threadView(threadId)) as {
-      active_phase: string;
-      messages: Array<{ role: string; text: string }>;
-    };
-    expect(after.active_phase).toBe("idle");
-    expect(after.messages[after.messages.length - 1].text).toBe("Resumed cleanly from DO alarm.");
-    expect(submitted.id).toBeTruthy();
+    // Allow background drive launched by alarm to settle, then read durable view.
+    let after: { active_phase: string; messages: Array<{ role: string; text: string }> } | null = null;
+    for (let i = 0; i < 20; i += 1) {
+      const viewResp = await SELF.fetch(`https://example.com/api/threads/${threadId}/view`);
+      after = (await viewResp.json()) as {
+        active_phase: string;
+        messages: Array<{ role: string; text: string }>;
+      };
+      if (after.active_phase === "idle") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(after?.active_phase).toBe("idle");
+    expect(after?.messages[after.messages.length - 1].text).toBe("Resumed cleanly from DO alarm.");
   });
 });

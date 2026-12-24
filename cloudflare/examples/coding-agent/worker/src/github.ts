@@ -1,7 +1,7 @@
 // Public GitHub HTTP transport for the Blood coding agent's `HttpGet` effect.
 // When `GITHUB_TOKEN` is unset, resolves public repos via Git smart HTTP + `codeload.github.com`
 // tarballs so Cloudflare Workers shared IPs never hit the 60 req/hr unauthenticated REST limit.
-import type { WasmHttpGetRequest } from "../../../../packages/cf/src/wasm-do.ts";
+import type { WasmHttpGetRequest } from "@dracula/cf/alchemy";
 
 const dec = new TextDecoder();
 

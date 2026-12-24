@@ -23,7 +23,7 @@ test: test-blood wasm
 	@cd worker && npm test
 
 dev: wasm
-	@cd worker && npx wrangler dev
+	@cd worker && npm run dev
 
 deploy: wasm
-	@cd worker && npx wrangler deploy
+	@cd worker && npm run deploy
