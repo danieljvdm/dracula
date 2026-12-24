@@ -3,8 +3,15 @@
 // Any Blood layer NOT provided in your Effect Layer graph stays 100% native inside `dracula.wasm`
 // (zero JSPI boundary crossings, controlled via `dracula_host_caps`).
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Layer from "effect/Layer";
+import type * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import type {
   DraculaSqlStorage,
   DraculaToolExecRequest,
@@ -345,57 +352,81 @@ export interface ModelService {
   readonly fetch: (req: ModelFetchRequest) => Effect.Effect<string | Uint8Array, unknown>;
 }
 
-/** Stream an OpenAI-compatible SSE endpoint while forwarding live text & reasoning deltas. */
-export async function streamOpenAiFetch(
+export class ModelTransportError extends Schema.TaggedError<ModelTransportError>()(
+  "ModelTransportError",
+  {
+    reason: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {}
+
+/** Stream an OpenAI-compatible SSE endpoint via Effect `HttpClient`, forwarding live deltas. */
+export const streamOpenAiFetch = Effect.fnUntraced(function* (
   req: ModelFetchRequest,
-  apiKey?: string,
-): Promise<string> {
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-
-  const timeoutSignal = AbortSignal.timeout(req.timeoutMs);
-  const signal = req.signal ? AbortSignal.any([timeoutSignal, req.signal]) : timeoutSignal;
-  const resp = await fetch(req.url, { method: "POST", headers, body: req.body, signal });
-  if (!resp.ok) {
-    throw new Error(`Model HTTP ${resp.status}: ${(await resp.text()).slice(0, 300)}`);
+  apiKey?: string | Redacted.Redacted,
+) {
+  const client = (yield* HttpClient.HttpClient).pipe(HttpClient.filterStatusOk);
+  let httpReq = HttpClientRequest.post(req.url).pipe(
+    HttpClientRequest.bodyUint8Array(req.body, "application/json"),
+  );
+  if (apiKey !== undefined) {
+    httpReq = HttpClientRequest.bearerToken(httpReq, apiKey);
   }
-  if (!resp.body) return resp.text();
 
-  const reader = resp.body.getReader();
-  let full = "";
-  let lineBuf = "";
-  while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    const chunk = dec.decode(value, { stream: true });
-    full += chunk;
-    if (full.length > req.maxBytes) {
-      await reader.cancel();
-      throw new Error("model response exceeded wire cap");
-    }
-    lineBuf += chunk;
-    let nl = lineBuf.indexOf("\n");
-    while (nl >= 0) {
-      const line = lineBuf.slice(0, nl).trim();
-      lineBuf = lineBuf.slice(nl + 1);
-      if (line.startsWith("data:") && line !== "data: [DONE]") {
-        try {
-          const parsed = JSON.parse(line.slice(5).trim()) as {
-            choices?: Array<{
-              delta?: { content?: string; reasoning?: string; reasoning_content?: string };
-            }>;
-          };
-          const delta = parsed.choices?.[0]?.delta;
-          const reasoning = delta?.reasoning ?? delta?.reasoning_content;
-          if (reasoning) req.onDelta("reasoning_delta", reasoning);
-          if (delta?.content) req.onDelta("text_delta", delta.content);
-        } catch {}
-      }
-      nl = lineBuf.indexOf("\n");
-    }
-  }
-  return full;
-}
+  return yield* client.execute(httpReq).pipe(
+    Effect.flatMap((response) =>
+      Effect.gen(function* () {
+        let full = "";
+        let lineBuf = "";
+        const handleLine = (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:") || line === "data: [DONE]") return;
+          try {
+            const parsed = JSON.parse(line.slice(5).trim()) as {
+              choices?: Array<{
+                delta?: { content?: string; reasoning?: string; reasoning_content?: string };
+              }>;
+            };
+            const delta = parsed.choices?.[0]?.delta;
+            const reasoning = delta?.reasoning ?? delta?.reasoning_content;
+            if (reasoning) req.onDelta("reasoning_delta", reasoning);
+            if (delta?.content) req.onDelta("text_delta", delta.content);
+          } catch {}
+        };
+
+        yield* Stream.runForEach(response.stream, (bytes) =>
+          Effect.gen(function* () {
+            const chunk = dec.decode(bytes, { stream: true });
+            full += chunk;
+            if (full.length > req.maxBytes) {
+              return yield* new ModelTransportError({ reason: "model response exceeded wire cap" });
+            }
+            lineBuf += chunk;
+            let nl = lineBuf.indexOf("\n");
+            while (nl >= 0) {
+              handleLine(lineBuf.slice(0, nl));
+              lineBuf = lineBuf.slice(nl + 1);
+              nl = lineBuf.indexOf("\n");
+            }
+          }),
+        );
+        const tail = dec.decode();
+        if (tail) {
+          full += tail;
+          lineBuf += tail;
+        }
+        if (lineBuf.trim()) handleLine(lineBuf);
+        return full;
+      }),
+    ),
+    Effect.timeout(Duration.millis(req.timeoutMs)),
+    Effect.mapError((cause) =>
+      cause instanceof ModelTransportError
+        ? cause
+        : new ModelTransportError({ reason: "model request failed", cause }),
+    ),
+  );
+});
 
 /** Maps 1-to-1 onto Blood `agent.Model` (`Model.Worker`). */
 export class Model extends Context.Service<Model, ModelService>()("@dracula/effect/Model") {
@@ -407,29 +438,38 @@ export class Model extends Context.Service<Model, ModelService>()("@dracula/effe
 
   static openAi(opts: {
     readonly model: string;
-    readonly apiKey?: string;
+    readonly apiKey?: string | Redacted.Redacted;
     readonly baseUrl?: string;
     readonly api?: OpenAiWireApi;
     readonly temperature?: number | null;
     readonly reasoningEffort?: string | null;
   }): Layer.Layer<Model> {
     const baseUrl = (opts.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
-    return Layer.succeed(Model, {
-      config: {
-        model: opts.model,
-        baseUrl,
-        api: opts.api ?? "Llama",
-        temperature: opts.temperature ?? null,
-        reasoningEffort: opts.reasoningEffort ?? null,
-      },
-      fetch: (req) => Effect.tryPromise(() => streamOpenAiFetch(req, opts.apiKey)),
-    });
+    return Layer.effect(
+      Model,
+      Effect.gen(function* () {
+        const client = yield* HttpClient.HttpClient;
+        return Model.of({
+          config: {
+            model: opts.model,
+            baseUrl,
+            api: opts.api ?? "Llama",
+            temperature: opts.temperature ?? null,
+            reasoningEffort: opts.reasoningEffort ?? null,
+          },
+          fetch: (req) =>
+            streamOpenAiFetch(req, opts.apiKey).pipe(
+              Effect.provideService(HttpClient.HttpClient, client),
+            ),
+        });
+      }),
+    ).pipe(Layer.provide(FetchHttpClient.layer));
   }
 
   static openRouter(
     model: string,
     opts: {
-      readonly apiKey?: string;
+      readonly apiKey?: string | Redacted.Redacted;
       readonly temperature?: number | null;
       readonly reasoningEffort?: string | null;
     } = {},

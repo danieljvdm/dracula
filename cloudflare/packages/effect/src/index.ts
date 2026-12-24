@@ -17,6 +17,7 @@ export {
   Hooks,
   Memory,
   Model,
+  ModelTransportError,
   Progress,
   Storage,
   streamOpenAiFetch,

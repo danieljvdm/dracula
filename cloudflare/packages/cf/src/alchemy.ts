@@ -23,11 +23,20 @@
 import type { AIClient } from "@alchemy.run/cloudflare/Workers/AI";
 import { DurableObjectState } from "@alchemy.run/cloudflare/Workers/DurableObjectState";
 import { upgrade } from "@alchemy.run/cloudflare/Workers/WebSocket";
+import type { RuntimeContext } from "alchemy/RuntimeContext";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
+import type * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import {
   createDraculaRuntime,
   initDraculaSchema,
@@ -126,7 +135,8 @@ export function handlers<I, E, Extra extends Record<string, unknown> = Record<ne
   return Effect.gen(function* () {
     const raw = state.raw as unknown as globalThis.DurableObjectState;
     const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
-    const fallback = Date.now() + heartbeatMs;
+    const now = yield* Clock.currentTimeMillis;
+    const fallback = now + heartbeatMs;
     const current = yield* Effect.promise(() => raw.storage.getAlarm());
     if (current === null || current > fallback) {
       yield* Effect.promise(() => raw.storage.setAlarm(fallback));
@@ -160,6 +170,11 @@ export function durableObject<I, E = never>(
 // Blood-native custom `.wasm` Durable Object helpers for Alchemy v2
 // ---------------------------------------------------------------------------
 
+export class WorkersAiMissingError extends Schema.TaggedError<WorkersAiMissingError>()(
+  "WorkersAiMissingError",
+  { message: Schema.String },
+) {}
+
 export interface WasmWakeSchedule {
   readonly active: boolean;
   readonly at: number | null;
@@ -168,7 +183,6 @@ export interface WasmWakeSchedule {
 export interface WasmHttpGetRequest {
   readonly url: string;
   readonly maxBytes: number;
-  readonly signal?: AbortSignal;
 }
 
 export interface WasmSubmitParams {
@@ -183,19 +197,19 @@ export interface WasmSubmitParams {
 
 export interface WasmContext {
   readonly callWasm: <T = unknown>(op: string, payload?: unknown) => Effect.Effect<T>;
-  readonly broadcast: (runId: string, event: unknown) => void;
+  readonly broadcast: (runId: string, event: unknown) => Effect.Effect<void, never, RuntimeContext>;
   readonly wake: Effect.Effect<WasmWakeSchedule>;
-  readonly stats: () => DraculaStorageStats;
-  readonly wasmStats: () => { readonly pooled: number; readonly memory: readonly number[] };
+  readonly stats: Effect.Effect<DraculaStorageStats>;
+  readonly wasmStats: Effect.Effect<{ readonly pooled: number; readonly memory: readonly number[] }>;
 }
 
 export interface WasmHandlersOptions {
   readonly wasm: WebAssembly.Module;
   readonly config: (options?: Record<string, unknown>) => unknown;
-  readonly apiKey?: () => string | undefined;
+  readonly apiKey?: string | Redacted.Redacted;
   readonly ai?: AIClient;
   readonly heartbeatMs?: number;
-  readonly httpGet?: (req: WasmHttpGetRequest) => Promise<string>;
+  readonly httpGet?: (req: WasmHttpGetRequest) => Effect.Effect<string, unknown>;
 }
 
 interface PendingSteer {
@@ -204,27 +218,40 @@ interface PendingSteer {
   readonly instruction: string;
 }
 
-function sseFrame(payload: unknown): string {
-  return `data: ${JSON.stringify(payload)}\n\n`;
-}
+const sseFrame = (payload: unknown): string => `data: ${JSON.stringify(payload)}\n\n`;
 
-async function runWorkersAiFallback(
-  rawAi: { run(model: string, input: Record<string, unknown>): Promise<unknown> } | undefined,
+const isStaleStoreError = (err: unknown): boolean => {
+  if (!Predicate.isObject(err)) return false;
+  const drac = (err as { dracula?: { Store?: { "0"?: unknown } } }).dracula;
+  return drac?.Store?.["0"] === "Stale";
+};
+
+const runWorkersAiFallback = Effect.fnUntraced(function* (
+  ai: AIClient | undefined,
   req: ModelFetchRequest,
-): Promise<string> {
-  if (!rawAi) throw new Error("Workers AI binding missing and no external API key configured");
+) {
+  if (!ai) {
+    return yield* new WorkersAiMissingError({
+      message: "Workers AI binding missing and no external API key configured",
+    });
+  }
   const parsed = JSON.parse(dec.decode(req.body)) as {
     model: string;
     messages: Array<{ role: string; content: unknown }>;
     tools?: unknown[];
   };
-  const res = (await rawAi.run(parsed.model, {
-    messages: parsed.messages,
-    ...(parsed.tools ? { tools: parsed.tools } : {}),
-  })) as {
+  const res = (yield* (ai.run as (model: string, input: Record<string, unknown>) => Effect.Effect<unknown, unknown, RuntimeContext>)(
+    parsed.model,
+    {
+      messages: parsed.messages,
+      ...(parsed.tools ? { tools: parsed.tools } : {}),
+    },
+  )) as {
     response?: string;
     tool_calls?: Array<{ name: string; arguments?: Record<string, unknown> }>;
   };
+
+  const now = yield* Clock.currentTimeMillis;
   let sse = "";
   if (res.tool_calls?.length) {
     for (let i = 0; i < res.tool_calls.length; i += 1) {
@@ -237,7 +264,7 @@ async function runWorkersAiFallback(
               tool_calls: [
                 {
                   index: i,
-                  id: `wai_${Date.now()}_${i}`,
+                  id: `wai_${now}_${i}`,
                   type: "function",
                   function: { name: c.name, arguments: JSON.stringify(c.arguments ?? {}) },
                 },
@@ -258,7 +285,7 @@ async function runWorkersAiFallback(
   sse += sseFrame({ choices: [], usage: { prompt_tokens: 0, completion_tokens: 0 } });
   sse += "data: [DONE]\n\n";
   return sse;
-}
+});
 
 /**
  * Build the inner per-instance Effect for an Alchemy `Cloudflare.DurableObject` running a
@@ -271,21 +298,25 @@ export function wasmHandlers<Extra extends Record<string, unknown> = Record<neve
 ) {
   return Effect.gen(function* () {
     const raw = state.raw as unknown as globalThis.DurableObjectState;
-    const rawAi = options.ai ? yield* options.ai.raw : undefined;
+    const services = yield* Effect.context<RuntimeContext>();
+    const runWithServices = Effect.runPromiseWith(services);
     const heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
     const runtime = getPooledWasmRuntime(options.wasm);
 
-    let driving: Promise<void> | null = null;
+    let drivingFiber: Fiber.Fiber<void, never> | null = null;
     let driveAbort: AbortController | null = null;
     let activeRunId: string | null = null;
 
-    const broadcast = (runId: string, event: unknown) => {
+    const broadcast = Effect.fnUntraced(function* (runId: string, event: unknown) {
       const payload = JSON.stringify({ runId, event });
-      for (const ws of raw.getWebSockets()) {
-        try {
-          ws.send(payload);
-        } catch {}
-      }
+      const sockets = yield* state.getWebSockets();
+      yield* Effect.forEach(sockets, (ws) => ws.send(payload).pipe(Effect.ignore), {
+        discard: true,
+      });
+    });
+
+    const broadcastBestEffort = (runId: string, event: unknown) => {
+      void runWithServices(broadcast(runId, event));
     };
 
     const callbacks = (signal?: AbortSignal) => {
@@ -299,7 +330,7 @@ export function wasmHandlers<Extra extends Record<string, unknown> = Record<neve
           const ev = (evRaw ?? {}) as Record<string, unknown>;
           if (ev.kind === "model_started") liveStreamed = false;
           if (liveStreamed && (ev.kind === "text_delta" || ev.kind === "reasoning_delta")) return;
-          broadcast(runId, ev);
+          broadcastBestEffort(runId, ev);
         },
         modelFetch: (req: {
           readonly url: string;
@@ -312,139 +343,166 @@ export function wasmHandlers<Extra extends Record<string, unknown> = Record<neve
             signal,
             onDelta: (kind, text) => {
               liveStreamed = true;
-              broadcast(activeRunId ?? "live", { kind, text, live: true });
+              broadcastBestEffort(activeRunId ?? "live", { kind, text, live: true });
             },
           };
-          if (req.url.startsWith("https://workers-ai.internal/")) {
-            return runWorkersAiFallback(rawAi as any, full);
-          }
-          return streamOpenAiFetch(full, options.apiKey?.());
+          const effect = req.url.startsWith("https://workers-ai.internal/")
+            ? runWorkersAiFallback(options.ai, full)
+            : streamOpenAiFetch(full, options.apiKey).pipe(Effect.provide(FetchHttpClient.layer));
+          return runWithServices(effect, { signal });
         },
         httpGet: options.httpGet
           ? (req: { readonly url: string; readonly maxBytes: number }) =>
-              options.httpGet!({ ...req, signal })
+              runWithServices(options.httpGet!(req), { signal })
           : undefined,
       };
     };
 
-    const callWasmAsync = <T = unknown>(op: string, payload: unknown = {}, signal?: AbortSignal) =>
-      runtime<T>(callbacks(signal), op, payload);
+    const callWasmTry = <T = unknown>(op: string, payload: unknown = {}, signal?: AbortSignal) =>
+      Effect.tryPromise({
+        try: () => runtime<T>(callbacks(signal), op, payload),
+        catch: (cause) => cause,
+      });
 
-    const arm = async (wake: WasmWakeSchedule) => {
-      const heartbeat = wake.active ? Date.now() + heartbeatMs : undefined;
+    const callWasm = <T = unknown>(op: string, payload: unknown = {}, signal?: AbortSignal) =>
+      callWasmTry<T>(op, payload, signal).pipe(Effect.orDie);
+
+    const readWake = callWasm<WasmWakeSchedule>("wake", {});
+
+    const arm = Effect.fnUntraced(function* (wake: WasmWakeSchedule) {
+      const now = yield* Clock.currentTimeMillis;
+      const heartbeat = wake.active ? now + heartbeatMs : undefined;
       const sleep = wake.at === null || wake.at === undefined ? undefined : wake.at;
       const at =
         heartbeat === undefined || sleep === undefined
           ? (heartbeat ?? sleep)
           : Math.min(heartbeat, sleep);
-      if (at === undefined) await raw.storage.deleteAlarm();
-      else await raw.storage.setAlarm(at);
-    };
+      if (at === undefined) {
+        yield* state.storage.deleteAlarm();
+      } else {
+        yield* state.storage.setAlarm(at);
+      }
+    });
 
-    const drainSteers = async (): Promise<boolean> => {
-      const pending = raw.storage.kv.get<PendingSteer[]>(STEER_INBOX_KEY) ?? [];
+    const drainSteers = Effect.fnUntraced(function* () {
+      const pending = state.storage.kv.get<PendingSteer[]>(STEER_INBOX_KEY) ?? [];
       if (pending.length === 0) return false;
-      raw.storage.kv.put(STEER_INBOX_KEY, []);
+      state.storage.kv.put(STEER_INBOX_KEY, []);
       let applied = false;
       for (const item of pending) {
-        try {
-          await callWasmAsync("steer", item);
-          applied = true;
-        } catch {}
+        const exit = yield* Effect.exit(callWasmTry("steer", item));
+        if (Exit.isSuccess(exit)) applied = true;
       }
       return applied;
-    };
+    });
 
-    const driveLoop = async (cfg: unknown) => {
+    const driveLoop = Effect.fnUntraced(function* (cfg: unknown) {
       for (let pass = 0; pass < 8; pass += 1) {
-        await drainSteers();
+        yield* drainSteers();
         const abort = new AbortController();
         driveAbort = abort;
-        let wake: WasmWakeSchedule;
-        try {
-          const res = await callWasmAsync<{ readonly wake: WasmWakeSchedule }>(
+
+        const exit = yield* Effect.exit(
+          callWasmTry<{ readonly wake: WasmWakeSchedule }>(
             "drive_all",
             { cfg, limit: 16 },
             abort.signal,
-          );
-          wake = res.wake;
-        } catch (err) {
-          const drac = (err as { dracula?: { Store?: { "0"?: string } } })?.dracula;
-          if (drac?.Store?.["0"] === "Stale") {
-            wake = await callWasmAsync<WasmWakeSchedule>("wake", {});
-            await arm(wake);
+          ),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (driveAbort === abort) driveAbort = null;
+            }),
+          ),
+        );
+
+        let wake: WasmWakeSchedule;
+        if (Exit.isFailure(exit)) {
+          const failure = Cause.squash(exit.cause);
+          if (isStaleStoreError(failure)) {
+            wake = yield* readWake;
+            yield* arm(wake);
             if (!wake.active) return;
             continue;
           }
-          throw err;
-        } finally {
-          if (driveAbort === abort) driveAbort = null;
+          if (!Cause.hasInterruptsOnly(exit.cause)) {
+            yield* Effect.logError("dracula wasm drive failed", exit.cause);
+          }
+          return;
+        } else {
+          wake = exit.value.wake;
         }
-        if (await drainSteers()) {
-          const nextWake = await callWasmAsync<WasmWakeSchedule>("wake", {});
-          await arm(nextWake);
+
+        if (yield* drainSteers()) {
+          const nextWake = yield* readWake;
+          yield* arm(nextWake);
           if (nextWake.active) continue;
           return;
         }
-        await arm(wake);
+        yield* arm(wake);
         return;
       }
-    };
+    });
 
-    const kickDrive = (cfg?: unknown): Promise<void> => {
-      if (cfg !== undefined) raw.storage.kv.put(LAST_CFG_KEY, cfg);
-      if (driving) return driving;
-      const resolvedCfg = cfg ?? raw.storage.kv.get(LAST_CFG_KEY) ?? options.config();
-      const task = driveLoop(resolvedCfg)
-        .catch((err) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (!msg.includes("Stale")) console.error("dracula wasm drive error:", err);
-        })
-        .finally(() => {
-          if (driving === task) driving = null;
-          driveAbort = null;
-        });
-      driving = task;
-      return task;
-    };
-
-    const steerAsync = async (id: string, key: string, instruction: string) => {
-      if (driving) {
-        const list = raw.storage.kv.get<PendingSteer[]>(STEER_INBOX_KEY) ?? [];
-        if (!list.some((s) => s.id === id && s.key === key)) {
-          raw.storage.kv.put(STEER_INBOX_KEY, [...list, { id, key, instruction }]);
-        }
-        broadcast(id, { kind: "steer_queued", text: instruction });
-        return callWasmAsync<{ readonly state: Record<string, unknown>; readonly wake: WasmWakeSchedule }>(
-          "status",
-          { id },
-        );
-      }
-      const res = await callWasmAsync<{ readonly state: Record<string, unknown>; readonly wake: WasmWakeSchedule }>(
-        "steer",
-        { id, key, instruction },
+    const kickDrive = Effect.fnUntraced(function* (cfg?: unknown) {
+      if (cfg !== undefined) state.storage.kv.put(LAST_CFG_KEY, cfg);
+      if (drivingFiber) return drivingFiber;
+      const resolvedCfg = cfg ?? state.storage.kv.get(LAST_CFG_KEY) ?? options.config();
+      const fiber: Fiber.Fiber<void, never> = yield* Effect.forkDetach(
+        driveLoop(resolvedCfg).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (drivingFiber === fiber) drivingFiber = null;
+              driveAbort = null;
+            }),
+          ),
+        ),
       );
-      broadcast(id, { kind: "steer_queued", text: instruction });
-      await arm(res.wake);
+      drivingFiber = fiber;
+      return fiber;
+    });
+
+    const steerImpl = Effect.fn("DraculaAlchemy.wasm.steer")(function* (
+      id: string,
+      key: string,
+      instruction: string,
+    ) {
+      if (drivingFiber) {
+        const list = state.storage.kv.get<PendingSteer[]>(STEER_INBOX_KEY) ?? [];
+        if (!list.some((s) => s.id === id && s.key === key)) {
+          state.storage.kv.put(STEER_INBOX_KEY, [...list, { id, key, instruction }]);
+        }
+        yield* broadcast(id, { kind: "steer_queued", text: instruction });
+        return yield* callWasm<{
+          readonly state: Record<string, unknown>;
+          readonly wake: WasmWakeSchedule;
+        }>("status", { id });
+      }
+      const res = yield* callWasm<{
+        readonly state: Record<string, unknown>;
+        readonly wake: WasmWakeSchedule;
+      }>("steer", { id, key, instruction });
+      yield* broadcast(id, { kind: "steer_queued", text: instruction });
+      yield* arm(res.wake);
       return res;
-    };
+    });
 
     // Init schema + fallback alarm + initial wake arming inside Alchemy's blockConcurrencyWhile.
-    const fallback = Date.now() + heartbeatMs;
-    const current = yield* Effect.promise(() => raw.storage.getAlarm());
+    const now = yield* Clock.currentTimeMillis;
+    const fallback = now + heartbeatMs;
+    const current = yield* state.storage.getAlarm();
     if (current === null || current > fallback) {
-      yield* Effect.promise(() => raw.storage.setAlarm(fallback));
+      yield* state.storage.setAlarm(fallback);
     }
     initDraculaSchema(raw.storage);
-    yield* Effect.promise(async () => arm(await callWasmAsync<WasmWakeSchedule>("wake", {})));
+    yield* arm(yield* readWake);
 
     const ctx: WasmContext = {
-      callWasm: <T = unknown>(op: string, payload: unknown = {}) =>
-        Effect.promise(() => callWasmAsync<T>(op, payload)),
+      callWasm: <T = unknown>(op: string, payload: unknown = {}) => callWasm<T>(op, payload),
       broadcast,
-      wake: Effect.promise(() => callWasmAsync<WasmWakeSchedule>("wake", {})),
-      stats: () => readDraculaStorageStats(raw.storage),
-      wasmStats: () => runtime.stats(),
+      wake: readWake,
+      stats: Effect.sync(() => readDraculaStorageStats(raw.storage)),
+      wasmStats: Effect.sync(() => runtime.stats()),
     };
 
     const base = {
@@ -457,92 +515,104 @@ export function wasmHandlers<Extra extends Record<string, unknown> = Record<neve
         }
         return HttpServerResponse.text("Dracula Alchemy Wasm DurableObject");
       }),
-      alarm: () =>
-        Effect.promise(async () => {
-          await arm({ ...(await callWasmAsync<WasmWakeSchedule>("wake", {})), active: true });
-          await kickDrive();
-        }),
-      wake: () => ctx.wake,
-      submit: (params: WasmSubmitParams) =>
-        Effect.promise(async () => {
-          const whenBusy = params.whenBusy ?? "reject";
-          const cfg = options.config(params.configOptions);
-          raw.storage.kv.put(LAST_CFG_KEY, cfg);
+      alarm: Effect.fn("DraculaAlchemy.wasm.alarm")(function* () {
+        yield* arm({ ...(yield* readWake), active: true });
+        const fiber = yield* kickDrive();
+        yield* Fiber.await(fiber);
+      }),
+      wake: () => readWake,
+      submit: Effect.fn("DraculaAlchemy.wasm.submit")(function* (params: WasmSubmitParams) {
+        const whenBusy = params.whenBusy ?? "reject";
+        const cfg = options.config(params.configOptions);
+        state.storage.kv.put(LAST_CFG_KEY, cfg);
 
-          if (driving && whenBusy === "steer") {
-            const active = await callWasmAsync<{ readonly id: string | null }>("active_run", {
-              conversation: params.conversation,
-            });
-            if (active.id) {
-              const instruction =
-                typeof params.input === "string" ? params.input : JSON.stringify(params.input);
-              const steered = await steerAsync(active.id, params.key, instruction);
-              return { id: active.id, wake: steered.wake, steered: true };
-            }
-          }
-
-          await arm({ ...(await callWasmAsync<WasmWakeSchedule>("wake", {})), active: true });
-          const res = await callWasmAsync<{
-            readonly id: string;
-            readonly wake: WasmWakeSchedule;
-            readonly steered?: boolean;
-          }>("submit", {
-            cfg,
+        if (drivingFiber && whenBusy === "steer") {
+          const active = yield* callWasm<{ readonly id: string | null }>("active_run", {
             conversation: params.conversation,
-            key: params.key,
-            input: params.input,
-            expires_at_ms: params.expiresAtMs ?? null,
-            when_busy: whenBusy,
           });
-          activeRunId = res.id;
-          await arm(res.wake);
-          if (res.steered) {
-            const instruction =
-              typeof params.input === "string" ? params.input : JSON.stringify(params.input);
-            broadcast(res.id, { kind: "steer_queued", text: instruction });
+          if (active.id) {
+            const instruction = Predicate.isString(params.input)
+              ? params.input
+              : JSON.stringify(params.input);
+            const steered = yield* steerImpl(active.id, params.key, instruction);
+            return { id: active.id, wake: steered.wake, steered: true };
           }
-          if (params.drive !== false && res.wake.active) void kickDrive(cfg);
-          return { id: res.id, wake: res.wake, steered: Boolean(res.steered) };
-        }),
-      steer: (id: string, key: string, instruction: string) =>
-        Effect.promise(() => steerAsync(id, key, instruction)),
-      resolve: (id: string, callId: string, resolution: Record<string, unknown>) =>
-        Effect.promise(async () => {
-          await arm({ ...(await callWasmAsync<WasmWakeSchedule>("wake", {})), active: true });
-          const res = await callWasmAsync<{
-            readonly state: Record<string, unknown>;
-            readonly wake: WasmWakeSchedule;
-          }>("resolve", { id, call_id: callId, resolution });
-          await arm(res.wake);
-          if (res.wake.active) void kickDrive();
-          return res;
-        }),
-      cancel: (id: string) =>
-        Effect.promise(async () => {
-          const res = await callWasmAsync<{
-            readonly state: Record<string, unknown>;
-            readonly wake: WasmWakeSchedule;
-          }>("cancel", { id });
-          driveAbort?.abort("cancelled");
-          const list = raw.storage.kv.get<PendingSteer[]>(STEER_INBOX_KEY) ?? [];
-          if (list.length > 0) raw.storage.kv.put(STEER_INBOX_KEY, list.filter((s) => s.id !== id));
-          broadcast(id, { kind: "cancelled" });
-          await arm(res.wake);
-          return res;
-        }),
-      status: (id: string) =>
-        Effect.promise(() =>
-          callWasmAsync<{ readonly state: Record<string, unknown>; readonly wake: WasmWakeSchedule }>(
-            "status",
-            { id },
-          ),
-        ),
-      waitIdle: () =>
-        Effect.promise(async () => {
-          if (driving) await driving;
-        }),
-      stats: () => Effect.sync(() => ctx.stats()),
-      wasmStats: () => Effect.sync(() => ctx.wasmStats()),
+        }
+
+        yield* arm({ ...(yield* readWake), active: true });
+        const res = yield* callWasm<{
+          readonly id: string;
+          readonly wake: WasmWakeSchedule;
+          readonly steered?: boolean;
+        }>("submit", {
+          cfg,
+          conversation: params.conversation,
+          key: params.key,
+          input: params.input,
+          expires_at_ms: params.expiresAtMs ?? null,
+          when_busy: whenBusy,
+        });
+        activeRunId = res.id;
+        yield* arm(res.wake);
+        if (res.steered) {
+          const instruction = Predicate.isString(params.input)
+            ? params.input
+            : JSON.stringify(params.input);
+          yield* broadcast(res.id, { kind: "steer_queued", text: instruction });
+        }
+        if (params.drive !== false && res.wake.active) {
+          yield* kickDrive(cfg);
+        }
+        return { id: res.id, wake: res.wake, steered: Boolean(res.steered) };
+      }),
+      steer: steerImpl,
+      resolve: Effect.fn("DraculaAlchemy.wasm.resolve")(function* (
+        id: string,
+        callId: string,
+        resolution: Record<string, unknown>,
+      ) {
+        yield* arm({ ...(yield* readWake), active: true });
+        const res = yield* callWasm<{
+          readonly state: Record<string, unknown>;
+          readonly wake: WasmWakeSchedule;
+        }>("resolve", { id, call_id: callId, resolution });
+        yield* arm(res.wake);
+        if (res.wake.active) yield* kickDrive();
+        return res;
+      }),
+      cancel: Effect.fn("DraculaAlchemy.wasm.cancel")(function* (id: string) {
+        const res = yield* callWasm<{
+          readonly state: Record<string, unknown>;
+          readonly wake: WasmWakeSchedule;
+        }>("cancel", { id });
+        driveAbort?.abort("cancelled");
+        if (drivingFiber) {
+          yield* Fiber.interrupt(drivingFiber);
+        }
+        const list = state.storage.kv.get<PendingSteer[]>(STEER_INBOX_KEY) ?? [];
+        if (list.length > 0) {
+          state.storage.kv.put(
+            STEER_INBOX_KEY,
+            list.filter((s) => s.id !== id),
+          );
+        }
+        yield* broadcast(id, { kind: "cancelled" });
+        yield* arm(res.wake);
+        return res;
+      }),
+      status: Effect.fn("DraculaAlchemy.wasm.status")(function* (id: string) {
+        return yield* callWasm<{
+          readonly state: Record<string, unknown>;
+          readonly wake: WasmWakeSchedule;
+        }>("status", { id });
+      }),
+      waitIdle: Effect.fn("DraculaAlchemy.wasm.waitIdle")(function* () {
+        if (drivingFiber) {
+          yield* Fiber.await(drivingFiber);
+        }
+      }),
+      stats: () => ctx.stats,
+      wasmStats: () => ctx.wasmStats,
     };
 
     const custom = extra ? extra(ctx) : ({} as Extra);

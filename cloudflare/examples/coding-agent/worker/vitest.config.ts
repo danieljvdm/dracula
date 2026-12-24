@@ -6,6 +6,7 @@ const stub = fileURLToPath(new URL("./test/empty-stub.ts", import.meta.url));
 
 export default defineConfig({
   resolve: {
+    dedupe: ["effect"],
     alias: [
       { find: /^@effect\/platform-node(\/.*)?$/, replacement: stub },
       { find: /^@effect\/platform-bun(\/.*)?$/, replacement: stub },

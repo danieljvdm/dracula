@@ -1,6 +1,7 @@
 // Lightweight thread directory Durable Object for the coding agent workbench (Alchemy v2 + Effect).
 import { DurableObject } from "@alchemy.run/cloudflare/Workers/DurableObject";
 import { DurableObjectState } from "@alchemy.run/cloudflare/Workers/DurableObjectState";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
 export interface ThreadSummary {
@@ -40,6 +41,7 @@ export class RouterDO extends DurableObject<RouterDO>()(
             status: string;
           }>("SELECT title, repo, status FROM threads WHERE id = ?", entry.id);
           const existing = (yield* cur.toArray())[0];
+          const now = yield* Clock.currentTimeMillis;
           yield* state.storage.sql.exec(
             `INSERT INTO threads (id, title, repo, status, updated_at)
              VALUES (?, ?, ?, ?, ?)
@@ -52,7 +54,7 @@ export class RouterDO extends DurableObject<RouterDO>()(
             entry.title ?? existing?.title ?? entry.id,
             entry.repo ?? existing?.repo ?? "",
             entry.status ?? existing?.status ?? "idle",
-            Date.now(),
+            now,
           );
         }),
 

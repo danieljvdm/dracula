@@ -12,10 +12,6 @@
     "./alchemy": {
       "types": "./src/alchemy.ts",
       "default": "./src/alchemy.ts"
-    },
-    "./wasm-do": {
-      "types": "./src/wasm-do.ts",
-      "default": "./src/wasm-do.ts"
     }
   },
   "dependencies": {
