@@ -804,3 +804,185 @@ test "a missed deadline fails a model call and leaves a write uncertain" {
         }
     }
 }
+
+/// Counts what the outside world saw.
+priv shareable service Tally {
+    fn add(key: str)
+    fn count(key: str) -> u64
+}
+
+priv layer Tally.Memory: Tally {
+    let seen: Mutex<Vec<str>> = Mutex.new([])
+    fn add(key: str) { seen.with { mut all => all.push(key.clone()) } }
+    fn count(key: str) -> u64 { seen.with { mut all => occurrences_of(all, key) } }
+}
+
+priv fn occurrences_of(all: Vec<str>, key: str) -> u64 {
+    let n: u64 = 0
+    for k in all { if k == key { n += 1 } }
+    n
+}
+
+/// "echo" answers after 20 ms and "never" does not. Every other tool can only block.
+priv layer Tools.Remote: Tools needs { Waits, Tally, std.sys.Clock } {
+    fn can_defer(spec: ToolSpec) -> bool { spec.name != "block" }
+    fn validate(_call: ToolCall, _spec: ToolSpec) {}
+    fn execute(ctx: ToolContext) -> ToolOutput {
+        Tally.add("execute")
+        let .Some(t) = ctx.ticket else {
+            std.sys.Clock.sleep(std.time.millis(20))
+            return .Complete(.Str(ctx.idempotency_key.to_owned()))
+        }
+        // The second signal is a mistake the host has to survive.
+        if ctx.call.name == "echo" { for _ in 0..2 { Waits.ready_at(t, std.sys.Clock.now() + 20_000_000) } }
+        .Later
+    }
+    fn finish(ctx: ToolContext) -> ToolOutput {
+        Tally.add("finish")
+        .Complete(.Str(ctx.idempotency_key.to_owned()))
+    }
+    fn cleanup(_ctx: ToolContext) { Tally.add("cleanup") }
+}
+
+priv struct Held { ticket: Ticket, events: Vec<ModelEvent> }
+
+priv fn take_held(mut all: Vec<Held>, t: Ticket) -> Vec<ModelEvent> {
+    for i in 0..all.len() {
+        if all[i].ticket == t { return std.mem.take(mut all[i].events) }
+    }
+    []
+}
+
+/// Delivers the wrapped model's answers after `ms`, or never when it is zero.
+priv layer Model.Remote(ms: u64): Model needs { Model, Waits, Tally, std.sys.Clock } {
+    let held: Mutex<Vec<Held>> = Mutex.new([])
+    fn can_defer() -> bool { true }
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        let events = Model.stream(q)?
+        let .Some(ticket) = q.ticket else { return events }
+        held.with { mut all => all.push(.{ ticket, events: move events }) }
+        if ms > 0 { Waits.ready_at(ticket, std.sys.Clock.now() + ms * 1_000_000) }
+        [.Later]
+    }
+    fn finish(t: Ticket, _schema: std.json.Value) -> Vec<ModelEvent> {
+        Tally.add("model")
+        held.with { mut all => take_held(mut all, t) }
+    }
+    fn cleanup(id: str) fails { ModelError } { Model.cleanup(id)? }
+}
+
+test "many waiting conversations share one thread and keep their own answers" {
+    let a = Agent { id: "a", tools: [spec("echo")] }
+    let turns: Vec<ModelResponse> = [batch([call("1", "echo"), call("2", "echo")]), batch([call("3", "echo")]), answer("done")]
+    provide { std.sys.Host, std.tasks.PoolTasks, Waits.Queue, Tally.Memory, Memory.None, Authorizer.AllowAll, Defaults,
+              Model.Scripted(move turns), Model.Remote(5), Tools.Remote } {
+        let all: Vec<Conversation> = []
+        for i in 0..40 {
+            let c = Conversation.new("c$i")
+            a.accept(mut c, .Null)?
+            all.push(move c)
+        }
+        let start = std.sys.Clock.now()
+        for e in a.resume_all(mut all)? { assert e.is_none() }
+        // One after another these waits take more than two seconds.
+        assert elapsed_ns(start) < 1_000_000_000
+        assert Tally.count("execute") == 120 && Tally.count("finish") == 120 && Tally.count("cleanup") == 120
+        assert Tally.count("model") == 120
+        for c in all {
+            let .Some(s) = c.last_run else { fail Error.NotFound }
+            assert s.output()? == std.json.Value.Str("done")
+            assert c.history.len() == 4 && s.usage.tool_calls == 3
+            let .Exchange { results, .. } = c.history[1] else { fail Error.NotFound }
+            assert results[0].value == std.json.Value.Str("${s.id}:1:1") && results[1].value == std.json.Value.Str("${s.id}:1:2")
+        }
+    }
+}
+
+test "a deferred call past its deadline is released and follows its retry policy" {
+    let a = Agent { id: "a", tools: [spec("never"), ToolSpec { retry: .ReadOnly, ..spec("read") }], limits: .{ operation_timeout_ms: 30 } }
+    provide { std.sys.Host, std.tasks.PoolTasks, Store.Memory, StoreReader.FromStore, Waits.Queue, Tally.Memory, Memory.None,
+              Authorizer.AllowAll, Defaults, Tools.Remote } {
+        provide { Model.Scripted([batch([call("1", "never")])]) } {
+            let runs = a.drive_all([a.submit("write", "k", .Null, .None)?])?
+            let .Ok(s) = runs[0] else { fail Error.NotFound }
+            assert s.operations[0].status is .Unknown(_) && s.has_uncertainty()
+            assert Tally.count("finish") == 1 && Tally.count("cleanup") == 1
+        }
+        provide { Model.Scripted([batch([call("1", "read")]), answer("done")]) } {
+            let runs = a.drive_all([a.submit("read", "k", .Null, .None)?])?
+            let .Ok(s) = runs[0] else { fail Error.NotFound }
+            assert s.output()? == std.json.Value.Str("done")
+            assert s.history[1] is .Exchange { results, .. } && results[0].is_error
+        }
+        provide { Model.Scripted([answer("late")]), Model.Remote(0) } {
+            let runs = a.drive_all([a.submit("model", "k", .Null, .None)?])?
+            let .Ok(s) = runs[0] else { fail Error.NotFound }
+            assert s.phase is .Settled(.Failed(why)) && why.contains("model timeout")
+            assert Tally.count("model") == 1
+        }
+    }
+}
+
+test "a crash while a deferred call is out never repeats a mutation" {
+    let a = Agent { id: "a", tools: [spec("echo"), ToolSpec { retry: .ReadOnly, ..spec("read") }] }
+    provide { std.sys.Host, std.tasks.PoolTasks, Store.Memory, StoreReader.FromStore, Waits.Queue, Tally.Memory, Memory.None,
+              Authorizer.AllowAll, Defaults, Tools.Remote, Model.Scripted([batch([call("1", "echo")]), answer("done")]), Model.Remote(5) } {
+        let id = a.submit("c", "k", .Null, .None)?
+        provide { Store.LoseOutcome } {
+            let lost = a.drive_all([id.clone()])?
+            assert lost[0] is .Err(.Unavailable(_))
+        }
+        // The intent was saved before the call went out, so recovery knows about it.
+        assert status(id)?.operations[0].status is .Dispatched
+        let runs = a.drive_all([id.clone()])?
+        let .Ok(s) = runs[0] else { fail Error.NotFound }
+        assert s.operations[0].status is .Unknown(_) && Tally.count("execute") == 1
+        resolve(id, "1", .Reconcile(.{ call_id: "1", value: .Str("found") }))?
+        assert a.drive(id)?.output()? == std.json.Value.Str("done")
+        assert Tally.count("execute") == 1
+    }
+}
+
+test "a layer that can only block still runs beside the others" {
+    let a = Agent { id: "a", tools: [spec("echo"), spec("block")] }
+    let turns: Vec<ModelResponse> = [batch([call("1", "block")]), batch([call("2", "echo"), call("3", "block")]), answer("done")]
+    provide { std.sys.Host, std.tasks.PoolTasks, Waits.Queue, Tally.Memory, Memory.None, Authorizer.AllowAll, Defaults,
+              Model.Scripted(move turns), Tools.Remote } {
+        let all: Vec<Conversation> = []
+        for i in 0..8 {
+            let c = Conversation.new("c$i")
+            a.accept(mut c, .Null)?
+            all.push(move c)
+        }
+        for e in a.resume_all(mut all)? { assert e.is_none() }
+        for c in all {
+            let .Some(s) = c.last_run else { fail Error.NotFound }
+            assert s.output()? == std.json.Value.Str("done") && s.usage.tool_calls == 3
+        }
+    }
+}
+
+test "a child agent defers for its parent and checkpoints as it does alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Store.Memory, StoreReader.FromStore, Waits.Queue, Tally.Memory, Memory.None,
+              Authorizer.AllowAll, Defaults, Tools.Demo, Model.Team, Model.Remote(5) } {
+        let worker = Agent { id: "worker", tools: [spec("ask")], limits: .{
+            max_model_calls: 4, max_tool_calls: 4, max_tokens: 5000, active_budget_ms: 90000
+        } }
+        let a = Agent { id: "planner" }
+        a.delegate("delegate", "ask a worker", worker, false)?
+        let together = a.submit("together", "k", .Null, .None)?
+        let alone = a.submit("alone", "k", .Null, .None)?
+        for step in 0..2 {
+            let runs = a.drive_all([together.clone()])?
+            let .Ok(s) = runs[0] else { fail Error.NotFound }
+            let t = a.drive(alone)?
+            assert s.revision == t.revision && s.usage.model_calls == t.usage.model_calls
+            assert s.children[0].state.revision == t.children[0].state.revision
+            if step == 0 {
+                resolve_child(together, s.children[0].state.id, "question", .Input(.Str("approved")))?
+                resolve_child(alone, t.children[0].state.id, "question", .Input(.Str("approved")))?
+            }
+        }
+        assert status(together)?.output()? == std.json.Value.Str("plan")
+    }
+}

@@ -8,6 +8,13 @@ priv shareable extern service Http {
     fn copy(buf: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "ab_copy_response"
     fn request(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64,
         reuse: i32, buf: std.ffi.MutPtr<u8>) -> i64 = "ab_request"
+    fn lane_open(lane: u64) -> i32 = "ab_lane_open"
+    fn lane_close(lane: u64) = "ab_lane_close"
+    fn lane_ring(lane: u64) = "ab_lane_ring"
+    fn lane_take(lane: u64, mut out: [u64]) -> u64 = "ab_lane_take"
+    fn start(url: std.ffi.CStr, key: std.ffi.CStr, body: [u8], timeout_ms: u64, reuse: i32, cap: u64,
+        lane: u64, slot: u64, serial: u64) -> i32 = "ab_start"
+    fn finish(lane: u64, slot: u64, serial: u64, mut out: [i64]) -> Option<std.ffi.MutPtr<u8>> = "ab_finish"
 }
 
 /// libcurl. HTTPS only, except to a loopback address, and never follows a redirect.
@@ -21,12 +28,96 @@ pub layer Curl: agent.HttpClient needs { Http } {
             let key = std.ffi.CStr.from_str(q.bearer ?? "") catch { std.Malformed { .. } => fail .Invalid("invalid key") }
             Http.request(url, key, q.body, q.timeout_ms, if q.repeatable { 1 } else { 0 }, buf)
         }
-        if n <= -100 { fail .Status((-n).to_u64()) }
-        if n < 0 || n.to_u64() > q.max_bytes { fail .Incomplete }
-        let bytes: Vec<u8> = Vec.filled(n.to_u64(), 0)
-        if Http.copy(buf, mut bytes) != 0 { fail .Incomplete }
-        bytes
+        copy_reply(n, buf)?
     }
+}
+
+priv fn copy_reply(n: i64, buf: std.ffi.MutPtr<u8>) -> Vec<u8> needs { Http } fails { agent.HttpError } {
+    if n <= -100 { fail .Status((-n).to_u64()) }
+    if n < 0 { fail .Incomplete }
+    let bytes: Vec<u8> = Vec.filled(n.to_u64(), 0)
+    if Http.copy(buf, mut bytes) != 0 { fail .Incomplete }
+    bytes
+}
+
+/// Lets many runs wait for HTTP replies without a thread each. Provide it with `agent.Waits.Queue`
+/// and `Curl`, then drive with `resume_all` or `drive_all`. A plain `drive` still uses `Curl`.
+pub bundle CurlTogether = { CurlStarts, CurlWaits }
+
+/// One background thread runs every started transfer.
+pub layer CurlStarts: agent.HttpClient needs { agent.HttpClient, Http } {
+    fn send(q: agent.HttpRequest) -> Vec<u8> fails { agent.HttpError } { agent.HttpClient.send(q)? }
+    fn can_start() -> bool { true }
+    fn start(q: agent.HttpRequest, t: agent.Ticket) fails { agent.HttpError } {
+        let begun = provide { std.mem.Arena } {
+            let url = std.ffi.CStr.from_str(q.url) catch { std.Malformed { .. } => fail .Invalid("invalid URL") }
+            let key = std.ffi.CStr.from_str(q.bearer ?? "") catch { std.Malformed { .. } => fail .Invalid("invalid key") }
+            Http.start(url, key, q.body, q.timeout_ms, if q.repeatable { 1 } else { 0 }, q.max_bytes, t.lane, t.slot, t.serial)
+        }
+        if begun != 0 { fail .Incomplete }
+    }
+    fn finish(t: agent.Ticket) -> Vec<u8> fails { agent.HttpError } {
+        let n: [i64; 1] = [-1]
+        let .Some(buf) = Http.finish(t.lane, t.slot, t.serial, mut n) else { fail .Incomplete }
+        defer Http.close(buf)
+        copy_reply(n[0], buf)?
+    }
+}
+
+/// Adds finished transfers to the tickets of the layer it wraps. A host thread rests in Blood's
+/// own poll, which lends its worker. A wait inside libcurl would hold it.
+pub layer CurlWaits: agent.Waits needs { agent.Waits, Http, std.sys.Poll, std.sys.Clock } {
+    let pipes: Mutex<Vec<(u64, i32)>> = Mutex.new([])
+    fn open() -> u64 fails { agent.Error } {
+        let lane = agent.Waits.open()?
+        let fd = Http.lane_open(lane)
+        if fd < 0 { agent.Waits.close(lane); fail .Config("could not start HTTP transfers") }
+        pipes.with { mut all => all.push((lane, fd)) }
+        lane
+    }
+    fn close(lane: u64) {
+        pipes.with { mut all => all.retain { p => p.0 != lane } }
+        Http.lane_close(lane)
+        agent.Waits.close(lane)
+    }
+    fn ready(t: agent.Ticket) { agent.Waits.ready(t); Http.lane_ring(t.lane) }
+    fn ready_at(t: agent.Ticket, at_ns: u64) { agent.Waits.ready_at(t, at_ns); Http.lane_ring(t.lane) }
+    fn take(lane: u64) -> (Vec<agent.Ticket>, u64) {
+        // Look here first: a ring after this look makes the next rest return at once.
+        let over: Vec<agent.Ticket> = []
+        let words: [u64; 128] = [0; 128]
+        loop {
+            let n = Http.lane_take(lane, mut words)
+            for i in 0..n / 2 { over.push(.{ lane, slot: words[2 * i], serial: words[2 * i + 1] }) }
+            if n < words.len() { break }
+        }
+        let (found, wake) = agent.Waits.take(lane)
+        for t in found { over.push(t) }
+        (over, wake)
+    }
+    fn rest(lane: u64, until_ns: u64) {
+        let fd = pipes.with { mut all => pipe_of(all, lane) }
+        let left = std.u64.saturating_sub(until_ns, std.sys.Clock.now())
+        if (try wait_readable(fd, left)).is_err() { agent.Waits.rest(lane, std.sys.Clock.now() + std.num.min(left, 1_000_000)) }
+    }
+}
+
+priv fn pipe_of(all: Vec<(u64, i32)>, lane: u64) -> i32 {
+    for p in all { if p.0 == lane { return p.1 } }
+    -1
+}
+
+priv fn wait_readable(fd: i32, timeout_ns: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let outcome = try wait_on(mut poller, fd, timeout_ns)
+    std.sys.Poll.close(mut poller)?
+    if outcome is .Err(e) { fail e.clone() }
+}
+
+priv fn wait_on(mut p: std.sys.Poller, fd: i32, timeout_ns: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut p, fd, .{ raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut p, mut events, .Some(timeout_ns))?
 }
 
 test "a rejected request does not allocate the response limit" {

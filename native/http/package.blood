@@ -2,7 +2,8 @@ Package {
     name: "agent_http"
     deps: [Dep { name: "agent" }]
     ffi: Ffi {
-        symbols: ["ab_request", "ab_response", "ab_release_response", "ab_copy_response"]
+        symbols: ["ab_request", "ab_response", "ab_release_response", "ab_copy_response",
+                  "ab_lane_open", "ab_lane_close", "ab_lane_ring", "ab_lane_take", "ab_start", "ab_finish"]
         common: Link { c_sources: ["bindings.c"], libs: ["curl"] }
     }
 }

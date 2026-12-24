@@ -255,27 +255,48 @@ pub layer Client(move route: Route, move key: Option<str>): agent.Model needs { 
         }
         // Bound SSE framing overhead as well as the decoded engine payload.
         let cap = std.num.min(std.u64.saturating_mul(q.binding.limits.max_response_bytes, 8), 64 * 1024 * 1024)
-        let reply = try agent.HttpClient.send(.{ url, bearer, body: body.view_of(), timeout_ms: q.timeout_ms, max_bytes: cap, repeatable: true })
+        let request = agent.HttpRequest { url, bearer, body: body.view_of(), timeout_ms: q.timeout_ms, max_bytes: cap, repeatable: true }
+        let begun = q.ticket is .Some(_) && agent.HttpClient.can_start()
+        let reply = if begun && q.ticket is .Some(ticket) { try begin_request(request, ticket) }
+            else { try agent.HttpClient.send(request) }
         if body.cap() <= 2 * 1024 * 1024 {
             body.clear()
             scratch.with { mut available =>
                 if available.cap() < body.cap() { available = move body }
             }
         }
-        let bytes = match move reply {
-            .Ok(bytes) => bytes
-            .Err(e) => match e {
-                .Invalid(reason) => fail .Config(reason.clone())
-                .Status(code) => fail .Unavailable("provider answered with status $code")
-                .Incomplete => fail .Unavailable("no complete response")
-            }
-        }
-        let wire = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move bytes)) catch {
-            std.Malformed { .. } => fail .Unavailable("invalid stream encoding")
-        }
-        stream(route.api, q.binding.output_schema, wire)
+        let bytes = received(move reply)?
+        if begun { return [.Later] }
+        decoded(route.api, q.binding.output_schema, move bytes)?
+    }
+    fn can_defer() -> bool { agent.HttpClient.can_start() }
+    fn finish(ticket: agent.Ticket, output_schema: std.json.Value) -> Vec<agent.ModelEvent> fails { agent.ModelError } {
+        decoded(route.api, output_schema, received(try agent.HttpClient.finish(ticket))?)?
     }
     fn cleanup(_id: str) {}
+}
+
+priv fn begin_request(request: agent.HttpRequest, ticket: agent.Ticket) -> Vec<u8> needs { agent.HttpClient } fails { agent.HttpError } {
+    agent.HttpClient.start(request, ticket)?
+    []
+}
+
+priv fn received(move reply: Result<Vec<u8>, agent.HttpError>) -> Vec<u8> fails { agent.ModelError } {
+    match move reply {
+        .Ok(bytes) => bytes
+        .Err(e) => match e {
+            .Invalid(reason) => fail .Config(reason.clone())
+            .Status(code) => fail .Unavailable("provider answered with status $code")
+            .Incomplete => fail .Unavailable("no complete response")
+        }
+    }
+}
+
+priv fn decoded(api: Api, output_schema: std.json.Value, move bytes: Vec<u8>) -> Vec<agent.ModelEvent> fails { agent.ModelError } {
+    let wire = std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move bytes)) catch {
+        std.Malformed { .. } => fail .Unavailable("invalid stream encoding")
+    }
+    stream(api, output_schema, wire)
 }
 
 test "dialects preserve tool groups and steering" {

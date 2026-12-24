@@ -74,6 +74,10 @@ pub fn Agent.wrap_instructions(mut a: Agent, prefix: str, suffix: str) {
 /// Middleware layer wrapping any `Model`: runs `Hooks.before_request` and `Hooks.after_model_failure`.
 pub layer Model.WithHooks: Model needs { Model, Hooks } {
     fn is_local() -> bool { Model.is_local() }
+    fn can_defer() -> bool { Model.can_defer() }
+    fn finish(ticket: Ticket, output_schema: std.json.Value) -> Vec<ModelEvent> fails { ModelError } {
+        Model.finish(ticket, output_schema)?
+    }
     fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
         let action = Hooks.before_request(request)
         let res = match move action {
@@ -95,6 +99,7 @@ pub layer Model.WithHooks: Model needs { Model, Hooks } {
                     timeout_ms: request.timeout_ms
                     allow_tool_calls: request.allow_tool_calls
                     trace: request.trace.clone()
+                    ticket: request.ticket
                 }
                 try Model.stream(rewritten)
             }
@@ -124,6 +129,10 @@ pub layer Model.WithHooks: Model needs { Model, Hooks } {
 /// Middleware layer wrapping any `Tools`: enforces `Hooks.before_tool` and transforms output via `Hooks.after_tool`.
 pub layer Tools.WithHooks: Tools needs { Tools, Hooks } {
     fn is_local() -> bool { Tools.is_local() }
+    fn can_defer(spec: ToolSpec) -> bool { Tools.can_defer(spec) }
+    fn finish(ctx: ToolContext) -> ToolOutput fails { ToolError, std.json.Bad } {
+        Tools.finish(ctx)?
+    }
     fn validate(call: ToolCall, spec: ToolSpec) fails { ToolError, std.json.Bad } {
         Tools.validate(call, spec)?
     }

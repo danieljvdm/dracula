@@ -1,0 +1,395 @@
+namespace agent
+
+/// Calls that a run is waiting for. A checkpoint already records them.
+priv linear enum Parked {
+    Model { call: ModelCall, ticket: Ticket }
+    Tools { call: ToolsCall, answers: Vec<Answer> }
+}
+
+/// One tool call of a batch. `status` stays empty until its output is collected.
+priv struct Answer { ticket: Ticket, status: Option<OperationStatus> }
+
+/// A call whose layer can only block. A thread of its own borrows the run and brings it back.
+priv linear enum Job {
+    Model { s: RunState, call: ModelCall, prompt: Prompt }
+    Tools { s: RunState, call: ToolsCall }
+}
+
+priv linear enum Returned {
+    Model { s: RunState, call: ModelCall, answer: ModelAnswer }
+    Tools { s: RunState, call: ToolsCall, statuses: Vec<OperationStatus> }
+}
+
+priv struct Parent { s: RunState, turn: ChildTurn, sizes: Vec<u64> }
+
+/// What the host remembers about one run between its steps. The run itself stays in its
+/// conversation, so this must stay small. A child agent takes the parent's place for its own steps.
+priv linear struct Flight {
+    parent: Option<Box<Parent>> = .None
+    sizes: Vec<u64> = []
+    parked: Option<Parked> = .None
+    serial: u64 = 0
+    error: Option<StoreError> = .None
+}
+
+priv linear enum Next {
+    /// Settled, waiting for an outside answer, or stopped by a store error.
+    Rest
+    /// Parked until a ticket is ready or this time passes.
+    Until(u64)
+    Block(Job)
+}
+
+priv fn fly_together(mut runs: Vec<Conversation>, lane: u64) -> Vec<Option<StoreError>>
+    needs { Runtime, Journal, Waits, std.tasks.Tasks } {
+    let landed = drive_lane(mut runs, lane)
+    let errors: Vec<Option<StoreError>> = Vec.with_capacity(runs.len())
+    for flight in move landed {
+        let error = flight_error(move flight)
+        if error.is_none() { publish(mut runs[errors.len()]) }
+        errors.push(move error)
+    }
+    errors
+}
+
+/// A run on its way to a thread, and on its way back. Forks cannot be handed values directly.
+priv linear struct Blocked { ticket: Ticket, job: Job }
+priv linear struct Landed { slot: u64, back: Returned }
+
+/// Run one waiting job. Each job gets one fork, whichever takes it.
+priv fn run_blocked(outbox: Mutex<Vec<Blocked>>, inbox: Mutex<Vec<Landed>>)
+    needs { Model, Tools, Deadline, Batch, Waits } {
+    let taken = outbox.with { mut all => (try all.swap_remove(0)).ok() }
+    if move taken is .Some(blocked) {
+        let Blocked { ticket, job } = move blocked
+        let back = run_job(move job)
+        inbox.with { mut all => all.push_linear(.{ slot: ticket.slot, back: move back }) }
+        Waits.ready(ticket)
+    }
+}
+
+priv fn take_landed(mut inbox: Vec<Landed>, slot: u64) -> Option<Landed> {
+    for i in 0..inbox.len_linear() {
+        if inbox[i].slot == slot { return (try inbox.swap_remove(i)).ok() }
+    }
+    .None
+}
+
+priv fn drive_lane(mut runs: Vec<Conversation>, lane: u64) -> Vec<Flight> needs { Runtime, Journal, Waits, std.tasks.Tasks } {
+    let flights: Vec<Flight> = Vec.with_capacity(runs.len())
+    for _ in 0..runs.len() { flights.push_linear(.{}) }
+    let outbox: Mutex<Vec<Blocked>> = Mutex.new(Vec.new_linear<Blocked>())
+    let inbox: Mutex<Vec<Landed>> = Mutex.new(Vec.new_linear<Landed>())
+    scope {
+        let threads = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let due: std.BinaryHeap<Due> = std.BinaryHeap.new()
+        let active: Vec<u64> = Vec.with_capacity(runs.len())
+        for slot in 0..runs.len() {
+            if flights[slot].claim(mut runs[slot].last_run) { active.push(slot) }
+        }
+        let waiting: u64 = 0
+        loop {
+            for slot in active {
+                let next = flights[slot].fly(mut runs[slot].last_run, lane, slot)
+                match move next {
+                    .Rest => {}
+                    .Until(at) => { waiting += 1; due.push(due_at(at, slot, flights[slot].serial)) }
+                    .Block(job) => {
+                        waiting += 1
+                        let ticket = flights[slot].ticket(lane, slot)
+                        outbox.with { mut all => all.push_linear(.{ ticket, job: move job }) }
+                        threads.push_linear(fork { run_blocked(outbox, inbox) })
+                    }
+                }
+            }
+            active.clear()
+            if waiting == 0 { break }
+            let until = if due.peek_cloned() is .Some(d) { due_time(d) } else { std.u64.MAX }
+            for t in next_ready(lane, until) {
+                let landed = inbox.with { mut all => take_landed(mut all, t.slot) }
+                if move landed is .Some(l) {
+                    let Landed { slot, back } = move l
+                    flights[slot].take_back(mut runs[slot].last_run, move back)
+                } else if !flights[t.slot].collect(mut runs[t.slot].last_run, t, false) { continue }
+                waiting -= 1
+                active.push(t.slot)
+            }
+            let now = std.sys.Clock.now()
+            while due.peek_cloned() is .Some(d) && due_time(d) <= now {
+                let _ = due.pop()
+                if flights[d.slot].serial != d.serial || flights[d.slot].parked.is_none() { continue }
+                let _ = flights[d.slot].collect(mut runs[d.slot].last_run, .{ lane, slot: d.slot, serial: d.serial }, true)
+                waiting -= 1
+                active.push(d.slot)
+            }
+            // Answered calls leave their deadlines behind. Drop those before they pile up.
+            if due.len() > 2 * waiting + 64 {
+                let kept: Vec<Due> = []
+                for d in (move due).into_vec() {
+                    if flights[d.slot].serial == d.serial && flights[d.slot].parked.is_some() { kept.push(d) }
+                }
+                due = std.BinaryHeap.from_vec(move kept)
+            }
+        }
+        for t in move threads { std.tasks.Task.join_ok(move t) }
+    }
+    // Every job came back before the loop ended, so both queues are empty.
+    let unsent = Mutex.into_inner(move outbox)
+    for b in move unsent {
+        let Blocked { ticket, job } = move b
+        flights[ticket.slot].take_back(mut runs[ticket.slot].last_run, run_job(move job))
+    }
+    let untaken = Mutex.into_inner(move inbox)
+    for l in move untaken {
+        let Landed { slot, back } = move l
+        flights[slot].take_back(mut runs[slot].last_run, move back)
+    }
+    flights
+}
+
+priv fn run_job(move job: Job) -> Returned needs { Model, Tools, Deadline, Batch } {
+    match move job {
+        .Model { s, call, prompt } => {
+            let answer = ask_model(mut s, call, move prompt)
+            .Model { s: move s, call: move call, answer: move answer }
+        }
+        .Tools { s, call } => {
+            let statuses = dispatch_jobs(s, call)
+            .Tools { s: move s, call: move call, statuses: move statuses }
+        }
+    }
+}
+
+priv fn call_due(started: u64, timeout_ms: u64) -> u64 {
+    std.u64.saturating_add(started, std.u64.saturating_mul(timeout_ms, 1_000_000))
+}
+
+priv fn Flight.ticket(mut f: Flight, lane: u64, slot: u64) -> Ticket {
+    f.serial += 1
+    .{ lane, slot, serial: f.serial }
+}
+
+priv fn Flight.park(mut f: Flight, move p: Parked) {
+    let before = std.mem.replace(mut f.parked, .Some(move p))
+    assert_landed(move before)
+}
+
+priv fn Flight.claim(mut f: Flight, mut run: Option<RunState>) -> bool needs { Journal, Progress, std.sys.Clock } {
+    let .Some(s) = run.take() else { return false }
+    let claimed = try claim(mut s)
+    run = .Some(move s)
+    match move claimed {
+        .Ok(yes) => yes
+        .Err(e) => { f.error = .Some(e); false }
+    }
+}
+
+/// The child whose turn it is, found the way `begin_tools` finds it.
+priv fn child_due(s: RunState) -> Option<(u64, str)> needs { std.sys.Clock } {
+    if !(s.phase is .Tools) || expired(s) { return .None }
+    let now = now_ms()
+    for i in 0..s.operations.len() {
+        match s.operations[i].status {
+            .Child(id) => return .Some((i, id.clone()))
+            .Complete(_) | .Pending => {}
+            .Waiting(.Until(at)) if at <= now => {}
+            .Waiting(.Signal { deadline_ms: .Some(at), .. }) if at <= now => {}
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Step until the run parks, blocks or rests.
+priv fn Flight.fly(mut f: Flight, mut run: Option<RunState>, lane: u64, slot: u64) -> Next needs { Runtime, Journal } {
+    loop {
+        if f.error.is_some() { return .Rest }
+        let .Some(s) = run.take() else { return .Rest }
+        if !s.is_runnable(now_ms()) { run = .Some(move s); return .Rest }
+        if child_due(s) is .Some((index, id)) {
+            let entered = try enter_child(s, index, id)
+            match move entered {
+                .Err(e) => { f.error = .Some(e); run = .Some(move s); return .Rest }
+                .Ok((turn, child)) => {
+                    f.parent = .Some(Box.new(Parent { s: move s, turn, sizes: std.mem.take(mut f.sizes) }))
+                    s = child
+                }
+            }
+        }
+        let begun = try begin(mut s, mut f.sizes)
+        match move begun {
+            .Err(e) => { f.stop(mut run, move s, e); return .Rest }
+            .Ok(.Err(fault)) => f.land(mut run, move s, .Some(fault))
+            .Ok(.Ok(.Moved)) => f.land(mut run, move s, .None)
+            .Ok(.Ok(.Model { call, prompt })) => {
+                if Model.is_local() {
+                    let answer = ask_model(mut s, call, move prompt)
+                    let fault = (try end_model(mut s, move call, move answer)).err()
+                    f.land(mut run, move s, move fault)
+                    continue
+                }
+                if !Model.can_defer() { return .Block(.Model { s: move s, call: move call, prompt: move prompt }) }
+                let ticket = f.ticket(lane, slot)
+                let events = send_prompt(mut s, call, move prompt, .Some(ticket))
+                if events is .Ok(items) && items.len() == 1 && items[0] is .Later {
+                    let at = call_due(call.started, call.intent.charge.timeout)
+                    run = .Some(move s)
+                    f.park(.Model { call: move call, ticket })
+                    return .Until(at)
+                }
+                f.end_model(mut run, move s, move call, move events)
+            }
+            .Ok(.Ok(.Tools(call))) => {
+                if Tools.is_local() {
+                    let statuses = dispatch_jobs(s, call)
+                    end_tools(mut s, move call, move statuses)
+                    f.land(mut run, move s, .None)
+                    continue
+                }
+                if !defers(s, call) { return .Block(.Tools { s: move s, call: move call }) }
+                let answers: Vec<Answer> = Vec.with_capacity(call.indices.len())
+                for i in call.indices {
+                    let ticket = f.ticket(lane, slot)
+                    let ctx = tool_context(s, i, call.intent.charge.timeout - call.elapsed, .Some(ticket))
+                    let ran = execute_tool(ctx)
+                    let status = if ran is .Some(.Later) { Option<OperationStatus>.None }
+                        else { Option<OperationStatus>.Some(conclude(ctx, s.binding.limits.cleanup_timeout_ms, true, move ran)) }
+                    answers.push(.{ ticket, status: move status })
+                }
+                if !answered(answers) {
+                    let at = call_due(call.started, call.intent.charge.timeout)
+                    run = .Some(move s)
+                    f.park(.Tools { call: move call, answers: move answers })
+                    return .Until(at)
+                }
+                f.end_tools(mut run, move s, move call, move answers)
+            }
+        }
+    }
+}
+
+priv fn defers(s: RunState, call: ToolsCall) -> bool needs { Tools } {
+    for i in call.indices { if !Tools.can_defer(s.operations[i].spec) { return false } }
+    true
+}
+
+priv fn answered(answers: Vec<Answer>) -> bool {
+    for a in answers { if a.status.is_none() { return false } }
+    true
+}
+
+/// Collect the answer behind `t`, or give up on whatever is still out when `late`.
+/// False when the run is still waiting, or the ticket is an old one.
+priv fn Flight.collect(mut f: Flight, mut run: Option<RunState>, t: Ticket, late: bool) -> bool needs { Model, Tools, Progress, Journal, Deadline, std.sys.Clock } {
+    let .Some(s) = run.take() else { return false }
+    let parked = f.parked.take()
+    match move parked {
+        .None => { run = .Some(move s); false }
+        .Some(.Model { call, ticket }) => {
+            if ticket != t {
+                run = .Some(move s)
+                f.park(.Model { call: move call, ticket })
+                return false
+            }
+            let summary = summary_schema()
+            let answer = try Model.finish(ticket, if call.plan.compact { summary } else { s.binding.output_schema })
+            let over = late || std.sys.Clock.now() >= call_due(call.started, call.intent.charge.timeout)
+            let events: Result<Vec<ModelEvent>, Fault> =
+                if over { .Err(.Provider("model timeout")) } else { try accepted(move answer) }
+            f.end_model(mut run, move s, move call, move events)
+            true
+        }
+        .Some(.Tools { call, answers }) => {
+            let timeout = call.intent.charge.timeout
+            let over = late || std.sys.Clock.now() >= call_due(call.started, timeout)
+            for j in 0..answers.len() {
+                if answers[j].status.is_some() || (!late && answers[j].ticket != t) { continue }
+                let ctx = tool_context(s, call.indices[j], timeout - call.elapsed, .Some(answers[j].ticket))
+                let ran = finish_tool(ctx)
+                if over || ran is .Some(.Later) { ran = .None }
+                answers[j].status = .Some(conclude(ctx, s.binding.limits.cleanup_timeout_ms, true, move ran))
+            }
+            if !answered(answers) {
+                run = .Some(move s)
+                f.park(.Tools { call: move call, answers: move answers })
+                return false
+            }
+            f.end_tools(mut run, move s, move call, move answers)
+            true
+        }
+    }
+}
+
+priv fn Flight.end_model(mut f: Flight, mut run: Option<RunState>, move s: RunState, move call: ModelCall,
+    move events: Result<Vec<ModelEvent>, Fault>)
+    needs { Model, Tools, Progress, Journal, std.sys.Clock } {
+    let cleaned: Result<(), Fault> = if (try Model.cleanup(s.id)).is_ok() { .Ok(()) } else { .Err(.Provider("model cleanup failed")) }
+    let fault = (try end_model(mut s, move call, .{ events: move events, cleanup: move cleaned })).err()
+    f.land(mut run, move s, move fault)
+}
+
+priv fn Flight.end_tools(mut f: Flight, mut run: Option<RunState>, move s: RunState, move call: ToolsCall,
+    move answers: Vec<Answer>)
+    needs { Progress, Journal, std.sys.Clock } {
+    let statuses: Vec<OperationStatus> = Vec.with_capacity(answers.len())
+    for a in move answers { statuses.push(a.status ?? .Unknown("missing answer")) }
+    end_tools(mut s, move call, move statuses)
+    f.land(mut run, move s, .None)
+}
+
+priv fn Flight.take_back(mut f: Flight, mut run: Option<RunState>, move back: Returned) needs { Tools, Progress, Journal, std.sys.Clock } {
+    match move back {
+        .Model { s, call, answer } => {
+            let fault = (try end_model(mut s, move call, move answer)).err()
+            f.land(mut run, move s, move fault)
+        }
+        .Tools { s, call, statuses } => {
+            end_tools(mut s, move call, move statuses)
+            f.land(mut run, move s, .None)
+        }
+    }
+}
+
+/// End a step: settle a fault, return a child to its parent, and checkpoint.
+priv fn Flight.land(mut f: Flight, mut run: Option<RunState>, move s: RunState, move fault: Option<Fault>) needs { Progress, Journal, std.sys.Clock } {
+    if f.parent.take() is .Some(p) {
+        let Parent { s: root, turn, sizes } = Box.take(mut p)
+        f.sizes = move sizes
+        let left = try leave_child(mut root, turn, move s, fault)
+        s = move root
+        if left is .Err(e) { f.stop(mut run, move s, e.clone()); return }
+    } else if fault is .Some(x) { settle(mut s, x) }
+    let saved = try checkpoint(mut s)
+    run = .Some(move s)
+    if move saved is .Err(e) { f.error = .Some(e) }
+}
+
+/// Keep the parent as it was. Memory may be ahead of the last checkpoint.
+priv fn Flight.stop(mut f: Flight, mut run: Option<RunState>, move s: RunState, move e: StoreError) {
+    if f.parent.take() is .Some(p) {
+        let Parent { s: root, .. } = Box.take(mut p)
+        s = move root
+    }
+    run = .Some(move s)
+    f.error = .Some(move e)
+}
+
+priv fn flight_error(move f: Flight) -> Option<StoreError> {
+    let Flight { error, parked, .. } = move f
+    assert_landed(move parked)
+    error
+}
+
+priv fn assert_landed(move parked: Option<Parked>) {
+    match move parked {
+        .None => {}
+        .Some(.Model { call, .. }) => { let ModelCall { intent, .. } = move call; drop_intent(move intent) }
+        .Some(.Tools { call, .. }) => { let ToolsCall { intent, .. } = move call; drop_intent(move intent) }
+    }
+}
+
+priv fn drop_intent(move intent: DispatchedIntent) {
+    let DispatchedIntent { charge } = move intent
+    let BudgetReservation { .. } = move charge
+    assert false
+}

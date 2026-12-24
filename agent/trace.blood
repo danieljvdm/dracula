@@ -147,6 +147,10 @@ priv fn span_ids(trace: Option<TraceContext>) -> (str, str, Option<str>) needs {
 /// Effect middleware layer that wraps any `Model` and emits a `SpanRecord` to `Tracer` per turn.
 pub layer Model.Traced: Model needs { Model, Tracer, std.sys.Clock, std.sys.Random } {
     fn is_local() -> bool { Model.is_local() }
+    fn can_defer() -> bool { Model.can_defer() }
+    fn finish(ticket: Ticket, output_schema: std.json.Value) -> Vec<ModelEvent> fails { ModelError } {
+        Model.finish(ticket, output_schema)?
+    }
     fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
         let start_ms = now_ms()
         let (trace_id, span_id, parent_span_id) = span_ids(request.trace)
@@ -184,6 +188,10 @@ pub layer Model.Traced: Model needs { Model, Tracer, std.sys.Clock, std.sys.Rand
 /// Effect middleware layer that wraps any `Tools` and emits a `SpanRecord` to `Tracer` per tool call.
 pub layer Tools.Traced: Tools needs { Tools, Tracer, std.sys.Clock, std.sys.Random } {
     fn is_local() -> bool { Tools.is_local() }
+    fn can_defer(spec: ToolSpec) -> bool { Tools.can_defer(spec) }
+    fn finish(ctx: ToolContext) -> ToolOutput fails { ToolError, std.json.Bad } {
+        Tools.finish(ctx)?
+    }
     fn validate(call: ToolCall, spec: ToolSpec) fails { ToolError, std.json.Bad } {
         Tools.validate(call, spec)?
     }

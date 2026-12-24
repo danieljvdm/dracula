@@ -401,6 +401,7 @@ pub layer Hooks.Worker: agent.Hooks needs { Sys } {
             .Complete(v) => ("complete", .Some(v.clone()))
             .Failed(v) => ("failed", .Some(v.clone()))
             .Wait(_) => ("wait", .None)
+            .Later => ("later", .None)
         }
         let wire = WireAfterToolReq { call: tool_ctx_req(ctx), output_kind, value }
         let .Ok(raw) = invoke_layer_json("hooks", "after_tool", std.json.encode(wire)) else {

@@ -4,7 +4,7 @@
 
 **Agents that stop, wait and pick up where they left off. Written in [Blood](https://blood-lang.org/).**
 
-[Examples](examples/) · [Behavior and limits](docs/limits.md) · [Benchmarks](benchmarks/borrowed.md)
+[Examples](examples/) · [Behavior and limits](docs/limits.md) · [Benchmarks](benchmarks/suite/README.md)
 
 </div>
 
@@ -92,6 +92,17 @@ provide { agent_native.Sqlite("support.sqlite") } {
     let done = assistant.drive(id)?
 }
 ```
+
+## Run many at once
+
+A run that waits on a model doesn't need its own thread. Add `agent.Waits.Queue` and `agent_native.CurlTogether` after `agent_native.Curl`, and one thread can wait on them all.
+
+```rust
+for i in 0..chats.len() { assistant.accept(mut chats[i], .Str(questions[i].clone()))? }
+let faults = assistant.resume_all(mut chats)?   // or drive_all(ids) for saved runs
+```
+
+The [full example](examples/together/together.blood) asks a local server every question at the same time.
 
 ## Test it without a model
 
