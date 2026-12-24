@@ -143,7 +143,7 @@ pub layer Progress.Quiet: Progress {
 }
 
 /// Layers most programs use as they are. They grant nothing and decide nothing.
-pub bundle Defaults = { Progress.Quiet, Deadline.Timer, Batch.Parallel }
+pub bundle Defaults = { Progress.Quiet, Deadline.Timer, Batch.Parallel, CompactionStrategy.Default }
 
 priv fn valid_id(s: str) -> bool { !s.is_empty() && s.len() <= 256 }
 

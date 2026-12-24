@@ -230,7 +230,7 @@ test "composable Blood effect middleware stacks Hooks and Tracer around Model an
         Store.Memory, StoreReader.FromStore,
         Model.HookTestInner, Tools.HookTestInner,
         Hooks.GuardAndRewrite, Tracer.TestRecorder,
-        Memory.None, Authorizer.AllowAll, Progress.Quiet, Deadline.Checked, std.sys.Host
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, std.sys.Host
     } {
         provide { Model.WithHooks, Tools.WithHooks } {
             provide { Model.Traced, Tools.Traced } {

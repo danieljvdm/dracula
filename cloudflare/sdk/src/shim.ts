@@ -31,6 +31,17 @@ export interface DraculaSqlStorage {
   transactionSync<T>(closure: () => T): T;
 }
 
+export const DRACULA_CAP_HOOKS = 1;
+export const DRACULA_CAP_AUTHORIZER = 2;
+export const DRACULA_CAP_MEMORY = 4;
+export const DRACULA_CAP_COMPACTION = 8;
+
+export interface DraculaLayerCallRequest {
+  readonly service: string;
+  readonly op: string;
+  readonly payload: unknown;
+}
+
 export interface DraculaHostCallbacks {
   readonly storage: DraculaSqlStorage;
   readonly now: () => number;
@@ -44,6 +55,8 @@ export interface DraculaHostCallbacks {
   }) => Promise<string | Uint8Array>;
   readonly toolExec?: (req: DraculaToolExecRequest) => Promise<DraculaToolExecResponse>;
   readonly httpGet?: (req: { readonly url: string; readonly maxBytes: number }) => Promise<string>;
+  readonly hostCaps?: () => number;
+  readonly layerCall?: (req: DraculaLayerCallRequest) => Promise<unknown>;
 }
 
 export interface DraculaToolExecRequest {
@@ -629,6 +642,28 @@ export function createDraculaRuntime(
             return -2;
           }
         }),
+
+        dracula_host_caps: () => (getHost().hostCaps?.() ?? 0) >>> 0,
+
+        dracula_layer_call: new Suspending(
+          async (sp: number, sn: number, op: number, on: number, rp: number, rn: number) => {
+            try {
+              const call = getHost().layerCall;
+              if (!call) {
+                hold("dracula: layerCall callback not provided");
+                return -2;
+              }
+              const service = text(sp, sn);
+              const opName = text(op, on);
+              const payload = JSON.parse(text(rp, rn)) as unknown;
+              const resp = await call({ service, op: opName, payload });
+              return hold(JSON.stringify(resp ?? {}));
+            } catch (error) {
+              hold(error instanceof Error ? error.message : String(error));
+              return -2;
+            }
+          },
+        ),
       },
     };
 

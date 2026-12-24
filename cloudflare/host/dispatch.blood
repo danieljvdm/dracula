@@ -246,44 +246,47 @@ pub fn dracula_call(op_bytes: [u8], payload: [u8]) -> i32 {
     provide {
         Sys, Store.Worker, agent.StoreReader.FromStore,
         Clock.Worker, Random.Worker, Progress.Worker, Tracer.Worker,
-        Model.Worker, Tools.Worker, agent.Authorizer.AllowAll,
-        agent.Memory.Stored, agent.Deadline.Checked
+        Model.Worker, Tools.Worker, Authorizer.Worker,
+        agent.Memory.Stored, Hooks.Worker, CompactionStrategy.Worker,
+        agent.Deadline.Checked
     } {
-        provide { agent.Model.Traced, agent.Tools.Traced } {
-            provide { agent.Batch.Serial } {
-                let op = std.text.from_utf8_slice(op_bytes) catch {
-                    std.Malformed { .. } => {
-                        Sys.reply(0u32, std.json.encode(HostError.Agent(.Input("invalid op"))))
-                        return -1i32
+        provide { Memory.Worker, agent.Model.WithHooks, agent.Tools.WithHooks } {
+            provide { agent.Model.Traced, agent.Tools.Traced } {
+                provide { agent.Batch.Serial } {
+                    let op = std.text.from_utf8_slice(op_bytes) catch {
+                        std.Malformed { .. } => {
+                            Sys.reply(0u32, std.json.encode(HostError.Agent(.Input("invalid op"))))
+                            return -1i32
+                        }
                     }
-                }
-                let outcome: Result<str, HostError> = try {
-                    Result.Ok(dispatch(op, payload)?)
-                } catch {
-                    agent.Error.Config(m) => Result.Err(HostError.Agent(.Config(m)))
-                    agent.Error.Input(m) => Result.Err(HostError.Agent(.Input(m)))
-                    agent.Error.Conflict => Result.Err(HostError.Agent(.Conflict))
-                    agent.Error.Busy => Result.Err(HostError.Agent(.Busy))
-                    agent.Error.NotFound => Result.Err(HostError.Agent(.NotFound))
-                    agent.Error.NotWaiting => Result.Err(HostError.Agent(.NotWaiting))
-                    agent.Error.Incompatible => Result.Err(HostError.Agent(.Incompatible))
-                    agent.Error.Waiting => Result.Err(HostError.Agent(.Waiting))
-                    agent.Error.Stopped(r) => Result.Err(HostError.Agent(.Stopped(r)))
-                    agent.Error.Cancelled => Result.Err(HostError.Agent(.Cancelled))
-                    agent.Error.Failed(m) => Result.Err(HostError.Agent(.Failed(m)))
-                    agent.StoreError.NotFound => Result.Err(HostError.Store(.NotFound))
-                    agent.StoreError.Stale => Result.Err(HostError.Store(.Stale))
-                    agent.StoreError.Unavailable(m) => Result.Err(HostError.Store(.Unavailable(m)))
-                    agent.StoreError.Corrupt(m) => Result.Err(HostError.Store(.Corrupt(m)))
-                }
-                match outcome {
-                    .Ok(json) => {
-                        Sys.reply(1u32, json)
-                        0i32
+                    let outcome: Result<str, HostError> = try {
+                        Result.Ok(dispatch(op, payload)?)
+                    } catch {
+                        agent.Error.Config(m) => Result.Err(HostError.Agent(.Config(m)))
+                        agent.Error.Input(m) => Result.Err(HostError.Agent(.Input(m)))
+                        agent.Error.Conflict => Result.Err(HostError.Agent(.Conflict))
+                        agent.Error.Busy => Result.Err(HostError.Agent(.Busy))
+                        agent.Error.NotFound => Result.Err(HostError.Agent(.NotFound))
+                        agent.Error.NotWaiting => Result.Err(HostError.Agent(.NotWaiting))
+                        agent.Error.Incompatible => Result.Err(HostError.Agent(.Incompatible))
+                        agent.Error.Waiting => Result.Err(HostError.Agent(.Waiting))
+                        agent.Error.Stopped(r) => Result.Err(HostError.Agent(.Stopped(r)))
+                        agent.Error.Cancelled => Result.Err(HostError.Agent(.Cancelled))
+                        agent.Error.Failed(m) => Result.Err(HostError.Agent(.Failed(m)))
+                        agent.StoreError.NotFound => Result.Err(HostError.Store(.NotFound))
+                        agent.StoreError.Stale => Result.Err(HostError.Store(.Stale))
+                        agent.StoreError.Unavailable(m) => Result.Err(HostError.Store(.Unavailable(m)))
+                        agent.StoreError.Corrupt(m) => Result.Err(HostError.Store(.Corrupt(m)))
                     }
-                    .Err(err) => {
-                        Sys.reply(0u32, std.json.encode(err))
-                        -1i32
+                    match outcome {
+                        .Ok(json) => {
+                            Sys.reply(1u32, json)
+                            0i32
+                        }
+                        .Err(err) => {
+                            Sys.reply(0u32, std.json.encode(err))
+                            -1i32
+                        }
                     }
                 }
             }

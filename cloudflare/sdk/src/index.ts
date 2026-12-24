@@ -61,11 +61,16 @@ export {
 };
 export {
   createDraculaRuntime,
+  DRACULA_CAP_AUTHORIZER,
+  DRACULA_CAP_COMPACTION,
+  DRACULA_CAP_HOOKS,
+  DRACULA_CAP_MEMORY,
   DraculaInvokeError,
   initDraculaSchema,
   readDraculaStorageStats,
   type DraculaErrorShape,
   type DraculaHostCallbacks,
+  type DraculaLayerCallRequest,
   type DraculaRuntime,
   type DraculaSqlCursor,
   type DraculaSqlExecutor,

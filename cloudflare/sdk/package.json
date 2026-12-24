@@ -17,6 +17,14 @@
       "types": "./src/durable-object.ts",
       "default": "./src/durable-object.ts"
     },
+    "./effect": {
+      "types": "./src/effect.ts",
+      "default": "./src/effect.ts"
+    },
+    "./effect-do": {
+      "types": "./src/effect-do.ts",
+      "default": "./src/effect-do.ts"
+    },
     "./shim": {
       "types": "./src/shim.ts",
       "default": "./src/shim.ts"
@@ -32,9 +40,18 @@
   "files": [
     "src"
   ],
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "effect": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.11.3",
     "@cloudflare/workers-types": "^4.20250901.0",
+    "effect": "^4.2.0",
     "vitest": "4.1.12",
     "wrangler": "^4.45.0"
   }

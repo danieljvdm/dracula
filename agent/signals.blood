@@ -166,7 +166,7 @@ test "typed durable signals wake on delivery, reject duplicates, and expire on d
 
     provide {
         Store.Memory, StoreReader.FromStore, Model.SignalOnce, Tools.SignalWaiter,
-        Memory.None, Authorizer.AllowAll, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
     } {
         // Case 1: Signal delivered before deadline.
         let id1 = a.submit("c-sig-1", "k1", .Str("deliver"), .None)?

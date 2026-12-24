@@ -16,7 +16,7 @@ import {
   type DraculaWakeSchedule,
   type DraculaWasmSource,
 } from "./host.ts";
-import type { DraculaStorageStats } from "./shim.ts";
+import type { DraculaLayerCallRequest, DraculaStorageStats } from "./shim.ts";
 
 export { defaultModelFetch, getDraculaRuntimeStats, workersAiModelFetch };
 export type {
@@ -85,6 +85,12 @@ export abstract class DraculaDO<TEnv = Record<string, unknown>> extends DurableO
 
   protected httpGet?: (req: DraculaHttpGetRequest) => Promise<string>;
 
+  protected hostCaps(): number {
+    return 0;
+  }
+
+  protected layerCall?: (req: DraculaLayerCallRequest) => Promise<unknown>;
+
   protected onSpan(_span: DraculaSpanRecord): void {}
 
   protected onEvent(runId: string, event: Record<string, unknown>): void {
@@ -104,6 +110,8 @@ export abstract class DraculaDO<TEnv = Record<string, unknown>> extends DurableO
         apiKey: () => this.apiKey(),
         modelFetch: (req) => this.modelFetch(req),
         httpGet: this.httpGet ? (req) => this.httpGet!(req) : undefined,
+        hostCaps: () => this.hostCaps(),
+        layerCall: this.layerCall ? (req) => this.layerCall!(req) : undefined,
         onEvent: (runId, ev) => this.onEvent(runId, ev),
         onSpan: (span) => this.onSpan(span),
         buildSubmitPayload: compiledAgent

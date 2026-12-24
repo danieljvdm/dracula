@@ -7,6 +7,7 @@ import {
   createDraculaRuntime,
   initDraculaSchema,
   readDraculaStorageStats,
+  type DraculaLayerCallRequest,
   type DraculaRuntime,
   type DraculaSqlStorage,
   type DraculaStorageStats,
@@ -122,6 +123,8 @@ export interface DraculaHostOptions {
   readonly buildDrivePayload?: (extra?: unknown) => Record<string, unknown>;
   readonly modelFetch?: (req: DraculaModelFetchRequest) => Promise<string | Uint8Array>;
   readonly httpGet?: (req: DraculaHttpGetRequest) => Promise<string>;
+  readonly hostCaps?: () => number;
+  readonly layerCall?: (req: DraculaLayerCallRequest) => Promise<unknown>;
   readonly onEvent?: (runId: string, event: Record<string, unknown>) => void;
   readonly onSpan?: (span: DraculaSpanRecord) => void;
 }
@@ -342,6 +345,8 @@ export class DraculaHost {
         ? (req: { readonly url: string; readonly maxBytes: number }) =>
             this.opts.httpGet!({ ...req, signal })
         : undefined,
+      hostCaps: this.opts.hostCaps,
+      layerCall: this.opts.layerCall,
       toolExec: this.opts.agent
         ? async (req: DraculaToolExecRequest): Promise<DraculaToolExecResponse> => {
             const agent = this.opts.agent!;

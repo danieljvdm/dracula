@@ -586,7 +586,7 @@ test "built-in tool_search discovers deferred tools, truncates output, and persi
 
     provide {
         Store.Memory, StoreReader.FromStore, Model.CheckDeferred, Tools.SecretsOnly,
-        Memory.None, Authorizer.AllowAll, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
     } {
         let id = a.submit("c-search", "k1", .Str("find secrets"), .None)?
         let done = a.drive(id)?

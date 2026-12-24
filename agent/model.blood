@@ -180,13 +180,20 @@ priv fn request_events(s: RunState, intent: DispatchedIntent, selection: Selecti
 }
 
 priv fn model_turn(mut s: RunState, mut sizes: Vec<u64>)
-    needs { Model, Tools, Memory, Progress, Journal, Deadline, std.sys.Clock } fails { Fault, StoreError } {
+    needs { Model, Tools, Memory, CompactionStrategy, Progress, Journal, Deadline, std.sys.Clock } fails { Fault, StoreError } {
     if exhausted(s, true, 0) is .Some(reason) { fail .Stopped(reason) }
     let queued = std.mem.take(mut s.queued)
     for item in move queued { s.history.push(.Steering(item)) }
     let selection = provide { std.mem.Arena } { select_context(s, mut sizes)? }
     let derived = recall(s, selection.bytes)?
     let plan = plan_turn(s, selection, sizes, derived)?
+    if plan.direct_summary is .Some(summary) {
+        s.history.push(.Compaction { summary: summary.clone(), kept: plan.kept })
+        s.phase = .Ready
+        Journal.checkpoint(mut s)?
+        Progress.emit(s.id, .Compacted)
+        return
+    }
     if plan.compact {
         let prompt = HistoryEntry.Input(.Str(plan.prompt.clone()))
         if selection.bytes + 1 + json_size(prompt) + json_size(derived) > s.binding.limits.max_context_bytes {

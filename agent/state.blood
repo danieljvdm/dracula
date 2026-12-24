@@ -205,7 +205,7 @@ test "single-threaded layers run tools without a task pool" {
     ]
     provide {
         Store.Memory, StoreReader.FromStore, Model.Scripted(move turns), Tools.Echo,
-        Memory.None, Authorizer.AllowAll, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
     } {
         let id = a.submit("c", "k", .Str("hi"), .None)?
         let s = a.drive(id)?

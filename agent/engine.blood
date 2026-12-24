@@ -2,7 +2,7 @@ namespace agent
 
 /// Everything a run may do to the outside world. Nothing else in the engine has an effect.
 pub bundle Runtime = {
-    Model, Tools, Authorizer, Memory, Progress, Deadline, Batch, std.sys.Clock, std.sys.Random
+    Model, Tools, Authorizer, Memory, CompactionStrategy, Progress, Deadline, Batch, std.sys.Clock, std.sys.Random
 }
 
 /// A failure that ends the run and becomes its saved outcome. It stays inside the

@@ -263,7 +263,7 @@ pub fn dracula_call(op_bytes: [u8], payload: [u8]) -> i32 {
         Sys, Store.Worker, WsStore.Worker, agent.StoreReader.FromStore,
         Clock.Worker, Random.Worker, Progress.Worker,
         Model.Worker, HttpGet.Worker, Tools.Coding, agent.Authorizer.AllowAll,
-        agent.Memory.Stored, agent.Deadline.Checked, agent.Batch.Serial
+        agent.Memory.Stored, agent.CompactionStrategy.Default, agent.Deadline.Checked, agent.Batch.Serial
     } {
         let op = std.text.from_utf8_slice(op_bytes) catch {
             std.Malformed { .. } => {

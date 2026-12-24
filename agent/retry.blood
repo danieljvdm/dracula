@@ -75,7 +75,7 @@ test "durable model retry checkpoints RetryWait across wake boundaries and skips
 
     provide {
         Store.Memory, StoreReader.FromStore, Model.FlakyTwice, Tools.None,
-        Memory.None, Authorizer.AllowAll, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
     } {
         let id = a.submit("c-retry", "k1", .Str("hello"), .None)?
         // Attempt 1 fails transiently -> checkpoints into Phase.RetryWait with future wake!
@@ -100,7 +100,7 @@ test "durable model retry checkpoints RetryWait across wake boundaries and skips
     // Non-retryable ModelError.Config must fail immediately with 0 retries scheduled.
     provide {
         Store.Memory, StoreReader.FromStore, Model.ConfigBroken, Tools.None,
-        Memory.None, Authorizer.AllowAll, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
     } {
         let id = a.submit("c-noretry", "k2", .Str("hello"), .None)?
         let failed = a.drive(id)?

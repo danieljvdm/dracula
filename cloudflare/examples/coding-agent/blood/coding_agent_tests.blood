@@ -81,7 +81,7 @@ test "coding agent checks out repo, delegates to scout, edits file, runs tool_se
     provide {
         agent.Store.Memory, WsStore.Memory, agent.StoreReader.FromStore,
         Model.CodingFlow, HttpGet.FakeGitHub, Tools.Coding,
-        agent.Memory.None, agent.Authorizer.AllowAll, agent.Progress.Quiet,
+        agent.Memory.None, agent.Authorizer.AllowAll, agent.CompactionStrategy.Default, agent.Progress.Quiet,
         agent.Deadline.Checked, agent.Batch.Serial, std.sys.Host
     } {
         let id = a.submit("thread-1", "k1", .Str("Fix add in acme/demo and export patch"), .None)?
