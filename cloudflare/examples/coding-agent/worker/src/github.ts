@@ -1,7 +1,7 @@
 // Public GitHub HTTP transport for the Blood coding agent's `HttpGet` effect.
 // When `GITHUB_TOKEN` is unset, resolves public repos via Git smart HTTP + `codeload.github.com`
 // tarballs so Cloudflare Workers shared IPs never hit the 60 req/hr unauthenticated REST limit.
-import type { DraculaHttpGetRequest } from "../../../../sdk/src/durable-object.ts";
+import type { WasmHttpGetRequest } from "../../../../packages/cf/src/wasm-do.ts";
 
 const dec = new TextDecoder();
 
@@ -87,7 +87,7 @@ async function fetchCodeloadTree(
   return JSON.stringify({ sha, tree });
 }
 
-export async function fetchPublicGitHub(req: DraculaHttpGetRequest, token?: string): Promise<string> {
+export async function fetchPublicGitHub(req: WasmHttpGetRequest, token?: string): Promise<string> {
   if (!isAllowedGitHubUrl(req.url)) {
     throw new Error(`Blocked non-GitHub URL: ${req.url}`);
   }

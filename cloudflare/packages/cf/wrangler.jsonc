@@ -1,25 +1,19 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "dracula-sdk-test",
+  "name": "dracula-cf-test",
   "main": "test/test-worker.ts",
   "compatibility_date": "2026-03-01",
   "compatibility_flags": ["nodejs_compat"],
   "durable_objects": {
     "bindings": [
-      {
-        "name": "AGENTS",
-        "class_name": "TestAgentDO"
-      },
-      {
-        "name": "EFFECT_AGENTS",
-        "class_name": "EffectAgentDO"
-      }
+      { "name": "OPS", "class_name": "OpsAgentDO" },
+      { "name": "LAYERED", "class_name": "LayeredAgentDO" }
     ]
   },
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["TestAgentDO", "EffectAgentDO"]
+      "new_sqlite_classes": ["OpsAgentDO", "LayeredAgentDO"]
     }
   ]
 }

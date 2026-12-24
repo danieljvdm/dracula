@@ -1,7 +1,7 @@
 // Standalone Cloudflare Durable Object benchmark worker for Dracula (Blood wasm32 + JSPI).
 import { DurableObject } from "cloudflare:workers";
-import draculaWasm from "../../../sdk/src/dracula.wasm";
-import { createDraculaRuntime, initDraculaSchema as initSchema } from "../../../sdk/src/shim.ts";
+import draculaWasm from "../../../packages/effect/src/dracula.wasm";
+import { createDraculaRuntime, initDraculaSchema as initSchema } from "../../../packages/effect/src/shim.ts";
 import { fingerprint, next, payload, type Message, type Step, type Turn } from "../../src/plan";
 import {
   serve,

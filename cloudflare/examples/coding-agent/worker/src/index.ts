@@ -2,10 +2,10 @@
 // All agent orchestration, virtual Git workspace, coding tools, unified diffs,
 // and GFM Markdown rendering run inside Blood (`coding_agent.wasm`).
 import {
-  DraculaDO,
-  getDraculaRuntimeStats,
-  type DraculaHttpGetRequest,
-} from "../../../../sdk/src/durable-object.ts";
+  DraculaWasmDO,
+  getWasmRuntimeStats,
+  type WasmHttpGetRequest,
+} from "../../../../packages/cf/src/wasm-do.ts";
 import codingAgentWasm from "./coding_agent.wasm";
 import { fetchPublicGitHub } from "./github.ts";
 import { RouterDO } from "./router-do.ts";
@@ -27,7 +27,7 @@ export interface CodingAgentEnv {
   readonly GITHUB_TOKEN?: string;
 }
 
-export class CodingAgentDO extends DraculaDO<CodingAgentEnv> {
+export class CodingAgentDO extends DraculaWasmDO<CodingAgentEnv> {
   protected override wasm() {
     return codingAgentWasm;
   }
@@ -46,7 +46,7 @@ export class CodingAgentDO extends DraculaDO<CodingAgentEnv> {
     };
   }
 
-  protected override httpGet = (req: DraculaHttpGetRequest) =>
+  protected override httpGet = (req: WasmHttpGetRequest) =>
     fetchPublicGitHub(req, this.env.GITHUB_TOKEN);
 
   async checkout(params: { repo: string; git_ref?: string; path_prefix?: string; preload_files?: number }) {
@@ -184,7 +184,7 @@ export default {
           engine: "blood-wasm32-jspi",
           backend: external ? "openai-compatible" : env.AI ? "workers-ai" : "unconfigured",
           model: env.MODEL_ID || (external ? DEFAULT_MODEL : DEFAULT_WORKERS_AI_MODEL),
-          wasmPool: getDraculaRuntimeStats(codingAgentWasm),
+          wasmPool: getWasmRuntimeStats(codingAgentWasm),
         });
       }
       if (request.method === "GET" && url.pathname === "/api/threads") {

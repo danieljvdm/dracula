@@ -7,7 +7,7 @@ sync:
 	@rsync -a --delete ../agent/ .build/agent/
 
 wasm: sync
-	@BLOOD_WASM_LD="$(WASM_LD)" ../bloodw build host --target wasm32-unknown-unknown --emit cdylib --release -o sdk/src/dracula.wasm
+	@BLOOD_WASM_LD="$(WASM_LD)" ../bloodw build host --target wasm32-unknown-unknown --emit cdylib --release -o packages/effect/src/dracula.wasm
 
 test: wasm
-	@cd sdk && npm test
+	@cd packages/cf && npm test
