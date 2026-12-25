@@ -130,7 +130,7 @@ export class CodingAgentDO extends DurableObject<CodingAgentDO>()(
         }),
       }),
     );
-  }).pipe(Effect.provide(CodingAgentDOLive)),
+  }).pipe(Effect.provide(CodingAgentDOLive), Effect.orDie),
 ) {}
 
 const jsonResponse = (body: unknown, status = 200) =>

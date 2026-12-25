@@ -8,10 +8,19 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as AiTool from "effect/ai/Tool";
 import * as AiToolkit from "effect/ai/Toolkit";
+import {
+  Resolution,
+  RunOutputError,
+  RunState,
+  type HistoryEntry,
+  type ResolutionInput,
+  type RunOutcome,
+} from "./Protocol.ts";
 import {
   Authorizer,
   Compaction,
@@ -117,7 +126,15 @@ export interface MemoryConfig {
   readonly sentences?: number;
 }
 
-export interface SubagentDefinition<Tools extends Record<string, AiTool.Any> = Record<string, AiTool.Any>> {
+export type SchemaType<S, Fallback = unknown> = [S] extends [Schema.Constraint]
+  ? S["Type"]
+  : Fallback;
+
+export interface SubagentDefinition<
+  Tools extends Record<string, AiTool.Any> = Record<string, AiTool.Any>,
+  InputSchema extends Schema.Constraint | undefined = Schema.Constraint | undefined,
+  OutputSchema extends Schema.Constraint | undefined = Schema.Constraint | undefined,
+> {
   readonly id: string;
   readonly description: string;
   readonly instructions: string;
@@ -126,13 +143,15 @@ export interface SubagentDefinition<Tools extends Record<string, AiTool.Any> = R
   readonly limits?: LimitsConfig;
   readonly retry?: RetryPolicyConfig;
   readonly contextWindow?: ContextWindowConfig | null;
-  readonly inputSchema?: Schema.Constraint;
-  readonly outputSchema?: Schema.Constraint;
+  readonly inputSchema?: InputSchema;
+  readonly outputSchema?: OutputSchema;
 }
 
 export interface AgentConfig<
   Tools extends Record<string, AiTool.Any> = Record<string, AiTool.Any>,
-  Subagents extends Record<string, SubagentDefinition<any>> = Record<string, never>,
+  Subagents extends Record<string, SubagentDefinition<any, any, any>> = Record<string, never>,
+  InputSchema extends Schema.Constraint | undefined = undefined,
+  OutputSchema extends Schema.Constraint | undefined = undefined,
 > {
   readonly id?: string;
   readonly instructions: string;
@@ -142,14 +161,14 @@ export interface AgentConfig<
   readonly retry?: RetryPolicyConfig;
   readonly contextWindow?: ContextWindowConfig | null;
   readonly memory?: MemoryConfig | null;
-  readonly inputSchema?: Schema.Constraint;
-  readonly outputSchema?: Schema.Constraint;
+  readonly inputSchema?: InputSchema;
+  readonly outputSchema?: OutputSchema;
 }
 
-export interface SubmitParams {
+export interface SubmitParams<Input = unknown> {
   readonly conversation: string;
   readonly key: string;
-  readonly input: unknown;
+  readonly input: Input;
   readonly expiresAtMs?: number | null;
   readonly traceparent?: string | null;
   readonly whenBusy?: "reject" | "steer";
@@ -157,23 +176,23 @@ export interface SubmitParams {
   readonly clockOffsetMs?: number;
 }
 
-export interface AgentRuntime {
+export interface AgentRuntime<Input = unknown, Output = unknown> {
   readonly wake: Effect.Effect<WakeSchedule>;
   readonly arm: (wake: WakeSchedule, clockOffsetMs?: number) => Effect.Effect<void>;
   readonly submit: (
-    params: SubmitParams,
+    params: SubmitParams<Input>,
   ) => Effect.Effect<{ readonly id: string; readonly wake: WakeSchedule; readonly steered: boolean }>;
   readonly steer: (
     id: string,
     key: string,
     instruction: string,
-  ) => Effect.Effect<{ readonly state: Record<string, unknown>; readonly wake: WakeSchedule }>;
+  ) => Effect.Effect<{ readonly state: RunState<Input, Output>; readonly wake: WakeSchedule }>;
   readonly resolve: (
     id: string,
     callId: string,
-    resolution: Record<string, unknown>,
+    resolution: ResolutionInput,
     clockOffsetMs?: number,
-  ) => Effect.Effect<{ readonly state: Record<string, unknown>; readonly wake: WakeSchedule }>;
+  ) => Effect.Effect<{ readonly state: RunState<Input, Output>; readonly wake: WakeSchedule }>;
   readonly deliverSignal: (
     id: string,
     name: string,
@@ -183,11 +202,13 @@ export interface AgentRuntime {
   ) => Effect.Effect<{ readonly delivery: SignalDelivery; readonly wake: WakeSchedule }>;
   readonly cancel: (
     id: string,
-  ) => Effect.Effect<{ readonly state: Record<string, unknown>; readonly wake: WakeSchedule }>;
+  ) => Effect.Effect<{ readonly state: RunState<Input, Output>; readonly wake: WakeSchedule }>;
   readonly status: (
     id: string,
-  ) => Effect.Effect<{ readonly state: Record<string, unknown>; readonly wake: WakeSchedule }>;
-  readonly history: (conversation: string) => Effect.Effect<readonly unknown[]>;
+  ) => Effect.Effect<{ readonly state: RunState<Input, Output>; readonly wake: WakeSchedule }>;
+  readonly outcome: (id: string) => Effect.Effect<RunOutcome<Output>>;
+  readonly output: (id: string) => Effect.Effect<Output, RunOutputError>;
+  readonly history: (conversation: string) => Effect.Effect<readonly HistoryEntry<Input>[]>;
   readonly onAlarm: (clockOffsetMs?: number) => Effect.Effect<void>;
   readonly waitIdle: Effect.Effect<void>;
   readonly storageStats: Effect.Effect<DraculaStorageStats>;
@@ -198,15 +219,41 @@ type ToolkitHandlersOf<T> = T extends AiToolkit.Toolkit<infer Tools>
   ? AiTool.HandlersFor<Tools>
   : never;
 
-type SubagentHandlersOf<S> = S extends Record<string, SubagentDefinition<any>>
+type SubagentHandlersOf<S> = S extends Record<string, SubagentDefinition<any, any, any>>
   ? { [K in keyof S]: ToolkitHandlersOf<NonNullable<S[K]["toolkit"]>> }[keyof S]
   : never;
+
+function inlineJsonSchemaDefs(
+  node: unknown,
+  defs: Record<string, unknown>,
+  seen: ReadonlySet<string> = new Set(),
+): unknown {
+  if (Array.isArray(node)) {
+    return node.map((item) => inlineJsonSchemaDefs(item, defs, seen));
+  }
+  if (!Predicate.isObject(node)) return node;
+  const obj = node as Record<string, unknown>;
+  if (typeof obj.$ref === "string" && obj.$ref.startsWith("#/$defs/")) {
+    const name = obj.$ref.slice("#/$defs/".length);
+    if (name in defs && !seen.has(name)) {
+      const nextSeen = new Set(seen);
+      nextSeen.add(name);
+      return inlineJsonSchemaDefs(defs[name], defs, nextSeen);
+    }
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (k === "$schema" || k === "$defs") continue;
+    out[k] = inlineJsonSchemaDefs(v, defs, seen);
+  }
+  return out;
+}
 
 function schemaToBloodJson(schema?: Schema.Constraint): unknown {
   if (!schema) return true;
   const doc = Schema.toJsonSchemaDocument(schema);
-  const { $schema: _ignored, ...rest } = doc.schema as Record<string, unknown>;
-  return rest;
+  const defs = (doc.definitions ?? {}) as Record<string, unknown>;
+  return inlineJsonSchemaDefs(doc.schema, defs);
 }
 
 function buildLimits(limits?: LimitsConfig) {
@@ -287,15 +334,77 @@ interface ResolvedLayers {
   readonly progress?: ProgressService;
 }
 
-function makeAgentRuntime(
+interface RuntimeCodecs {
+  readonly inputSchema?: Schema.Constraint;
+  readonly outputSchema?: Schema.Constraint;
+}
+
+function makeAgentRuntime<Input = unknown, Output = unknown>(
   binding: Record<string, unknown>,
   toolkits: ReadonlyArray<AiToolkit.WithHandler<Record<string, AiTool.Any>>>,
   layers: ResolvedLayers,
   runContext: Context.Context<never>,
-): AgentRuntime {
+  codecs: RuntimeCodecs = {},
+): AgentRuntime<Input, Output> {
   initDraculaSchema(layers.storage.sql);
   const runEffect = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
     Effect.runPromiseWith(runContext)(eff as Effect.Effect<A, E, never>);
+
+  const inputCodec = codecs.inputSchema ? Schema.toCodecJson(codecs.inputSchema) : undefined;
+  const outputCodec = codecs.outputSchema ? Schema.toCodecJson(codecs.outputSchema) : undefined;
+  const encodeInputFn = inputCodec ? Schema.encodeEffect(inputCodec) : undefined;
+  const decodeInputFn = inputCodec ? Schema.decodeEffect(inputCodec) : undefined;
+  const decodeOutputFn = outputCodec ? Schema.decodeEffect(outputCodec) : undefined;
+
+  const encodeInput = async (value: Input): Promise<unknown> =>
+    encodeInputFn ? runEffect(encodeInputFn(value as never)) : value;
+
+  const decodeHistoryEntries = async (
+    entries: readonly HistoryEntry<unknown>[],
+  ): Promise<readonly HistoryEntry<Input>[]> => {
+    if (!decodeInputFn) return entries as readonly HistoryEntry<Input>[];
+    return Promise.all(
+      entries.map(async (entry) => {
+        if (Predicate.isObject(entry) && "Input" in entry) {
+          const decoded = await runEffect(decodeInputFn((entry as { Input: { "0": unknown } }).Input["0"] as never));
+          return { Input: { "0": decoded as Input } } as HistoryEntry<Input>;
+        }
+        return entry as HistoryEntry<Input>;
+      }),
+    );
+  };
+
+  const decodeRunState = async (
+    raw: RunState<unknown, unknown>,
+  ): Promise<RunState<Input, Output>> => {
+    const input = decodeInputFn
+      ? ((await runEffect(decodeInputFn(raw.input as never))) as Input)
+      : (raw.input as Input);
+    const prior_context = await decodeHistoryEntries(raw.prior_context ?? []);
+    const history = await decodeHistoryEntries(raw.history ?? []);
+
+    let phase = raw.phase as RunState<Input, Output>["phase"];
+    if (
+      decodeOutputFn &&
+      Predicate.isObject(raw.phase) &&
+      "Settled" in raw.phase &&
+      Predicate.isObject(raw.phase.Settled["0"]) &&
+      "Completed" in raw.phase.Settled["0"]
+    ) {
+      const decodedOutput = (await runEffect(
+        decodeOutputFn(raw.phase.Settled["0"].Completed["0"] as never),
+      )) as Output;
+      phase = { Settled: { "0": { Completed: { "0": decodedOutput } } } };
+    }
+
+    return {
+      ...raw,
+      input,
+      prior_context,
+      history,
+      phase,
+    };
+  };
 
   let runtimePromise: Promise<DraculaRuntime> | undefined;
   let driving: Promise<void> | null = null;
@@ -659,25 +768,36 @@ function makeAgentRuntime(
     if (driving) {
       queueSteer({ id, key, instruction });
       emitEvent(id, { kind: "steer_queued", text: instruction });
-      return callWasm<{ readonly state: Record<string, unknown>; readonly wake: WakeSchedule }>(
+      const res = await callWasm<{ readonly state: RunState<unknown, unknown>; readonly wake: WakeSchedule }>(
         "status",
         { id },
       );
+      return { state: await decodeRunState(res.state), wake: res.wake };
     }
-    const res = await callWasm<{ readonly state: Record<string, unknown>; readonly wake: WakeSchedule }>(
+    const res = await callWasm<{ readonly state: RunState<unknown, unknown>; readonly wake: WakeSchedule }>(
       "steer",
       { id, key, instruction },
     );
     emitEvent(id, { kind: "steer_queued", text: instruction });
     await armAlarm(res.wake);
-    return res;
+    return { state: await decodeRunState(res.state), wake: res.wake };
   };
+
+  const statusEffect = (id: string) =>
+    Effect.promise(async () => {
+      const res = await callWasm<{
+        readonly state: RunState<unknown, unknown>;
+        readonly wake: WakeSchedule;
+      }>("status", { id });
+      return { state: await decodeRunState(res.state), wake: res.wake };
+    });
 
   return {
     wake: Effect.promise(() => callWasm<WakeSchedule>("wake", {})),
     arm: (wake, clockOffsetMs = 0) => Effect.promise(() => armAlarm(wake, clockOffsetMs)),
     submit: (params) =>
       Effect.promise(async () => {
+        const encodedInput = await encodeInput(params.input);
         const whenBusy = params.whenBusy ?? "reject";
         const clockOffsetMs = params.clockOffsetMs ?? 0;
         if (driving && whenBusy === "steer") {
@@ -686,7 +806,7 @@ function makeAgentRuntime(
           });
           if (active.id) {
             const instruction =
-              typeof params.input === "string" ? params.input : JSON.stringify(params.input);
+              typeof encodedInput === "string" ? encodedInput : JSON.stringify(encodedInput);
             const steered = await steerAsync(active.id, params.key, instruction);
             return { id: active.id, wake: steered.wake, steered: true };
           }
@@ -700,7 +820,7 @@ function makeAgentRuntime(
           agent: binding,
           conversation: params.conversation,
           key: params.key,
-          input: params.input,
+          input: encodedInput,
           expires_at_ms: params.expiresAtMs ?? null,
           traceparent: params.traceparent ?? null,
           when_busy: whenBusy,
@@ -709,7 +829,7 @@ function makeAgentRuntime(
         await armAlarm(res.wake, clockOffsetMs);
         if (res.steered) {
           const instruction =
-            typeof params.input === "string" ? params.input : JSON.stringify(params.input);
+            typeof encodedInput === "string" ? encodedInput : JSON.stringify(encodedInput);
           emitEvent(res.id, { kind: "steer_queued", text: instruction });
         }
         if (params.drive !== false && res.wake.active) void kickDrive(clockOffsetMs);
@@ -719,13 +839,13 @@ function makeAgentRuntime(
     resolve: (id, callId, resolution, clockOffsetMs = 0) =>
       Effect.promise(async () => {
         await armAlarm({ ...(await callWasm<WakeSchedule>("wake", {})), active: true }, clockOffsetMs);
-        const res = await callWasm<{ readonly state: Record<string, unknown>; readonly wake: WakeSchedule }>(
+        const res = await callWasm<{ readonly state: RunState<unknown, unknown>; readonly wake: WakeSchedule }>(
           "resolve",
-          { id, call_id: callId, resolution },
+          { id, call_id: callId, resolution: Resolution.toWire(resolution) },
         );
         await armAlarm(res.wake, clockOffsetMs);
         if (res.wake.active) void kickDrive(clockOffsetMs);
-        return res;
+        return { state: await decodeRunState(res.state), wake: res.wake };
       }),
     deliverSignal: (id, name, key, value, clockOffsetMs = 0) =>
       Effect.promise(async () => {
@@ -739,7 +859,7 @@ function makeAgentRuntime(
       }),
     cancel: (id) =>
       Effect.promise(async () => {
-        const res = await callWasm<{ readonly state: Record<string, unknown>; readonly wake: WakeSchedule }>(
+        const res = await callWasm<{ readonly state: RunState<unknown, unknown>; readonly wake: WakeSchedule }>(
           "cancel",
           { id },
         );
@@ -747,17 +867,31 @@ function makeAgentRuntime(
         clearSteers(id);
         emitEvent(id, { kind: "cancelled" });
         await armAlarm(res.wake);
-        return res;
+        return { state: await decodeRunState(res.state), wake: res.wake };
       }),
-    status: (id) =>
-      Effect.promise(() =>
-        callWasm<{ readonly state: Record<string, unknown>; readonly wake: WakeSchedule }>(
-          "status",
-          { id },
-        ),
-      ),
+    status: statusEffect,
+    outcome: (id) => Effect.map(statusEffect(id), (res) => RunState.outcome(res.state)),
+    output: (id) =>
+      Effect.flatMap(statusEffect(id), (res) => {
+        const o = RunState.outcome(res.state);
+        switch (o._tag) {
+          case "Completed":
+            return Effect.succeed(o.value);
+          case "Running":
+            return Effect.fail(new RunOutputError({ runId: id, reason: "Waiting", detail: o.phase }));
+          case "Stopped":
+            return Effect.fail(new RunOutputError({ runId: id, reason: "Stopped", detail: o.reason }));
+          case "Failed":
+            return Effect.fail(new RunOutputError({ runId: id, reason: "Failed", detail: o.message }));
+          case "Cancelled":
+            return Effect.fail(new RunOutputError({ runId: id, reason: "Cancelled" }));
+        }
+      }),
     history: (conversation) =>
-      Effect.promise(() => callWasm<readonly unknown[]>("history", { conversation })),
+      Effect.promise(async () => {
+        const entries = await callWasm<readonly HistoryEntry<unknown>[]>("history", { conversation });
+        return decodeHistoryEntries(entries);
+      }),
     onAlarm: (clockOffsetMs = 0) =>
       Effect.promise(async () => {
         await armAlarm({ ...(await callWasm<WakeSchedule>("wake", {})), active: true }, clockOffsetMs);
@@ -773,14 +907,19 @@ function makeAgentRuntime(
 
 function buildAgentRuntimeEffect<
   Tools extends Record<string, AiTool.Any>,
-  Subagents extends Record<string, SubagentDefinition<any>>,
+  Subagents extends Record<string, SubagentDefinition<any, any, any>>,
+  InputSchema extends Schema.Constraint | undefined,
+  OutputSchema extends Schema.Constraint | undefined,
 >(
   defaultId: string,
-  config: AgentConfig<Tools, Subagents>,
+  config: AgentConfig<Tools, Subagents, InputSchema, OutputSchema>,
 ): Effect.Effect<
-  AgentRuntime,
+  AgentRuntime<SchemaType<InputSchema>, SchemaType<OutputSchema>>,
   never,
-  Storage | Model | ToolkitHandlersOf<NonNullable<AgentConfig<Tools, Subagents>["toolkit"]>> | SubagentHandlersOf<Subagents>
+  | Storage
+  | Model
+  | ToolkitHandlersOf<NonNullable<AgentConfig<Tools, Subagents, InputSchema, OutputSchema>["toolkit"]>>
+  | SubagentHandlersOf<Subagents>
 > {
   return Effect.gen(function* () {
     const storage = yield* Storage;
@@ -819,7 +958,7 @@ function buildAgentRuntimeEffect<
           const resolvedSub = yield* sub.toolkit;
           toolkits.push(resolvedSub as unknown as AiToolkit.WithHandler<Record<string, AiTool.Any>>);
           for (const tool of Object.values(resolvedSub.tools)) {
-            subWireTools.push(compileAiToolSpec(tool));
+            subWireTools.push(compileAiToolSpec(tool as AiTool.Any));
           }
         }
         const subInputSchema = schemaToBloodJson(sub.inputSchema);
@@ -872,11 +1011,12 @@ function buildAgentRuntimeEffect<
       output_schema: schemaToBloodJson(config.outputSchema),
     };
 
-    return makeAgentRuntime(
+    return makeAgentRuntime<SchemaType<InputSchema>, SchemaType<OutputSchema>>(
       binding,
       toolkits,
       { caps, storage, model, compaction, hooks, authorizer, memory, tracer, progress },
       ctx,
+      { inputSchema: config.inputSchema, outputSchema: config.outputSchema },
     );
   }) as any;
 }
@@ -887,12 +1027,17 @@ export const Service =
   <
     const Id extends string,
     Tools extends Record<string, AiTool.Any> = Record<string, never>,
-    Subagents extends Record<string, SubagentDefinition<any>> = Record<string, never>,
+    Subagents extends Record<string, SubagentDefinition<any, any, any>> = Record<string, never>,
+    InputSchema extends Schema.Constraint | undefined = undefined,
+    OutputSchema extends Schema.Constraint | undefined = undefined,
   >(
     id: Id,
-    config: AgentConfig<Tools, Subagents>,
+    config: AgentConfig<Tools, Subagents, InputSchema, OutputSchema>,
   ) => {
-    const Base = Context.Service<Self, AgentRuntime>()(id);
+    const Base = Context.Service<
+      Self,
+      AgentRuntime<SchemaType<InputSchema>, SchemaType<OutputSchema>>
+    >()(id);
     abstract class AgentServiceClass extends Base {
       static readonly config = config;
       static readonly layer: Layer.Layer<
@@ -900,17 +1045,23 @@ export const Service =
         never,
         | Storage
         | Model
-        | ToolkitHandlersOf<NonNullable<AgentConfig<Tools, Subagents>["toolkit"]>>
+        | ToolkitHandlersOf<
+            NonNullable<AgentConfig<Tools, Subagents, InputSchema, OutputSchema>["toolkit"]>
+          >
         | SubagentHandlersOf<Subagents>
       > = Layer.effect(Base, buildAgentRuntimeEffect(id, config));
     }
     return AgentServiceClass;
   };
 
-/** Define a child subagent contract (accepts standard `effect/ai` `Toolkit`). */
-export function subagent<Tools extends Record<string, AiTool.Any> = Record<string, never>>(
-  def: SubagentDefinition<Tools>,
-): SubagentDefinition<Tools> {
+/** Define a child subagent contract (accepts standard `effect/ai` `Toolkit` & schemas). */
+export function subagent<
+  Tools extends Record<string, AiTool.Any> = Record<string, never>,
+  InputSchema extends Schema.Constraint | undefined = undefined,
+  OutputSchema extends Schema.Constraint | undefined = undefined,
+>(
+  def: SubagentDefinition<Tools, InputSchema, OutputSchema>,
+): SubagentDefinition<Tools, InputSchema, OutputSchema> {
   return def;
 }
 

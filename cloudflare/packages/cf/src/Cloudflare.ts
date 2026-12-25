@@ -14,6 +14,7 @@ import {
   type AgentRuntime,
   type DraculaSqlStorage,
   type ModelFetchRequest,
+  type ResolutionInput,
   type StorageService,
   type SubmitParams,
   type WasmSource,
@@ -137,8 +138,14 @@ export function workersAi(
  * Create a standard Cloudflare `DurableObject` class from a `@dracula/effect` `Agent.Service`
  * and its Effect `Layer` — no `extends`, no `override`, no `bindEffectAgent`.
  */
-export function toDurableObject<I, TEnv = Record<string, unknown>, E = never>(
-  agentTag: Context.Service<I, AgentRuntime>,
+export function toDurableObject<
+  I,
+  TEnv = Record<string, unknown>,
+  E = never,
+  Input = unknown,
+  Output = unknown,
+>(
+  agentTag: Context.Service<I, AgentRuntime<Input, Output>>,
   layer:
     | Layer.Layer<I, E, Storage>
     | ((env: TEnv, ctx: DurableObjectState) => Layer.Layer<I, E, Storage>),
@@ -185,7 +192,7 @@ export function toDurableObject<I, TEnv = Record<string, unknown>, E = never>(
       return this.#runtime.runPromise(Effect.flatMap(agentTag, (a) => a.wake));
     }
 
-    submit(params: SubmitParams) {
+    submit(params: SubmitParams<Input>) {
       return this.#runtime.runPromise(Effect.flatMap(agentTag, (a) => a.submit(params)));
     }
 
@@ -193,7 +200,7 @@ export function toDurableObject<I, TEnv = Record<string, unknown>, E = never>(
       return this.#runtime.runPromise(Effect.flatMap(agentTag, (a) => a.steer(id, key, instruction)));
     }
 
-    resolve(id: string, callId: string, resolution: Record<string, unknown>) {
+    resolve(id: string, callId: string, resolution: ResolutionInput) {
       return this.#runtime.runPromise(
         Effect.flatMap(agentTag, (a) => a.resolve(id, callId, resolution)),
       );
@@ -211,6 +218,14 @@ export function toDurableObject<I, TEnv = Record<string, unknown>, E = never>(
 
     status(id: string) {
       return this.#runtime.runPromise(Effect.flatMap(agentTag, (a) => a.status(id)));
+    }
+
+    outcome(id: string) {
+      return this.#runtime.runPromise(Effect.flatMap(agentTag, (a) => a.outcome(id)));
+    }
+
+    output(id: string) {
+      return this.#runtime.runPromise(Effect.flatMap(agentTag, (a) => a.output(id)));
     }
 
     history(conversation: string) {

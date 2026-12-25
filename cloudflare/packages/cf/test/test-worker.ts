@@ -21,6 +21,7 @@ import {
   toDurableObject,
   type CompactionInput,
   type FailureReport,
+  type ResolutionInput,
   type SpanRecord,
 } from "../src/index.ts";
 
@@ -135,9 +136,9 @@ export class OpsAgentDO extends DurableObject {
   #offset = 0;
   readonly spans: SpanRecord[] = [];
   readonly hanging = Promise.withResolvers<void>();
-  readonly #runtime: ManagedRuntime.ManagedRuntime<OpsAgent>;
+  readonly #runtime: ManagedRuntime.ManagedRuntime<OpsAgent, never>;
 
-  constructor(ctx: DurableObjectState, env: unknown) {
+  constructor(ctx: DurableObjectState, env: any) {
     super(ctx, env);
     this.#offset = ctx.storage.kv.get<number>("offset") ?? 0;
 
@@ -228,7 +229,7 @@ export class OpsAgentDO extends DurableObject {
     return this.#runtime.runPromise(Effect.flatMap(OpsAgent, (a) => a.submit(params)));
   }
 
-  resolve(id: string, callId: string, resolution: Record<string, unknown>) {
+  resolve(id: string, callId: string, resolution: ResolutionInput) {
     return this.#runtime.runPromise(
       Effect.flatMap(OpsAgent, (a) => a.resolve(id, callId, resolution, this.#offset)),
     );

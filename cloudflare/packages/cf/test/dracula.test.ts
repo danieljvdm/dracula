@@ -1,6 +1,7 @@
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
+import { Resolution, RunState } from "../src/index.ts";
 import type { LayeredAgentDO, OpsAgentDO } from "./test-worker.ts";
 
 const typedEnv = env as unknown as {
@@ -11,14 +12,14 @@ const typedEnv = env as unknown as {
 const freshOps = () => typedEnv.OPS.get(typedEnv.OPS.newUniqueId());
 const freshLayered = () => typedEnv.LAYERED.get(typedEnv.LAYERED.newUniqueId());
 
-function completedValue(state: Record<string, unknown>): unknown {
-  const phase = state.phase as Record<string, Record<string, Record<string, Record<string, unknown>>>>;
-  return phase?.Settled?.["0"]?.Completed?.["0"];
+function completedValue(state: RunState<unknown, unknown>): unknown {
+  const o = RunState.outcome(state);
+  return o._tag === "Completed" ? o.value : undefined;
 }
 
-function failedReason(state: Record<string, unknown>): unknown {
-  const phase = state.phase as Record<string, Record<string, Record<string, Record<string, unknown>>>>;
-  return phase?.Settled?.["0"]?.Failed?.["0"];
+function failedReason(state: RunState<unknown, unknown>): unknown {
+  const o = RunState.outcome(state);
+  return o._tag === "Failed" ? o.message : undefined;
 }
 
 describe("@dracula/effect + @dracula/cf — effect/ai Toolkits & Blood Wasm DO runtime", () => {
@@ -159,9 +160,11 @@ describe("@dracula/effect + @dracula/cf — effect/ai Toolkits & Blood Wasm DO r
     const out = await runInDurableObject(stub, async (inst: OpsAgentDO) => {
       await inst.waitIdle();
       expect(inst.sideEffects()).toBe(1);
-      await inst.resolve(id, "m1", {
-        Reconcile: { "0": { call_id: "m1", value: "confirmed", is_error: false } },
-      });
+      await inst.resolve(
+        id,
+        "m1",
+        Resolution.reconcile({ call_id: "m1", value: "confirmed", is_error: false }),
+      );
       await inst.waitIdle();
       return completedValue((await inst.status(id)).state);
     });

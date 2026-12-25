@@ -4,13 +4,13 @@ import { DurableObjectState } from "@alchemy.run/cloudflare/Workers/DurableObjec
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
-export interface ThreadSummary {
+export type ThreadSummary = {
   readonly id: string;
   readonly title: string;
   readonly repo: string;
   readonly status: string;
   readonly updated_at: number;
-}
+};
 
 export class RouterDO extends DurableObject<RouterDO>()(
   "RouterDO",

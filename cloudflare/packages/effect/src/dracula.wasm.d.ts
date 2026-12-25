@@ -1,4 +1,2 @@
-declare module "*.wasm" {
-  const wasmModule: WebAssembly.Module | string;
-  export default wasmModule;
-}
+declare const wasmModule: WebAssembly.Module;
+export default wasmModule;

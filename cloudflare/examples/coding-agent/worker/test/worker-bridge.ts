@@ -6,7 +6,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import entrypoint from "../src/index.ts";
 
 const stack = { name: "DraculaCodingAgent", stage: "test" };
-const makeDO = makeDurableObjectBridge(DurableObject, { entrypoint, stack });
+const makeDO = makeDurableObjectBridge(DurableObject, { entrypoint: entrypoint as any, stack });
 const INNER = Symbol("alchemy.do.inner");
 
 // `@cloudflare/vitest-plugin` requires DO RPC methods to exist on `Cls.prototype` rather than
@@ -15,7 +15,7 @@ function bridgeDO(className: string, methods: readonly string[]) {
   const Bridge = makeDO(className);
   class TestDO extends DurableObject {
     readonly [INNER]: Record<string, (...a: unknown[]) => unknown>;
-    constructor(state: DurableObjectState, env: unknown) {
+    constructor(state: DurableObjectState, env: any) {
       super(state, env);
       this[INNER] = new (Bridge as any)(state, env);
     }

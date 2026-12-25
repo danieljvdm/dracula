@@ -47,6 +47,7 @@ import {
   type DraculaRuntime,
   type DraculaStorageStats,
   type ModelFetchRequest,
+  type ResolutionInput,
   type SubmitParams,
 } from "@dracula/effect";
 import { storageFromState, type CloudflareStorageOptions } from "./Cloudflare.ts";
@@ -92,7 +93,9 @@ export function storageLayer(
 }
 
 /** Standard Effect RPC + alarm + WebSocket handlers backed by a Dracula `AgentRuntime`. */
-export function agentHandlers(agent: AgentRuntime) {
+export function agentHandlers<Input = unknown, Output = unknown>(
+  agent: AgentRuntime<Input, Output>,
+) {
   return {
     fetch: Effect.gen(function* () {
       const req = yield* HttpServerRequest.HttpServerRequest;
@@ -105,14 +108,15 @@ export function agentHandlers(agent: AgentRuntime) {
     }),
     alarm: () => agent.onAlarm(),
     wake: () => agent.wake,
-    submit: (params: SubmitParams) => agent.submit(params),
+    submit: (params: SubmitParams<Input>) => agent.submit(params),
     steer: (id: string, key: string, instruction: string) => agent.steer(id, key, instruction),
-    resolve: (id: string, callId: string, resolution: Record<string, unknown>) =>
+    resolve: (id: string, callId: string, resolution: ResolutionInput) =>
       agent.resolve(id, callId, resolution),
     deliverSignal: (id: string, name: string, key: string, value: unknown) =>
       agent.deliverSignal(id, name, key, value),
     cancel: (id: string) => agent.cancel(id),
     status: (id: string) => agent.status(id),
+    outcome: (id: string) => agent.outcome(id),
     history: (conversation: string) => agent.history(conversation),
     waitIdle: () => agent.waitIdle,
     stats: () => agent.storageStats,
@@ -124,11 +128,17 @@ export function agentHandlers(agent: AgentRuntime) {
  * Build the inner per-instance Effect for an Alchemy `Cloudflare.DurableObject`, wiring fallback
  * heartbeat alarms, Blood SQLite schema init, and Dracula's standard RPC + alarm + WebSocket handlers.
  */
-export function handlers<I, E, Extra extends Record<string, unknown> = Record<never, never>>(
-  agentTag: Context.Service<I, AgentRuntime>,
+export function handlers<
+  I,
+  E,
+  Input = unknown,
+  Output = unknown,
+  Extra extends Record<string, unknown> = Record<never, never>,
+>(
+  agentTag: Context.Service<I, AgentRuntime<Input, Output>>,
   agentLayer: Layer.Layer<I, E, Storage>,
   state: DurableObjectState["Service"],
-  extra?: Extra | ((agent: AgentRuntime) => Extra),
+  extra?: Extra | ((agent: AgentRuntime<Input, Output>) => Extra),
   options: CloudflareStorageOptions = {},
 ) {
   const fullLayer = Layer.provide(agentLayer, fromDurableObjectState(state, options));
@@ -155,8 +165,8 @@ export function handlers<I, E, Extra extends Record<string, unknown> = Record<ne
 /**
  * One-liner two-stage Alchemy `Cloudflare.DurableObject` implementation for `@dracula/effect` agents.
  */
-export function durableObject<I, E = never>(
-  agentTag: Context.Service<I, AgentRuntime>,
+export function durableObject<I, E = never, Input = unknown, Output = unknown>(
+  agentTag: Context.Service<I, AgentRuntime<Input, Output>>,
   agentLayer: Layer.Layer<I, E, Storage>,
   options: CloudflareStorageOptions = {},
 ) {
