@@ -1,0 +1,263 @@
+/// W3C Trace Context propagation and typed OpenTelemetry-compatible tracing effect (`Tracer`).
+/// `TraceContext` persists in `Accepted` across DO alarms and child subagent spawns (`child_span`),
+/// while `Model.Traced` and `Tools.Traced` compose as standard Blood effect middleware layers.
+namespace agent
+
+/// W3C Trace Context (`traceparent` + optional `tracestate`).
+@derive(std.Json, Eq)
+pub struct TraceContext {
+    /// 32 lowercase hex characters (16-byte trace ID).
+    pub trace_id: str
+    /// 16 lowercase hex characters (8-byte parent span ID).
+    pub span_id: str
+    /// W3C trace flags (`0x01` = sampled).
+    pub trace_flags: u8 = 1
+    /// Optional W3C `tracestate` header value.
+    pub trace_state: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct SpanAttr {
+    pub key: str
+    pub value: str
+}
+
+/// Completed span emitted to a `Tracer` layer.
+@derive(std.Json, Eq)
+pub struct SpanRecord {
+    pub name: str
+    pub trace_id: str
+    pub span_id: str
+    pub parent_span_id: Option<str> = .None
+    pub start_ms: u64
+    pub end_ms: u64
+    pub ok: bool = true
+    pub error: Option<str> = .None
+    pub attributes: Vec<SpanAttr> = []
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+priv fn bytes_to_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(hex_nibble(b >> 4))
+        out.push_byte(hex_nibble(b & 0x0Fu8))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_lower_hex(s: str, expected_len: u64) -> bool {
+    if s.len() != expected_len { return false }
+    let all_zero = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+        if b != '0' { all_zero = false }
+    }
+    !all_zero
+}
+
+priv fn parse_hex_byte(s: str) -> Option<u8> {
+    if s.len() != 2 { return .None }
+    let hi = hex_val(s.byte(0))?
+    let lo = hex_val(s.byte(1))?
+    .Some((hi << 4) | lo)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(10u8 + (b - 'a')) }
+    else if b >= 'A' && b <= 'F' { .Some(10u8 + (b - 'A')) }
+    else { .None }
+}
+
+priv fn random_hex(byte_len: u64) -> str needs { std.sys.Random } fails { StoreError } {
+    let raw = std.sys.Random.bytes(byte_len) catch {
+        std.os.Errno { .. } => fail .Unavailable("random source unavailable")
+    }
+    bytes_to_hex(raw)
+}
+
+/// Generate a fresh root W3C `TraceContext`.
+pub fn TraceContext.new_root() -> TraceContext needs { std.sys.Random } fails { StoreError } {
+    .{ trace_id: random_hex(16)?, span_id: random_hex(8)?, trace_flags: 1u8 }
+}
+
+/// Derive a child span keeping `trace_id`, `trace_flags`, and `trace_state`.
+pub fn TraceContext.child_span(tc: TraceContext) -> TraceContext needs { std.sys.Random } fails { StoreError } {
+    .{
+        trace_id: tc.trace_id.clone()
+        span_id: random_hex(8)?
+        trace_flags: tc.trace_flags
+        trace_state: tc.trace_state.clone()
+    }
+}
+
+/// Format as a W3C `traceparent` header (`00-<trace_id>-<span_id>-<flags>`).
+pub fn TraceContext.traceparent(tc: TraceContext) -> str {
+    let flags_hex = bytes_to_hex([tc.trace_flags])
+    "00-${tc.trace_id}-${tc.span_id}-$flags_hex"
+}
+
+/// Parse and validate a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
+pub fn TraceContext.parse_traceparent(header: str) -> TraceContext fails { Error } {
+    let trimmed = header.trim()
+    let parts = trimmed.split("-")
+    if parts.len() != 4 || parts[0] != "00" {
+        fail .Input("invalid traceparent header")
+    }
+    let trace_id = ascii_lower(parts[1])
+    let span_id = ascii_lower(parts[2])
+    if !is_lower_hex(trace_id, 32) || !is_lower_hex(span_id, 16) {
+        fail .Input("invalid trace_id or span_id in traceparent")
+    }
+    let .Some(flags) = parse_hex_byte(parts[3]) else {
+        fail .Input("invalid trace flags in traceparent")
+    }
+    .{ trace_id, span_id, trace_flags: flags }
+}
+
+/// Typed tracing effect service. Provide `Tracer.None`, a host OTLP exporter, or a test collector.
+pub shareable service Tracer {
+    fn record(span: SpanRecord)
+}
+
+pub layer Tracer.None: Tracer {
+    fn record(_span: SpanRecord) {}
+}
+
+priv fn span_ids(trace: Option<TraceContext>) -> (str, str, Option<str>) needs { std.sys.Random } {
+    let sid = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => std.Vec.filled<u8>(8, 1u8) }
+    let span_id = bytes_to_hex(sid)
+    match trace {
+        .Some(tc) => (tc.trace_id.clone(), span_id, .Some(tc.span_id.clone()))
+        .None => {
+            let tid = std.sys.Random.bytes(16) catch {
+                std.os.Errno { .. } => std.Vec.filled<u8>(16, 1u8)
+            }
+            (bytes_to_hex(tid), span_id, .None)
+        }
+    }
+}
+
+/// Effect middleware layer that wraps any `Model` and emits a `SpanRecord` to `Tracer` per turn.
+pub layer Model.Traced: Model needs { Model, Tracer, std.sys.Clock, std.sys.Random } {
+    fn is_local() -> bool { Model.is_local() }
+    fn can_defer() -> bool { Model.can_defer() }
+    fn finish(ticket: Ticket, output_schema: std.json.Value) -> Vec<ModelEvent> fails { ModelError } {
+        Model.finish(ticket, output_schema)?
+    }
+    fn stream(request: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        let start_ms = now_ms()
+        let (trace_id, span_id, parent_span_id) = span_ids(request.trace)
+        let res = try Model.stream(request)
+        let end_ms = now_ms()
+        let (ok, err_msg) = match res {
+            .Ok(_) => (true, Option<str>.None)
+            .Err(.Config(m)) => (false, Option<str>.Some("config: $m"))
+            .Err(.Request(m)) => (false, Option<str>.Some("request: $m"))
+            .Err(.Unavailable(m)) => (false, Option<str>.Some("unavailable: $m"))
+        }
+        Tracer.record(.{
+            name: "dracula.model"
+            trace_id
+            span_id
+            parent_span_id
+            start_ms
+            end_ms
+            ok
+            error: err_msg
+            attributes: [
+                .{ key: "dracula.run_id", value: request.run_id.to_owned() }
+                .{ key: "gen_ai.request.model", value: request.binding.config.model.clone() }
+                .{ key: "dracula.turn", value: "${request.turn}" }
+            ]
+        })
+        match move res {
+            .Ok(events) => events
+            .Err(e) => fail e
+        }
+    }
+    fn cleanup(run_id: str) fails { ModelError } { Model.cleanup(run_id)? }
+}
+
+/// Effect middleware layer that wraps any `Tools` and emits a `SpanRecord` to `Tracer` per tool call.
+pub layer Tools.Traced: Tools needs { Tools, Tracer, std.sys.Clock, std.sys.Random } {
+    fn is_local() -> bool { Tools.is_local() }
+    fn can_defer(spec: ToolSpec) -> bool { Tools.can_defer(spec) }
+    fn finish(ctx: ToolContext) -> ToolOutput fails { ToolError, std.json.Bad } {
+        Tools.finish(ctx)?
+    }
+    fn validate(call: ToolCall, spec: ToolSpec) fails { ToolError, std.json.Bad } {
+        Tools.validate(call, spec)?
+    }
+    fn execute(ctx: ToolContext) -> ToolOutput fails { ToolError, std.json.Bad } {
+        let start_ms = now_ms()
+        let parsed_trace: Option<TraceContext> = if ctx.traceparent.is_empty() {
+            .None
+        } else {
+            try TraceContext.parse_traceparent(ctx.traceparent)
+        }
+        let (trace_id, span_id, parent_span_id) = span_ids(parsed_trace)
+        let attrs: Vec<SpanAttr> = [
+            .{ key: "dracula.run_id", value: ctx.run_id.to_owned() }
+            .{ key: "dracula.tool.name", value: ctx.call.name.clone() }
+            .{ key: "dracula.tool.call_id", value: ctx.call.id.clone() }
+        ]
+        try {
+            let out = Tools.execute(ctx)?
+            let is_err = out is .Failed(_)
+            Tracer.record(.{
+                name: "dracula.tool", trace_id: trace_id.clone(), span_id: span_id.clone(), parent_span_id: parent_span_id.clone(),
+                start_ms, end_ms: now_ms(), ok: !is_err,
+                error: if is_err { .Some("tool_failed") } else { .None },
+                attributes: attrs.clone()
+            })
+            out
+        } catch {
+            ToolError.Rejected(m) => {
+                Tracer.record(.{
+                    name: "dracula.tool", trace_id, span_id, parent_span_id,
+                    start_ms, end_ms: now_ms(), ok: false, error: .Some("rejected: $m"), attributes: attrs
+                })
+                fail ToolError.Rejected(m)
+            }
+            ToolError.Failed(m) => {
+                Tracer.record(.{
+                    name: "dracula.tool", trace_id, span_id, parent_span_id,
+                    start_ms, end_ms: now_ms(), ok: false, error: .Some("failed: $m"), attributes: attrs
+                })
+                fail ToolError.Failed(m)
+            }
+            e => {
+                Tracer.record(.{
+                    name: "dracula.tool", trace_id, span_id, parent_span_id,
+                    start_ms, end_ms: now_ms(), ok: false, error: .Some("bad_json"), attributes: attrs
+                })
+                fail e
+            }
+        }
+    }
+    fn cleanup(ctx: ToolContext) fails { ToolError } { Tools.cleanup(ctx)? }
+}
+
+test "W3C TraceContext parses, formats, and derives child spans cleanly" {
+    let header = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let tc = TraceContext.parse_traceparent(header)?
+    assert tc.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert tc.span_id == "00f067aa0ba902b7"
+    assert tc.trace_flags == 1
+    assert tc.traceparent() == header
+    assert (try TraceContext.parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")).is_err()
+
+    provide { std.sys.Host } {
+        let child = tc.child_span()?
+        assert child.trace_id == tc.trace_id
+        assert child.span_id != tc.span_id
+        assert child.span_id.len() == 16
+    }
+}

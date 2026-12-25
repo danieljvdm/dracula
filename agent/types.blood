@@ -50,6 +50,8 @@ pub struct ModelConfig {
     pub temperature: Option<f64> = .None
     /// Non-secret identity of the provider and route.
     pub route: str = "scripted"
+    /// Optional reasoning effort hint (e.g. "low", "medium", "high").
+    pub reasoning_effort: Option<str> = .None
 }
 
 @derive(std.Json, Eq)
@@ -57,6 +59,16 @@ pub enum RetryPolicy { Never, ReadOnly, Idempotent(str) }
 
 @derive(Copy, std.Json, Eq)
 pub enum Execution { Parallel, Sequential }
+
+@derive(Copy, std.Json, Eq)
+pub enum Retain { Head, Tail }
+
+@derive(Copy, std.Json, Eq)
+pub struct OutputLimits {
+    pub max_bytes: Option<u64> = .None
+    pub max_lines: Option<u64> = .None
+    pub retain: Retain = .Head
+}
 
 @derive(std.Json, Eq)
 pub struct ToolSpec {
@@ -67,6 +79,20 @@ pub struct ToolSpec {
     pub retry: RetryPolicy = .Never
     pub execution: Execution = .Parallel
     pub requires_approval: bool = false
+    pub deferred: bool = false
+    pub group: str = ""
+    pub output_limits: Option<OutputLimits> = .None
+}
+
+/// Durable retry/backoff policy for transient model provider errors (`ModelError.Unavailable`,
+/// timeouts, or stream failures). Backoff waits checkpoint in `Phase.RetryWait` so hosts
+/// (including Cloudflare DOs) can sleep via alarm and survive evictions without losing progress.
+@derive(Copy, std.Json, Eq)
+pub struct ModelRetryPolicy {
+    pub max_retries: u64 = 0
+    pub initial_delay_ms: u64 = 500
+    pub max_delay_ms: u64 = 30_000
+    pub multiplier: u64 = 2
 }
 
 @derive(std.Json, Eq)
@@ -75,6 +101,7 @@ pub struct Agent {
     pub instructions: str = ""
     pub config: ModelConfig = .{}
     pub limits: Limits = .{}
+    pub retry: ModelRetryPolicy = .{}
     pub tools: Vec<ToolSpec> = []
     pub subagents: Vec<Subagent> = []
     pub context_window: Option<ContextWindow> = .None
@@ -115,7 +142,12 @@ pub enum HistoryEntry {
 }
 
 @derive(std.Json, Eq)
-pub enum WaitRequest { Input(str), Until(u64) }
+pub enum WaitRequest {
+    Input(str)
+    Until(u64)
+    /// Wait for a named external signal `(name, key)` or expire at `deadline_ms`.
+    Signal { name: str, key: str, deadline_ms: Option<u64> = .None }
+}
 
 @derive(std.Json, Eq)
 pub enum OperationStatus {
@@ -136,7 +168,13 @@ pub struct Operation {
     pub status: OperationStatus
 }
 
-pub enum Resolution { Approve(bool), Input(std.json.Value), Reconcile(ToolResult) }
+@derive(std.Json, Eq)
+pub enum Resolution {
+    Approve(bool)
+    Input(std.json.Value)
+    Signal { name: str, key: str, value: std.json.Value }
+    Reconcile(ToolResult)
+}
 
 @derive(Copy, std.Json, Eq)
 pub enum StopReason { ModelCalls, ToolCalls, Tokens, ActiveBudget, Expired }
@@ -150,7 +188,13 @@ pub enum Settlement {
 }
 
 @derive(std.Json, Eq)
-pub enum Phase { Ready, ModelInFlight, Tools, Settled(Settlement) }
+pub enum Phase {
+    Ready
+    ModelInFlight
+    Tools
+    RetryWait { attempt: u64, resume_at_ms: u64, reason: str }
+    Settled(Settlement)
+}
 
 @derive(std.Json, Eq)
 pub struct RunState {
@@ -163,6 +207,7 @@ pub struct RunState {
     pub generation: u64 = 0
     pub revision: u64 = 0
     pub phase: Phase = .Ready
+    pub retry_attempts: u64 = 0
     pub usage: Usage = .{}
     pub prior_context: Vec<HistoryEntry> = []
     pub history: Vec<HistoryEntry> = []
@@ -172,6 +217,8 @@ pub struct RunState {
     pub parent: Option<ParentRun> = .None
     pub children: Vec<AttachedChild> = []
     pub child_usage: Usage = .{}
+    pub trace: Option<TraceContext> = .None
+    priv trace_header: str = ""
     priv stored: Stored = .{}
 }
 

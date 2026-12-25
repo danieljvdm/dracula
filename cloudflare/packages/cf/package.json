@@ -1,0 +1,45 @@
+{
+  "name": "@dracula/cf",
+  "version": "0.3.0",
+  "description": "Effect v4 + Alchemy Cloudflare Durable Objects runtime for Dracula (Blood wasm32 + JSPI)",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./alchemy": {
+      "types": "./src/alchemy.ts",
+      "default": "./src/alchemy.ts"
+    }
+  },
+  "dependencies": {
+    "@dracula/effect": "file:../effect"
+  },
+  "peerDependencies": {
+    "@alchemy.run/cloudflare": "^2.0.0-beta.0",
+    "alchemy": "^2.0.0-beta.0",
+    "effect": "^4.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@alchemy.run/cloudflare": {
+      "optional": true
+    },
+    "alchemy": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@cloudflare/vitest-plugin": "1.11.3",
+    "@cloudflare/workers-types": "^5.0.0",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "^4.2.2",
+    "vitest": "4.1.12",
+    "wrangler": "^4.45.0"
+  },
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts"
+  }
+}

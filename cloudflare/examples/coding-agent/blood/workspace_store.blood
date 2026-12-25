@@ -1,0 +1,489 @@
+/// Pure-Blood virtual Git workspace stored durably in Dracula's `agent.Store` (DO SQLite).
+/// Supports checking out any public GitHub repository, lazily fetching and caching blobs,
+/// tracking edits/additions/deletions across evictions, and saving approved patch bundles.
+namespace coding_agent
+
+pub const COL_META: str = "ws_meta"
+pub const COL_TREE: str = "ws_tree"
+pub const COL_BASE: str = "ws_base"
+pub const COL_EDIT: str = "ws_edit"
+pub const COL_PATCH: str = "ws_patches"
+pub const WS_GROUP: str = "ws"
+
+@derive(std.Json, Eq)
+pub struct RepoMeta {
+    pub owner: str
+    pub repo: str
+    pub git_ref: str
+    pub sha: str
+    pub description: str = ""
+    pub default_branch: str = "main"
+    pub file_count: u64 = 0
+    pub preloaded_count: u64 = 0
+    pub checked_out_at_ms: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct TreeEntry {
+    pub path: str
+    pub size: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct EditRecord {
+    pub path: str
+    pub deleted: bool = false
+    pub content: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct SavedPatch {
+    pub name: str
+    pub repo: str
+    pub sha: str
+    pub created_at_ms: u64
+    pub files_changed: u64
+    pub diff: str
+}
+
+@derive(std.Json)
+pub struct CheckoutSummary {
+    pub repo: str
+    pub git_ref: str
+    pub sha: str
+    pub description: str
+    pub total_files: u64
+    pub preloaded_files: Vec<str>
+    pub sample_paths: Vec<str>
+}
+
+pub fn valid_slug(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 { return false }
+    if s.contains("..") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn valid_rel_path(p: str) -> bool {
+    if p.is_empty() || p.len() > 512 { return false }
+    if p.starts_with("/") || p.contains("..") || p.contains("\\") { return false }
+    true
+}
+
+pub fn normalize_path(p: str) -> str {
+    let trimmed = p.trim()
+    if trimmed.starts_with("./") { trimmed[2..trimmed.len()].clone() }
+    else if trimmed.starts_with("/") { trimmed[1..trimmed.len()].clone() }
+    else { trimmed.clone() }
+}
+
+priv struct MemWsRows { rows: Vec<agent.Record> = [] }
+
+pub layer WsStore.Memory: WsStore {
+    let state: Mutex<MemWsRows> = Mutex.new(.{})
+    fn read(collection: str, id: str) -> agent.Record fails { agent.StoreError } {
+        let row: Option<agent.Record> = state.with { mut data =>
+            for r in data.rows {
+                if r.collection == collection && r.id == id { return Option.Some(r.clone()) }
+            }
+            Option.None
+        }
+        let .Some(r) = row else { fail .NotFound }
+        r
+    }
+    fn scan(collection: str, group: Option<str>) -> Vec<agent.Record> fails { agent.StoreError } {
+        state.with { mut data =>
+            let out: Vec<agent.Record> = []
+            for r in data.rows {
+                if r.done || r.collection != collection { continue }
+                if group is .Some(g) && r.group != g { continue }
+                out.push(r.clone())
+            }
+            out
+        }
+    }
+    fn commit(t: agent.Transaction) fails { agent.StoreError } {
+        let res = state.with { mut data =>
+            try {
+                for w in t.writes {
+                    let slot = std.u64.MAX
+                    for j in 0..data.rows.len() {
+                        if data.rows[j].collection == w.record.collection && data.rows[j].id == w.record.id {
+                            slot = j
+                            break
+                        }
+                    }
+                    if w.expected is .Some(rev) {
+                        if slot == std.u64.MAX || data.rows[slot].revision != rev { fail agent.StoreError.Stale }
+                        data.rows[slot] = w.record.clone()
+                    } else {
+                        if slot != std.u64.MAX { fail agent.StoreError.Stale }
+                        data.rows.push(w.record.clone())
+                    }
+                }
+            }
+        }
+        if res is .Err(e) { fail e }
+    }
+}
+
+priv fn ws_put(collection: str, id: str, data: str, done: bool)
+    needs { WsStore } fails { agent.StoreError } {
+    let existing = try WsStore.read(collection, id)
+    let expected: Option<u64> = match existing {
+        .Ok(rec) => .Some(rec.revision)
+        .Err(.NotFound) => .None
+        .Err(e) => fail e
+    }
+    let rev = match expected {
+        .Some(r) => r + 1
+        .None => 1u64
+    }
+    WsStore.commit(.{
+        writes: [.{
+            record: .{
+                collection: collection.clone(),
+                id: id.clone(),
+                group: WS_GROUP.clone(),
+                revision: rev,
+                done,
+                data: data.clone(),
+            },
+            expected,
+        }],
+        entries: [],
+    })?
+}
+
+priv fn ws_read_active(collection: str, id: str) -> Option<str>
+    needs { WsStore } fails { agent.StoreError } {
+    let r = try WsStore.read(collection, id)
+    match r {
+        .Ok(rec) => if rec.done { .None } else { .Some(rec.data.clone()) }
+        .Err(.NotFound) => .None
+        .Err(e) => fail e
+    }
+}
+
+priv fn ws_clear_collection(collection: str) needs { WsStore } fails { agent.StoreError } {
+    let rows = WsStore.scan(collection, .Some(WS_GROUP.clone()))?
+    if rows.is_empty() { return }
+    let writes: Vec<agent.Write> = Vec.with_capacity(rows.len())
+    for rec in rows {
+        writes.push(.{
+            record: .{
+                collection: rec.collection.clone(),
+                id: rec.id.clone(),
+                group: rec.group.clone(),
+                revision: rec.revision + 1,
+                done: true,
+                data: "",
+            },
+            expected: .Some(rec.revision),
+        })
+    }
+    WsStore.commit(.{ writes, entries: [] })?
+}
+
+pub fn ws_get_meta() -> Option<RepoMeta> needs { WsStore } fails { agent.StoreError } {
+    let .Some(raw) = ws_read_active(COL_META, "active")? else { return .None }
+    let r = try std.json.decode<RepoMeta>(raw)
+    match r {
+        .Ok(m) => .Some(m)
+        .Err(std.json.Bad { .. }) => .None
+    }
+}
+
+pub fn ws_get_tree() -> Vec<TreeEntry> needs { WsStore } fails { agent.StoreError } {
+    let .Some(raw) = ws_read_active(COL_TREE, "manifest")? else { return [] }
+    std.json.decode<Vec<TreeEntry>>(raw) catch { std.json.Bad { .. } => [] }
+}
+
+pub fn ws_get_edit(path: str) -> Option<EditRecord> needs { WsStore } fails { agent.StoreError } {
+    let .Some(raw) = ws_read_active(COL_EDIT, path)? else { return .None }
+    let r = try std.json.decode<EditRecord>(raw)
+    match r {
+        .Ok(e) => .Some(e)
+        .Err(std.json.Bad { .. }) => .None
+    }
+}
+
+pub fn ws_list_edits() -> Vec<EditRecord> needs { WsStore } fails { agent.StoreError } {
+    let rows = WsStore.scan(COL_EDIT, .Some(WS_GROUP.clone()))?
+    let out: Vec<EditRecord> = []
+    for rec in rows {
+        let decoded = try std.json.decode<EditRecord>(rec.data)
+        if decoded is .Ok(e) { out.push(e) }
+    }
+    out
+}
+
+pub fn ws_list_patches() -> Vec<SavedPatch> needs { WsStore } fails { agent.StoreError } {
+    let rows = WsStore.scan(COL_PATCH, .Some(WS_GROUP.clone()))?
+    let out: Vec<SavedPatch> = []
+    for rec in rows {
+        let decoded = try std.json.decode<SavedPatch>(rec.data)
+        if decoded is .Ok(p) { out.push(p) }
+    }
+    out
+}
+
+pub fn ws_save_patch(patch: SavedPatch) needs { WsStore } fails { agent.StoreError } {
+    ws_put(COL_PATCH, patch.name, std.json.encode(patch), false)?
+}
+
+pub fn ws_get_base(path: str) -> Option<str> needs { WsStore } fails { agent.StoreError } {
+    ws_read_active(COL_BASE, path)?
+}
+
+pub fn ws_list_cached_bases() -> Vec<agent.Record> needs { WsStore } fails { agent.StoreError } {
+    WsStore.scan(COL_BASE, .Some(WS_GROUP.clone()))?
+}
+
+priv fn is_likely_text(path: str) -> bool {
+    let lower = ascii_lower_str(path)
+    if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif") || lower.ends_with(".webp") || lower.ends_with(".ico")
+        || lower.ends_with(".wasm") || lower.ends_with(".pdf") || lower.ends_with(".zip")
+        || lower.ends_with(".tar") || lower.ends_with(".gz") || lower.ends_with(".woff")
+        || lower.ends_with(".woff2") || lower.ends_with(".ttf") || lower.ends_with(".mp4")
+        || lower.ends_with(".sqlite") || lower.ends_with(".lockb") {
+        return false
+    }
+    true
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        out.push_byte(lo)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn tree_contains(tree: [TreeEntry], path: str) -> bool {
+    for entry in tree {
+        if entry.path == path { return true }
+    }
+    false
+}
+
+/// Fetch a file from `raw.githubusercontent.com` and cache it durably in `ws_base`.
+pub fn ws_ensure_base(meta: RepoMeta, path: str) -> Result<str, str>
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    if ws_get_base(path)? is .Some(cached) {
+        return .Ok(cached)
+    }
+    let url = "https://raw.githubusercontent.com/${meta.owner}/${meta.repo}/${meta.sha}/$path"
+    let r = try HttpGet.get(url, 262_144u64)
+    let fetched = match r {
+        .Ok(body) => body
+        .Err(.Failed(msg)) => return .Err("failed to fetch $path: $msg")
+    }
+    ws_put(COL_BASE, path, fetched, false)?
+    .Ok(fetched)
+}
+
+/// Read the effective working-tree content of `path` (edited version if modified, else base).
+pub fn ws_read_effective(path: str) -> Result<str, str>
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let norm = normalize_path(path)
+    if !valid_rel_path(norm) { return .Err("invalid file path: $path") }
+    if ws_get_edit(norm)? is .Some(edit) {
+        if edit.deleted { return .Err("file was deleted in workspace: $norm") }
+        return .Ok(edit.content)
+    }
+    let .Some(meta) = ws_get_meta()? else {
+        return .Err("no repository is checked out yet; call repo_checkout first")
+    }
+    let tree = ws_get_tree()?
+    if !tree_contains(tree, norm) {
+        return .Err("file not found in checked-out repo ${meta.owner}/${meta.repo}: $norm")
+    }
+    ws_ensure_base(meta, norm)?
+}
+
+/// Write or update a file in the durable workspace, ensuring its base blob is cached first if tracked.
+pub fn ws_write_edit(path: str, content: str) -> Result<str, str>
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let norm = normalize_path(path)
+    if !valid_rel_path(norm) { return .Err("invalid file path: $path") }
+    if ws_get_meta()? is .Some(meta) {
+        let tree = ws_get_tree()?
+        if tree_contains(tree, norm) {
+            let _ = ws_ensure_base(meta, norm)?
+        }
+    }
+    let rec = EditRecord { path: norm.clone(), deleted: false, content: content.clone() }
+    ws_put(COL_EDIT, norm, std.json.encode(rec), false)?
+    .Ok(norm)
+}
+
+/// Revert a modified or added file back to the checked-out base state.
+pub fn ws_revert_edit(path: str) -> Result<bool, str>
+    needs { WsStore } fails { agent.StoreError } {
+    let norm = normalize_path(path)
+    if !valid_rel_path(norm) { return .Err("invalid file path: $path") }
+    if ws_get_edit(norm)?.is_none() { return .Ok(false) }
+    ws_put(COL_EDIT, norm, "", true)?
+    .Ok(true)
+}
+
+priv fn preload_priority(path: str, prefix: str) -> u64 {
+    let lo = ascii_lower_str(path)
+    if !prefix.is_empty() && path.starts_with(prefix) { return 100 }
+    if lo == "readme.md" || lo == "agents.md" || lo == "claude.md" { return 95 }
+    if lo == "package.json" || lo == "cargo.toml" || lo == "workspace.blood" || lo == "makefile" || lo == "pyproject.toml" || lo == "go.mod" {
+        return 90
+    }
+    if !path.contains("/") { return 70 }
+    if path.starts_with("src/") || path.starts_with("agent/") || path.starts_with("lib/") { return 60 }
+    20
+}
+
+@derive(Copy)
+priv struct PreloadCandidate { index: u64, priority: u64 }
+
+pub struct CheckoutParams {
+    pub owner: str
+    pub repo: str
+    pub git_ref: str = ""
+    pub prefix: str = ""
+    pub max_preload: u64 = 12
+}
+
+/// Check out a public GitHub repository into the durable workspace.
+pub fn ws_checkout(params: CheckoutParams, now_ms: u64)
+    -> Result<CheckoutSummary, str> needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let owner = params.owner
+    let repo = params.repo
+    let git_ref = params.git_ref
+    let prefix = params.prefix
+    let max_preload = params.max_preload
+    if !valid_slug(owner) || !valid_slug(repo) {
+        return .Err("invalid GitHub owner or repo name")
+    }
+    let meta_url = "https://api.github.com/repos/$owner/$repo"
+    let meta_res = try HttpGet.get(meta_url, 262_144u64)
+    let meta_raw = match meta_res {
+        .Ok(body) => body
+        .Err(.Failed(msg)) => return .Err("GitHub repo lookup failed: $msg")
+    }
+    let meta_json = std.json.Value.parse(meta_raw) catch {
+        std.json.Bad { .. } => return .Err("unreadable GitHub repo metadata")
+    }
+    let default_branch = match meta_json.get_view("default_branch") {
+        .Some(.Str(b)) => b.clone()
+        _ => "main"
+    }
+    let description = match meta_json.get_view("description") {
+        .Some(.Str(d)) => d.clone()
+        _ => ""
+    }
+    let target_ref = if git_ref.trim().is_empty() { default_branch.clone() } else { git_ref.trim().clone() }
+
+    let tree_url = "https://api.github.com/repos/$owner/$repo/git/trees/$target_ref?recursive=1"
+    let tree_res = try HttpGet.get(tree_url, 4_194_304u64)
+    let tree_raw = match tree_res {
+        .Ok(body) => body
+        .Err(.Failed(msg)) => return .Err("GitHub git tree fetch failed for $target_ref: $msg")
+    }
+    let tree_json = std.json.Value.parse(tree_raw) catch {
+        std.json.Bad { .. } => return .Err("unreadable GitHub git tree response")
+    }
+    let sha = match tree_json.get_view("sha") {
+        .Some(.Str(s)) => s.clone()
+        _ => target_ref.clone()
+    }
+    let entries: Vec<TreeEntry> = []
+    if tree_json.get_view("tree") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            if arr.at_view(i) is .Some(item) {
+                let kind = match item.get_view("type") {
+                    .Some(.Str(k)) => k.clone()
+                    _ => ""
+                }
+                if kind != "blob" { continue }
+                let p = match item.get_view("path") {
+                    .Some(.Str(ps)) => ps.clone()
+                    _ => continue
+                }
+                if !valid_rel_path(p) { continue }
+                let sz = match item.get_view("size") {
+                    .Some(v) => v.as_u64() ?? 0u64
+                    .None => 0u64
+                }
+                entries.push(.{ path: p, size: sz })
+            }
+        }
+    }
+
+    // Reset previous workspace state before writing the new checkout.
+    ws_clear_collection(COL_EDIT)?
+    ws_clear_collection(COL_BASE)?
+
+    let cap_preload = std.num.min(max_preload, 20u64)
+    let norm_prefix = normalize_path(prefix)
+    let candidates: Vec<PreloadCandidate> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.size > 48_000 || !is_likely_text(e.path) { continue }
+        let prio = preload_priority(e.path, norm_prefix)
+        candidates.push(.{ index: i, priority: prio })
+    }
+    // Sort top candidates by descending priority (partial insertion sort).
+    for i in 1..candidates.len() {
+        let j = i
+        while j > 0 && candidates[j].priority > candidates[j - 1].priority {
+            let tmp = candidates[j - 1]
+            candidates[j - 1] = candidates[j]
+            candidates[j] = tmp
+            j -= 1
+        }
+    }
+
+    let preloaded: Vec<str> = []
+    let take = std.num.min(cap_preload, candidates.len())
+    let meta_for_fetch = RepoMeta {
+        owner: owner.clone(),
+        repo: repo.clone(),
+        git_ref: target_ref.clone(),
+        sha: sha.clone(),
+        description: description.clone(),
+        default_branch: default_branch.clone(),
+        file_count: entries.len(),
+        preloaded_count: 0,
+        checked_out_at_ms: now_ms,
+    }
+    for k in 0..take {
+        let p = entries[candidates[k].index].path.clone()
+        if ws_ensure_base(meta_for_fetch, p)? is .Ok(_) {
+            preloaded.push(p)
+        }
+    }
+
+    let final_meta = RepoMeta { preloaded_count: preloaded.len(), ..meta_for_fetch }
+    ws_put(COL_META, "active", std.json.encode(final_meta), false)?
+    ws_put(COL_TREE, "manifest", std.json.encode(entries), false)?
+
+    let sample: Vec<str> = []
+    let sample_take = std.num.min(40u64, entries.len())
+    for i in 0..sample_take { sample.push(entries[i].path.clone()) }
+
+    .Ok(CheckoutSummary {
+        repo: "$owner/$repo",
+        git_ref: target_ref,
+        sha,
+        description,
+        total_files: entries.len(),
+        preloaded_files: preloaded,
+        sample_paths: sample,
+    })
+}

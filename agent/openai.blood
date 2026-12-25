@@ -167,6 +167,16 @@ pub fn body_into(api: Api, q: agent.ModelRequest, mut dst: std.bytes.Bytes) fail
     w.field_bool("stream", true)
     w.field_bool("store", false)
     if q.binding.config.temperature is .Some(t) { w.field_f64("temperature", t) }
+    if q.binding.config.reasoning_effort is .Some(effort) {
+        if responses {
+            w.key("reasoning")
+            w.begin_object()
+            w.field_str("effort", effort)
+            w.end_object()
+        } else {
+            w.field_str("reasoning_effort", effort)
+        }
+    }
     if responses {
         w.field_bool("background", false)
         w.field_str("truncation", "disabled")

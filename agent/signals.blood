@@ -1,0 +1,197 @@
+/// Typed durable signals with optional deadline races.
+/// A tool pauses with `WaitRequest.Signal { name, key, deadline_ms }`; the host schedules a
+/// wake alarm at `deadline_ms` if present, and external callers deliver typed payloads via
+/// `deliver_signal` or `SignalSpec.deliver` with schema validation and duplicate detection.
+namespace agent
+
+/// Outcome recorded into the waiting tool's `ToolResult` once delivered or expired.
+@derive(std.Json, Eq)
+pub enum SignalOutcome {
+    Delivered { signal: str, key: str, value: std.json.Value }
+    Expired { signal: str, key: str, deadline_ms: u64 }
+}
+
+/// Result of attempting to deliver an external signal to a run.
+@derive(std.Json, Eq)
+pub enum SignalDelivery {
+    Delivered
+    Duplicate
+    Invalid(str)
+    Closed
+    NotFound
+}
+
+/// Typed durable signal descriptor (`T: std.Json`).
+pub struct SignalSpec<T: std.Json> {
+    pub name: str
+    pub schema: std.json.Value = .Bool(true)
+}
+
+/// Pause a tool call until a matching `(spec.name, key)` signal arrives or `deadline_ms` elapses.
+pub fn SignalSpec.wait<T: std.Json>(spec: SignalSpec<T>, key: str, deadline_ms: Option<u64>) -> ToolOutput {
+    .Wait(.Signal { name: spec.name.clone(), key: key.clone(), deadline_ms })
+}
+
+/// Deliver a raw JSON value to a run waiting on signal `(name, key)`.
+/// Checks for duplicate delivery, schema/size bounds, and terminal/non-waiting states cleanly.
+pub fn deliver_signal(run_id: str, name: str, key: str, value: std.json.Value)
+    -> SignalDelivery needs { Store } fails { StoreError } {
+    if !valid_id(name) || key.is_empty() || key.len() > 1024 {
+        return .Invalid("invalid signal name or key")
+    }
+    if !bounded(value) {
+        return .Invalid("signal payload exceeds depth limit")
+    }
+    let loaded = provide { StoreReader.FromStore } { try status(run_id) }
+    let s = match move loaded {
+        .Ok(state) => state
+        .Err(.NotFound) => return .NotFound
+        .Err(_) => return .Closed
+    }
+    if s.is_terminal() { return .Closed }
+
+    // Check if any operation is waiting on this exact `(name, key)` or already received it.
+    let target_call_id: Option<str> = .None
+    for op in s.operations {
+        if op.status is .Waiting(.Signal { name: wn, key: wk, .. }) && wn == name && wk == key {
+            target_call_id = .Some(op.call.id.clone())
+            break
+        }
+        if op.status is .Complete(res) {
+            if let_signal_match(res.value, name, key) {
+                return .Duplicate
+            }
+        }
+    }
+    let .Some(call_id) = target_call_id else {
+        // Also check completed history in case the signal was already consumed on an earlier turn.
+        for entry in s.history {
+            if entry is .Exchange { results, .. } {
+                for res in results {
+                    if let_signal_match(res.value, name, key) { return .Duplicate }
+                }
+            }
+        }
+        return .Closed
+    }
+
+    let resolved = try s.resolve(call_id, .Signal { name: name.clone(), key: key.clone(), value: value.clone() })
+    match resolved {
+        .Ok(_) => {
+            persist(mut s)?
+            .Delivered
+        }
+        .Err(.Input(msg)) => .Invalid(msg)
+        .Err(_) => .Closed
+    }
+}
+
+priv fn let_signal_match(val: std.json.Value, name: str, key: str) -> bool {
+    if val.get_view("Delivered") is .Some(d) {
+        let sn = match d.get_view("signal") { .Some(.Str(s)) => s.clone(), _ => "" }
+        let sk = match d.get_view("key") { .Some(.Str(k)) => k.clone(), _ => "" }
+        return sn == name && sk == key
+    }
+    if val.get_view("Expired") is .Some(e) {
+        let sn = match e.get_view("signal") { .Some(.Str(s)) => s.clone(), _ => "" }
+        let sk = match e.get_view("key") { .Some(.Str(k)) => k.clone(), _ => "" }
+        return sn == name && sk == key
+    }
+    false
+}
+
+/// Deliver a compile-time typed payload `T` validated against `spec.schema`.
+pub fn SignalSpec.deliver<T: std.Json>(spec: SignalSpec<T>, run_id: str, key: str, payload: T)
+    -> SignalDelivery needs { Store } fails { StoreError } {
+    let encoded = std.json.encode(payload)
+    let val = std.json.Value.parse(encoded) catch {
+        std.json.Bad { .. } => return .Invalid("unserializable signal payload")
+    }
+    if !matches_schema(val, spec.schema) {
+        return .Invalid("signal payload failed schema validation")
+    }
+    deliver_signal(run_id, spec.name, key, val)?
+}
+
+@derive(std.Json, Eq)
+priv struct DeploySignalPayload {
+    approved_by: str
+    sha: str
+}
+
+priv layer Tools.SignalWaiter: Tools needs { std.sys.Clock } {
+    fn is_local() -> bool { true }
+    fn validate(_c: ToolCall, _s: ToolSpec) {}
+    fn execute(ctx: ToolContext) -> ToolOutput {
+        let args = ctx.call.arguments.value() catch { std.json.Bad { .. } => return .Failed(.Str("bad args")) }
+        let key = match args.get_view("key") { .Some(.Str(k)) => k.clone(), _ => "default" }
+        let ttl = match args.get_view("ttl_ms") { .Some(v) => v.as_u64() ?? 5000u64, .None => 5000u64 }
+        let spec = SignalSpec<DeploySignalPayload> { name: "deploy_gate" }
+        spec.wait(key, .Some(now_ms() + ttl))
+    }
+    fn cleanup(_c: ToolContext) {}
+}
+
+priv layer Model.SignalOnce: Model {
+    fn is_local() -> bool { true }
+    fn stream(q: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        if q.turn == 1 {
+            let input_key = match q.history[0] { .Input(.Str(s)) => s.clone(), _ => "k1" }
+            let raw = if input_key == "expire" { r#"{"key":"pr-99","ttl_ms":50}"# }
+                else { r#"{"key":"pr-42","ttl_ms":60000}"# }
+            let args = Arguments.parse(raw) catch { _ => fail .Request("bad test args") }
+            return [.Response(.{ reply: .Tools([.{ id: "sig1", name: "wait_gate", arguments: args }]) })]
+        }
+        // Echo the SignalOutcome back as the final answer so the test can assert on it.
+        for entry in q.history {
+            if entry is .Exchange { results, .. } {
+                for r in results {
+                    if r.call_id == "sig1" {
+                        return [.Response(.{ reply: .Final(r.value.clone()) })]
+                    }
+                }
+            }
+        }
+        [.Response(.{ reply: .Final(.Str("missing")) })]
+    }
+    fn cleanup(_id: str) {}
+}
+
+test "typed durable signals wake on delivery, reject duplicates, and expire on deadline" {
+    let a = Agent {
+        id: "sig-agent"
+        tools: [.{ name: "wait_gate", version: "1", retry: .ReadOnly }]
+    }
+    let gate = SignalSpec<DeploySignalPayload> { name: "deploy_gate" }
+
+    provide {
+        Store.Memory, StoreReader.FromStore, Model.SignalOnce, Tools.SignalWaiter,
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+    } {
+        // Case 1: Signal delivered before deadline.
+        let id1 = a.submit("c-sig-1", "k1", .Str("deliver"), .None)?
+        let paused1 = a.drive(id1)?
+        assert paused1.phase is .Tools
+        let w1 = wake(now_ms())?
+        assert !w1.active && w1.at.is_some()
+
+        let d1 = gate.deliver(id1, "pr-42", .{ approved_by: "dan", sha: "abc123" })?
+        assert d1 == .Delivered
+        let dup = gate.deliver(id1, "pr-42", .{ approved_by: "dan", sha: "abc123" })?
+        assert dup == .Duplicate
+
+        let done1 = a.drive(id1)?
+        let out1 = done1.output()?
+        assert out1.get_view("Delivered").is_some()
+
+        // Case 2: Signal deadline elapses without delivery -> Expired outcome.
+        let id2 = a.submit("c-sig-2", "k2", .Str("expire"), .None)?
+        let paused2 = a.drive(id2)?
+        assert paused2.phase is .Tools
+        // Sleep past the 50ms deadline.
+        std.sys.Clock.sleep(std.time.millis(75))
+        let done2 = a.drive(id2)?
+        let out2 = done2.output()?
+        assert out2.get_view("Expired").is_some()
+    }
+}

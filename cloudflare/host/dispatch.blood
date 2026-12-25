@@ -1,0 +1,295 @@
+/// Wasm entrypoint for Cloudflare Durable Object calls.
+/// Dispatches JSON requests through the pure Dracula engine (`agent`) backed by
+/// synchronous DO SQLite storage and JSPI Worker I/O.
+namespace cloudflare_host
+
+@derive(std.Json)
+priv struct SubmitReq {
+    agent: agent.Agent
+    conversation: str
+    key: str
+    input: std.json.Value
+    expires_at_ms: Option<u64> = .None
+    traceparent: Option<str> = .None
+    when_busy: str = "reject"
+}
+
+@derive(std.Json)
+priv struct DeliverSignalReq {
+    id: str
+    name: str
+    key: str
+    value: std.json.Value
+}
+
+@derive(std.Json)
+priv struct DeliverSignalResp {
+    delivery: agent.SignalDelivery
+    wake: agent.WakeSchedule
+}
+
+@derive(std.Json)
+priv struct SubmitResp {
+    id: str
+    wake: agent.WakeSchedule
+    steered: bool = false
+}
+
+@derive(std.Json)
+priv struct ActiveRunResp {
+    id: Option<str>
+}
+
+@derive(std.Json)
+priv struct DriveReq {
+    agent: agent.Agent
+    id: str
+}
+
+@derive(std.Json)
+priv struct DriveAllReq {
+    agents: Vec<agent.Agent>
+    limit: u64 = 16
+}
+
+@derive(std.Json)
+priv struct PollResp {
+    advanced: Vec<str>
+    incompatible: Vec<str>
+    wake: agent.WakeSchedule
+}
+
+@derive(std.Json)
+priv struct ResolveReq {
+    id: str
+    call_id: str
+    resolution: agent.Resolution
+}
+
+@derive(std.Json)
+priv struct ResolveChildReq {
+    id: str
+    child_id: str
+    call_id: str
+    resolution: agent.Resolution
+}
+
+@derive(std.Json)
+priv struct SteerReq {
+    id: str
+    key: str
+    instruction: str
+}
+
+@derive(std.Json)
+priv struct IdReq {
+    id: str
+}
+
+@derive(std.Json)
+priv struct HistoryReq {
+    conversation: str
+}
+
+@derive(std.Json)
+priv struct UpsertSourceReq {
+    conversation: str
+    source: agent.Source
+}
+
+@derive(std.Json)
+priv struct UpsertSourceResp {
+    revision: u64
+}
+
+@derive(std.Json)
+priv struct RunResp {
+    state: agent.RunState
+    wake: agent.WakeSchedule
+}
+
+@derive(std.Json)
+priv enum WireStoreError {
+    NotFound
+    Stale
+    Unavailable(str)
+    Corrupt(str)
+}
+
+@derive(std.Json)
+priv enum HostError {
+    Agent(agent.Error)
+    Store(WireStoreError)
+}
+
+priv fn decode_req<T: std.Json>(payload: [u8]) -> T fails { agent.Error } {
+    let text = std.text.from_utf8_slice(payload) catch {
+        std.Malformed { .. } => fail .Input("invalid UTF-8 payload")
+    }
+    std.json.decode<T>(text) catch {
+        std.json.Bad { .. } => fail .Input("invalid JSON payload")
+    }
+}
+
+priv fn normalize_agent(mut a: agent.Agent) {
+    for spec in a.tools {
+        if spec.deferred {
+            a.enable_tool_search()
+            return
+        }
+    }
+}
+
+priv fn find_active_run(conversation: str) -> Option<str>
+    needs { agent.StoreReader } fails { agent.StoreError } {
+    let rows = agent.StoreReader.scan("runs", .Some(conversation.clone()))?
+    if rows.is_empty() { return .None }
+    .Some(rows[rows.len() - 1].id.clone())
+}
+
+priv fn steer_instruction(input: std.json.Value) -> str {
+    match input {
+        .Str(s) => s.clone()
+        other => std.json.encode(other)
+    }
+}
+
+priv fn dispatch(op: str, payload: [u8]) -> str
+    needs { agent.Store, agent.StoreReader, agent.Runtime }
+    fails { agent.Error, agent.StoreError } {
+    if op == "submit" {
+        let req = decode_req<SubmitReq>(payload)?
+        normalize_agent(mut req.agent)
+        let trace: Option<agent.TraceContext> = match req.traceparent {
+            .Some(tp) if !tp.trim().is_empty() => .Some(agent.TraceContext.parse_traceparent(tp)?)
+            _ => .None
+        }
+        let id = req.agent.submit_traced(req.conversation, req.key, req.input, req.expires_at_ms, trace) catch {
+            agent.Error.Busy if req.when_busy == "steer" => {
+                let .Some(active_id) = find_active_run(req.conversation)? else { fail agent.Error.Busy }
+                agent.steer(active_id, req.key, steer_instruction(req.input))?
+                let w = agent.wake(agent.now_ms())?
+                return std.json.encode(SubmitResp { id: active_id, wake: w, steered: true })
+            }
+            _ => ?
+        }
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(SubmitResp { id, wake: w, steered: false })
+    } else if op == "active_run" {
+        let req = decode_req<HistoryReq>(payload)?
+        std.json.encode(ActiveRunResp { id: find_active_run(req.conversation)? })
+    } else if op == "deliver_signal" {
+        let req = decode_req<DeliverSignalReq>(payload)?
+        let delivery = agent.deliver_signal(req.id, req.name, req.key, req.value)?
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(DeliverSignalResp { delivery, wake: w })
+    } else if op == "drive" {
+        let req = decode_req<DriveReq>(payload)?
+        normalize_agent(mut req.agent)
+        let s = req.agent.drive(req.id)?
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(RunResp { state: s, wake: w })
+    } else if op == "drive_all" {
+        let req = decode_req<DriveAllReq>(payload)?
+        for i in 0..req.agents.len() { normalize_agent(mut req.agents[i]) }
+        let host = agent.Host.start(req.agents)?
+        let report = host.poll(req.limit)?
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(PollResp { advanced: report.advanced, incompatible: report.incompatible, wake: w })
+    } else if op == "resolve" {
+        let req = decode_req<ResolveReq>(payload)?
+        agent.resolve(req.id, req.call_id, req.resolution)?
+        let s = agent.status(req.id)?
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(RunResp { state: s, wake: w })
+    } else if op == "resolve_child" {
+        let req = decode_req<ResolveChildReq>(payload)?
+        agent.resolve_child(req.id, req.child_id, req.call_id, req.resolution)?
+        let s = agent.status(req.id)?
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(RunResp { state: s, wake: w })
+    } else if op == "cancel" {
+        let req = decode_req<IdReq>(payload)?
+        agent.cancel(req.id)?
+        let s = agent.status(req.id)?
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(RunResp { state: s, wake: w })
+    } else if op == "steer" {
+        let req = decode_req<SteerReq>(payload)?
+        agent.steer(req.id, req.key, req.instruction)?
+        let s = agent.status(req.id)?
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(RunResp { state: s, wake: w })
+    } else if op == "status" {
+        let req = decode_req<IdReq>(payload)?
+        let s = agent.status(req.id)?
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(RunResp { state: s, wake: w })
+    } else if op == "history" {
+        let req = decode_req<HistoryReq>(payload)?
+        let entries = agent.history(req.conversation)?
+        std.json.encode(entries)
+    } else if op == "upsert_source" {
+        let req = decode_req<UpsertSourceReq>(payload)?
+        let revision = agent.upsert_source(req.conversation, req.source)?
+        std.json.encode(UpsertSourceResp { revision })
+    } else if op == "wake" {
+        let w = agent.wake(agent.now_ms())?
+        std.json.encode(w)
+    } else {
+        fail agent.Error.Input("unknown worker op: $op")
+    }
+}
+
+@export("dracula_call")
+pub fn dracula_call(op_bytes: [u8], payload: [u8]) -> i32 {
+    provide {
+        Sys, Store.Worker, agent.StoreReader.FromStore,
+        Clock.Worker, Random.Worker, Progress.Worker, Tracer.Worker,
+        Model.Worker, Tools.Worker, Authorizer.Worker,
+        agent.Memory.Stored, Hooks.Worker, CompactionStrategy.Worker,
+        agent.Deadline.Checked
+    } {
+        provide { Memory.Worker, agent.Model.WithHooks, agent.Tools.WithHooks } {
+            provide { agent.Model.Traced, agent.Tools.Traced } {
+                provide { agent.Batch.Serial } {
+                    let op = std.text.from_utf8_slice(op_bytes) catch {
+                        std.Malformed { .. } => {
+                            Sys.reply(0u32, std.json.encode(HostError.Agent(.Input("invalid op"))))
+                            return -1i32
+                        }
+                    }
+                    let outcome: Result<str, HostError> = try {
+                        Result.Ok(dispatch(op, payload)?)
+                    } catch {
+                        agent.Error.Config(m) => Result.Err(HostError.Agent(.Config(m)))
+                        agent.Error.Input(m) => Result.Err(HostError.Agent(.Input(m)))
+                        agent.Error.Conflict => Result.Err(HostError.Agent(.Conflict))
+                        agent.Error.Busy => Result.Err(HostError.Agent(.Busy))
+                        agent.Error.NotFound => Result.Err(HostError.Agent(.NotFound))
+                        agent.Error.NotWaiting => Result.Err(HostError.Agent(.NotWaiting))
+                        agent.Error.Incompatible => Result.Err(HostError.Agent(.Incompatible))
+                        agent.Error.Waiting => Result.Err(HostError.Agent(.Waiting))
+                        agent.Error.Stopped(r) => Result.Err(HostError.Agent(.Stopped(r)))
+                        agent.Error.Cancelled => Result.Err(HostError.Agent(.Cancelled))
+                        agent.Error.Failed(m) => Result.Err(HostError.Agent(.Failed(m)))
+                        agent.StoreError.NotFound => Result.Err(HostError.Store(.NotFound))
+                        agent.StoreError.Stale => Result.Err(HostError.Store(.Stale))
+                        agent.StoreError.Unavailable(m) => Result.Err(HostError.Store(.Unavailable(m)))
+                        agent.StoreError.Corrupt(m) => Result.Err(HostError.Store(.Corrupt(m)))
+                    }
+                    match outcome {
+                        .Ok(json) => {
+                            Sys.reply(1u32, json)
+                            0i32
+                        }
+                        .Err(err) => {
+                            Sys.reply(0u32, std.json.encode(err))
+                            -1i32
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

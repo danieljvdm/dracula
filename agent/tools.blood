@@ -42,8 +42,9 @@ priv fn conclude(ctx: ToolContext, cleanup_ms: u64, prompt: bool, move ran: Opti
             .Waiting(wait)
         }
         .Complete(value) | .Failed(value) => {
-            if !bounded(value) || json_size(value) > cap { return .Unknown("tool output exceeds limit") }
-            .Complete(.{ call_id: ctx.call.id.clone(), value, is_error })
+            let bounded_val = apply_output_limits(move value, ctx.output_limits)
+            if !bounded(bounded_val) || json_size(bounded_val) > cap { return .Unknown("tool output exceeds limit") }
+            .Complete(.{ call_id: ctx.call.id.clone(), value: bounded_val, is_error })
         }
         .Later => .Unknown("tool deferred without a ticket")
     }
@@ -71,11 +72,33 @@ priv fn finish_batch(mut s: RunState) fails { StoreError } {
 priv fn tool_context(s: RunState, i: u64, timeout: u64, ticket: Option<Ticket> = .None) -> ToolContext from { s } {
     let op: view Operation = s.operations[i]
     .{ run_id: s.id, call: op.call, idempotency_key: op.idempotency_key, version: op.spec.version,
-       max_output_bytes: s.binding.limits.max_tool_output_bytes, timeout_ms: timeout, ticket }
+       max_output_bytes: s.binding.limits.max_tool_output_bytes, timeout_ms: timeout,
+       output_limits: op.spec.output_limits, traceparent: s.trace_header, ticket }
+}
+
+/// How the engine runs a batch of parallel tool calls.
+pub shareable service Batch {
+    fn run(jobs: Vec<ToolContext>, cleanup_ms: u64) -> Vec<OperationStatus>
+}
+
+/// Runs tool batches concurrently using `std.tasks.par_map` with the `Tools` and `Deadline` in scope.
+pub layer Batch.Parallel: Batch needs { Tools, Deadline, std.tasks.Tasks } {
+    fn run(jobs: Vec<ToolContext>, cleanup_ms: u64) -> Vec<OperationStatus> {
+        std.tasks.par_map<ToolContext, OperationStatus>(jobs) { ctx => outcome(ctx, cleanup_ms) }
+    }
+}
+
+/// Runs each call in order on the caller with no task pool, for single-threaded hosts such as Wasm.
+pub layer Batch.Serial: Batch needs { Tools, Deadline } {
+    fn run(jobs: Vec<ToolContext>, cleanup_ms: u64) -> Vec<OperationStatus> {
+        let out: Vec<OperationStatus> = Vec.with_capacity(jobs.len())
+        for ctx in jobs { out.push(outcome(ctx, cleanup_ms)) }
+        out
+    }
 }
 
 // Borrowing the call proves that a checkpoint already recorded this batch.
-priv fn dispatch_jobs(s: RunState, call: ToolsCall) -> Vec<OperationStatus> needs { Tools, Deadline, std.tasks.Tasks } {
+priv fn dispatch_jobs(s: RunState, call: ToolsCall) -> Vec<OperationStatus> needs { Tools, Deadline, Batch } {
     let indices = call.indices
     let timeout = call.intent.charge.timeout - call.elapsed
     let cleanup_ms = s.binding.limits.cleanup_timeout_ms
@@ -84,7 +107,7 @@ priv fn dispatch_jobs(s: RunState, call: ToolsCall) -> Vec<OperationStatus> need
     }
     let jobs: Vec<ToolContext> = Vec.with_capacity(indices.len())
     for i in indices { jobs.push(tool_context(s, i, timeout)) }
-    std.tasks.par_map<ToolContext, OperationStatus>(jobs) { ctx => outcome(ctx, cleanup_ms) }
+    Batch.run(jobs, cleanup_ms)
 }
 
 /// Tool calls that a checkpoint already records. Only `end_tools` consumes them.
@@ -109,6 +132,13 @@ priv fn begin_tools(mut s: RunState) -> Option<ToolsCall> needs { Runtime, Journ
             s.operations[i].status = .Complete(.{ call_id: op.call.id.clone(), value: .Null })
             continue
         }
+        if op.status is .Waiting(.Signal { name, key, deadline_ms: .Some(t) }) && t <= now {
+            let expired_val = std.json.Value.parse(
+                std.json.encode(SignalOutcome.Expired { signal: name.clone(), key: key.clone(), deadline_ms: t })
+            ) ?? .Null
+            s.operations[i].status = .Complete(.{ call_id: op.call.id.clone(), value: expired_val })
+            continue
+        }
         if op.status is .Complete(_) { continue }
         if !(op.status is .Pending) { return .None }
         count += 1
@@ -123,6 +153,14 @@ priv fn begin_tools(mut s: RunState) -> Option<ToolsCall> needs { Runtime, Journ
     if worker_for(s.binding, s.operations[indices[0]].call.name) is .Some(worker) {
         admit_child(mut s, indices[0], worker)?
         return .None
+    }
+    for i in indices {
+        if is_builtin_tool_search(s.binding, s.operations[i].call.name) {
+            let call = s.operations[i].call.clone()
+            s.usage.tool_calls += 1
+            s.operations[i].status = .Complete(execute_tool_search(s.binding, call))
+            return .None
+        }
     }
     let charge = reserve(mut s)
     let timeout = charge.timeout

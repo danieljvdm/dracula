@@ -759,12 +759,12 @@ test "a call whose toolset is gone after a restart is refused, not uncertain" {
     let approve = ToolSpec { requires_approval: true, ..spec("write") }
     let a = Agent { id: "a", tools: [approve] }
     provide { Store.Memory, Model.Scripted([batch([call("1", "write")]), answer("done")]), Memory.None,
-              Authorizer.AllowAll, Defaults, std.sys.Host, std.tasks.PoolTasks } {
+              Authorizer.AllowAll, std.sys.Host, std.tasks.PoolTasks } {
         let id = a.submit("c", "1", .Null, .None)?
-        let waiting = provide { Tools.Demo } { a.drive(id)? }
+        let waiting = provide { Tools.Demo, Defaults } { a.drive(id)? }
         assert waiting.operations[0].status is .Approval
         resolve(id, "1", .Approve(true))?
-        let s = provide { Tools.None } { a.drive(id)? }
+        let s = provide { Tools.None, Defaults } { a.drive(id)? }
         assert s.output()? == std.json.Value.Str("done") && !s.has_uncertainty()
         let .Exchange { results, .. } = s.history[1] else { fail Error.NotFound }
         assert results[0].is_error && results[0].value == std.json.Value.Str("tool refused the call")

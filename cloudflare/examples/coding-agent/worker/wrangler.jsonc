@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dracula-coding-agent",
+  "main": "test/worker-bridge.ts",
+  "compatibility_date": "2026-03-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "build": {
+    "command": "make -C .. wasm",
+    "watch_dir": "../blood"
+  },
+  "vars": {
+    "MODEL_ID": "deepseek/deepseek-v4.1-flash-1214",
+    "OPENAI_BASE_URL": "https://openrouter.ai/api/v1"
+  },
+  "ai": {
+    "binding": "AI"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CodingAgentDO",
+        "class_name": "CodingAgentDO"
+      },
+      {
+        "name": "RouterDO",
+        "class_name": "RouterDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CodingAgentDO", "RouterDO"]
+    }
+  ]
+}

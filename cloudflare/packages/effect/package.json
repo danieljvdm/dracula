@@ -1,0 +1,31 @@
+{
+  "name": "@dracula/effect",
+  "version": "0.3.0",
+  "description": "Effect v4 + effect/ai bindings and Blood-layer bridge for Dracula (Blood wasm32 + JSPI)",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./shim": {
+      "types": "./src/shim.ts",
+      "default": "./src/shim.ts"
+    },
+    "./wasm-loader": {
+      "types": "./src/wasm-loader-worker.ts",
+      "workerd": "./src/wasm-loader-worker.ts",
+      "node": "./src/wasm-loader-node.ts",
+      "default": "./src/wasm-loader-worker.ts"
+    },
+    "./wasm": "./src/dracula.wasm"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.0"
+  },
+  "devDependencies": {
+    "effect": "^4.2.2",
+    "vitest": "4.1.12"
+  }
+}

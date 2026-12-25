@@ -1,0 +1,78 @@
+/// Theme palette and typographic tokens for Dracula agent interfaces built on Blood's `ui` package.
+namespace dracula_ui
+
+pub struct Palette {
+    pub canvas: ui.Color
+    pub surface: ui.Color
+    pub surface_elevated: ui.Color
+    pub surface_code: ui.Color
+    pub border: ui.Color
+    pub border_strong: ui.Color
+    pub text: ui.Color
+    pub text_muted: ui.Color
+    pub text_subtle: ui.Color
+    pub accent: ui.Color
+    pub accent_soft: ui.Color
+    pub user_bg: ui.Color
+    pub user_border: ui.Color
+    pub ok: ui.Color
+    pub ok_soft: ui.Color
+    pub warn: ui.Color
+    pub warn_soft: ui.Color
+    pub danger: ui.Color
+    pub danger_soft: ui.Color
+    pub info: ui.Color
+    pub info_soft: ui.Color
+}
+
+pub fn Palette.dark() -> Palette {
+    .{
+        canvas: ui.Color.from_rgb(0x0B0D12u32, 1.0)
+        surface: ui.Color.from_rgb(0x11151Eu32, 1.0)
+        surface_elevated: ui.Color.from_rgb(0x171C28u32, 1.0)
+        surface_code: ui.Color.from_rgb(0x0E121Au32, 1.0)
+        border: ui.Color.from_rgb(0x232A3Au32, 1.0)
+        border_strong: ui.Color.from_rgb(0x333D54u32, 1.0)
+        text: ui.Color.from_rgb(0xECEFF6u32, 1.0)
+        text_muted: ui.Color.from_rgb(0x9BA6BDu32, 1.0)
+        text_subtle: ui.Color.from_rgb(0x6C778Eu32, 1.0)
+        accent: ui.Color.from_rgb(0xE11D48u32, 1.0)
+        accent_soft: ui.Color.from_rgb(0xE11D48u32, 0.14)
+        user_bg: ui.Color.from_rgb(0x182133u32, 1.0)
+        user_border: ui.Color.from_rgb(0x2A3A57u32, 1.0)
+        ok: ui.Color.from_rgb(0x22C55Eu32, 1.0)
+        ok_soft: ui.Color.from_rgb(0x22C55Eu32, 0.14)
+        warn: ui.Color.from_rgb(0xF59E0Bu32, 1.0)
+        warn_soft: ui.Color.from_rgb(0xF59E0Bu32, 0.14)
+        danger: ui.Color.from_rgb(0xF43F5Eu32, 1.0)
+        danger_soft: ui.Color.from_rgb(0xF43F5Eu32, 0.14)
+        info: ui.Color.from_rgb(0x38BDF8u32, 1.0)
+        info_soft: ui.Color.from_rgb(0x38BDF8u32, 0.14)
+    }
+}
+
+pub fn Palette.light() -> Palette {
+    .{
+        canvas: ui.Color.from_rgb(0xF8FAFCu32, 1.0)
+        surface: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+        surface_elevated: ui.Color.from_rgb(0xF1F5F9u32, 1.0)
+        surface_code: ui.Color.from_rgb(0xF4F6FAu32, 1.0)
+        border: ui.Color.from_rgb(0xE2E8F0u32, 1.0)
+        border_strong: ui.Color.from_rgb(0xCBD5E1u32, 1.0)
+        text: ui.Color.from_rgb(0x0F172Au32, 1.0)
+        text_muted: ui.Color.from_rgb(0x475569u32, 1.0)
+        text_subtle: ui.Color.from_rgb(0x64748Bu32, 1.0)
+        accent: ui.Color.from_rgb(0xBE123Cu32, 1.0)
+        accent_soft: ui.Color.from_rgb(0xBE123Cu32, 0.10)
+        user_bg: ui.Color.from_rgb(0xEFF6FFu32, 1.0)
+        user_border: ui.Color.from_rgb(0xBFDBFEu32, 1.0)
+        ok: ui.Color.from_rgb(0x16A34Au32, 1.0)
+        ok_soft: ui.Color.from_rgb(0x16A34Au32, 0.12)
+        warn: ui.Color.from_rgb(0xD97706u32, 1.0)
+        warn_soft: ui.Color.from_rgb(0xD97706u32, 0.12)
+        danger: ui.Color.from_rgb(0xE11D48u32, 1.0)
+        danger_soft: ui.Color.from_rgb(0xE11D48u32, 0.12)
+        info: ui.Color.from_rgb(0x0284C7u32, 1.0)
+        info_soft: ui.Color.from_rgb(0x0284C7u32, 0.12)
+    }
+}

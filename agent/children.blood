@@ -70,6 +70,11 @@ priv fn admit_child(mut root: RunState, index: u64, worker: Agent) needs { Autho
     }
     child.parent = .Some(.{ run_id: root.id.clone(), call_id: op.call.id.clone() })
     child.generation = root.generation
+    if root.trace is .Some(tc) {
+        let derived = tc.child_span()?
+        child.trace_header = derived.traceparent()
+        child.trace = .Some(derived)
+    }
     root.children.push(.{ call_id: op.call.id.clone(), state: child })
     root.operations[index].status = .Child(id)
     replace_usage(mut root.usage, .{}, reserve)
@@ -113,7 +118,7 @@ priv fn enter_child(root: RunState, index: u64, id: str) -> (ChildTurn, RunState
 }
 
 priv fn leave_child(mut root: RunState, turn: ChildTurn, move child: RunState, fault: Option<Fault>)
-    needs { Journal } fails { StoreError } {
+    needs { Journal, Progress, std.sys.Clock } fails { StoreError } {
     if child.revision != turn.before { Journal.include_child(mut root)? }
     if fault is .Some(f) { settle(mut child, f) }
     child.revision += 1
