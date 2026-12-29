@@ -24,33 +24,141 @@ pub fn ContextWindow.validate(w: ContextWindow) fails { Error } {
     }
 }
 
-priv struct TurnPlan { tokens: u64, compact: bool = false, kept: u64 = 0, prompt: str = "" }
+/// Snapshot passed to `CompactionStrategy.plan` before each model turn.
+@derive(std.Json, Eq)
+pub struct CompactionInput {
+    pub run_id: str
+    pub conversation_id: str
+    pub turn: u64
+    pub estimated_tokens: u64
+    pub history_bytes: u64
+    pub entry_count: u64
+    pub window: Option<ContextWindow> = .None
+    pub remaining_tokens: u64
+    pub default_compact: bool
+    pub default_kept: u64
+    pub default_summary_tokens: u64
+    pub default_prompt: str
+    pub history: Vec<HistoryEntry> = []
+}
 
-priv fn plan_turn(s: RunState, selection: Selection, sizes: Vec<u64>, derived: Vec<std.json.Value>) -> TurnPlan fails { Fault } {
+/// Decision returned by a `CompactionStrategy` layer.
+@derive(std.Json, Eq)
+pub enum CompactionDecision {
+    /// Follow the engine's built-in `ContextWindow` plan.
+    Default
+    /// Do not compact on this turn.
+    Skip
+    /// Run a durable model-driven compaction turn with custom parameters.
+    Summarize {
+        kept: u64
+        summary_tokens: u64
+        prompt: str
+    }
+    /// Durably record a precomputed summary immediately without calling the primary model.
+    Apply {
+        summary: str
+        kept: u64
+    }
+}
+
+/// Pluggable context compaction policy service. Implement `is_enabled() -> true` and `plan`
+/// to override Dracula's default `ContextWindow` compaction (in Blood or bridged from Effect).
+pub shareable service CompactionStrategy {
+    fn is_enabled() -> bool { false }
+    fn plan(_input: CompactionInput) -> CompactionDecision { .Default }
+}
+
+pub layer CompactionStrategy.Default: CompactionStrategy {}
+
+priv struct TurnPlan {
+    tokens: u64
+    compact: bool = false
+    kept: u64 = 0
+    prompt: str = ""
+    direct_summary: Option<str> = .None
+}
+
+priv fn plan_turn(s: RunState, selection: Selection, sizes: Vec<u64>, derived: Vec<std.json.Value>)
+    -> TurnPlan needs { CompactionStrategy } fails { Fault } {
     let left = s.binding.limits.max_tokens - s.usage.input_tokens - s.usage.output_tokens
-    let .Some(w) = s.binding.context_window else { return .{ tokens: left } }
     let overhead = s.binding.instructions.len() + json_size(s.binding.tools) +
         json_size(s.binding.output_schema) + json_size(derived)
     let bytes = selection.bytes
     let estimate = (overhead + bytes + 2) / 3
-    let plan = TurnPlan { tokens: std.num.min(left, std.u64.saturating_sub(w.tokens, estimate)) }
-    if estimate >= w.tokens - w.reserve_tokens && s.usage.model_calls + 1 < s.binding.limits.max_model_calls &&
-        !(s.history[s.history.len() - 1] is .Compaction { .. }) {
-        let at = selection.indices.len()
-        let cost: u64 = 0
-        while at > 0 {
-            let index = selection.indices[at - 1]
-            if entry_at(s, index) is .Compaction { .. } { break }
-            let n = sizes[index] + 1
-            if cost > 0 && (cost + n) / 3 > w.keep_recent_tokens { break }
-            at -= 1
-            cost += n
+    let base_tokens = match s.binding.context_window {
+        .Some(w) => std.num.min(left, std.u64.saturating_sub(w.tokens, estimate))
+        .None => left
+    }
+    let plan = TurnPlan { tokens: base_tokens }
+    let can_compact = s.history.len() > 0 && !(s.history[s.history.len() - 1] is .Compaction { .. })
+    if s.binding.context_window is .Some(w) {
+        if estimate >= w.tokens - w.reserve_tokens && s.usage.model_calls + 1 < s.binding.limits.max_model_calls && can_compact {
+            let at = selection.indices.len()
+            let cost: u64 = 0
+            while at > 0 {
+                let index = selection.indices[at - 1]
+                if entry_at(s, index) is .Compaction { .. } { break }
+                let n = sizes[index] + 1
+                if cost > 0 && (cost + n) / 3 > w.keep_recent_tokens { break }
+                at -= 1
+                cost += n
+            }
+            if at > 0 && cost < bytes - bytes / 4 {
+                plan.compact = true
+                plan.kept = selection.indices.len() - at
+                plan.tokens = std.num.min(w.summary_tokens, left)
+                plan.prompt = "Summarize the earlier conversation in at most ${w.summary_tokens} tokens. Keep user goals, constraints, decisions, tool results and unfinished work. Return only a text summary."
+            }
         }
-        if at > 0 && cost < bytes - bytes / 4 {
-            plan.compact = true
-            plan.kept = selection.indices.len() - at
-            plan.tokens = std.num.min(w.summary_tokens, left)
-            plan.prompt = "Summarize the earlier conversation in at most ${w.summary_tokens} tokens. Keep user goals, constraints, decisions, tool results and unfinished work. Return only a text summary."
+    }
+    if can_compact && CompactionStrategy.is_enabled() {
+        let history: Vec<HistoryEntry> = Vec.with_capacity(selection.indices.len())
+        for idx in selection.indices { history.push(entry_at(s, idx).to_owned()) }
+        let input = CompactionInput {
+            run_id: s.id.clone(),
+            conversation_id: s.conversation_id.clone(),
+            turn: s.usage.model_calls - s.child_usage.model_calls + 1,
+            estimated_tokens: estimate,
+            history_bytes: bytes,
+            entry_count: selection.indices.len(),
+            window: s.binding.context_window,
+            remaining_tokens: left,
+            default_compact: plan.compact,
+            default_kept: plan.kept,
+            default_summary_tokens: if plan.compact { plan.tokens } else { 0u64 },
+            default_prompt: plan.prompt.clone(),
+            history,
+        }
+        match CompactionStrategy.plan(input) {
+            .Default => ()
+            .Skip => {
+                plan.compact = false
+                plan.kept = 0
+                plan.prompt = ""
+                plan.tokens = base_tokens
+            }
+            .Summarize { kept, summary_tokens, prompt } => {
+                if kept > selection.indices.len() || summary_tokens == 0 || prompt.trim().is_empty() {
+                    fail .Config("invalid custom compaction summarize plan")
+                }
+                if s.usage.model_calls + 1 >= s.binding.limits.max_model_calls {
+                    fail .Stopped(.ModelCalls)
+                }
+                plan.compact = true
+                plan.kept = kept
+                plan.tokens = std.num.min(summary_tokens, left)
+                plan.prompt = prompt
+            }
+            .Apply { summary, kept } => {
+                if summary.trim().is_empty() || kept > selection.indices.len() {
+                    fail .Config("invalid custom compaction apply summary")
+                }
+                plan.compact = false
+                plan.kept = kept
+                plan.direct_summary = .Some(summary)
+                return plan
+            }
         }
     }
     if plan.tokens == 0 { fail .Input("prompt exceeds model window") }
@@ -64,6 +172,40 @@ priv fn record_summary(mut s: RunState, response: ModelResponse, plan: TurnPlan)
     }
     s.history.push(.Compaction { summary: text.clone(), kept: plan.kept })
     s.phase = .Ready
+}
+
+priv layer CompactionStrategy.DirectApply: CompactionStrategy {
+    fn is_enabled() -> bool { true }
+    fn plan(input: CompactionInput) -> CompactionDecision {
+        if input.entry_count >= 2 {
+            return .Apply { summary: "custom-layer-summary", kept: 1 }
+        }
+        .Default
+    }
+}
+
+test "custom CompactionStrategy layer applies durable summary and survives recovery" {
+    let a = Agent { id: "custom-compact" }
+    provide { Store.Memory, StoreReader.FromStore, Tools.None, Memory.None, Authorizer.AllowAll, Defaults, std.sys.Host, std.tasks.PoolTasks } {
+        let id1 = a.submit("c-custom-cmp", "k1", .Str("turn one"), .None)?
+        let _ = provide { Model.Scripted([.{ reply: .Final(.Str("reply one")) }]) } { a.drive(id1)? }
+
+        let id2 = a.submit("c-custom-cmp", "k2", .Str("turn two"), .None)?
+        let done = provide {
+            CompactionStrategy.DirectApply,
+            Model.Scripted([.{ reply: .Final(.Str("after custom compaction")) }])
+        } {
+            a.drive(id2)?
+        }
+        assert done.output()? == .Str("after custom compaction")
+        let saw_summary = false
+        for entry in done.history {
+            if entry is .Compaction { summary, kept } && summary == "custom-layer-summary" && kept == 1 {
+                saw_summary = true
+            }
+        }
+        assert saw_summary
+    }
 }
 
 test "compaction is charged, carried forward and never rewrites history" {

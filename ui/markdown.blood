@@ -1,0 +1,237 @@
+/// GFM Markdown rendering into Blood `ui.View<Msg>` primitives using Blood's `md` package.
+namespace dracula_ui
+
+/// Render GitHub-Flavored Markdown to HTML using Blood's `md` package.
+pub fn markdown_html(src: str) -> str {
+    md.to_html_with(src, md.Options.gfm())
+}
+
+pub enum MdBlock {
+    Heading { level: u64, text: str }
+    Paragraph(str)
+    ListItem { marker: str, text: str }
+    Quote(str)
+    Code { lang: str, body: str }
+    Table(Vec<Vec<str>>)
+    Rule
+}
+
+priv fn flatten_inlines(mut sc: md.Inlines, raw: [u8]) -> str {
+    let out = ""
+    sc.parse(raw) { ev =>
+        match ev {
+            .Text { text } => out.push(std.text.from_utf8_lossy(text))
+            .Code { text } => {
+                out.push("`")
+                out.push(std.text.from_utf8_lossy(text))
+                out.push("`")
+            }
+            .Autolink { text, .. } => out.push(std.text.from_utf8_lossy(text))
+            .Break { kind } => match kind {
+                .Soft => out.push(" ")
+                .Hard => out.push("\n")
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+priv fn parse_table_rows(raw: [u8]) -> Vec<Vec<str>> {
+    let text = std.text.from_utf8_lossy(raw)
+    let rows: Vec<Vec<str>> = []
+    let line_ix: u64 = 0
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if line_ix == 1 && trimmed.contains("---") {
+            line_ix += 1
+            continue
+        }
+        let spans: Vec<md.Span> = []
+        let bytes = std.bytes.of_str(trimmed)
+        md.split_table_row(bytes, mut spans)
+        let cells: Vec<str> = []
+        for s in spans {
+            cells.push(std.text.from_utf8_lossy(s.slice(bytes)).trim().clone())
+        }
+        rows.push(cells)
+        line_ix += 1
+    }
+    rows
+}
+
+/// Parse GFM Markdown into structured blocks via Blood's streaming `md.parse_events`.
+pub fn parse_markdown_blocks(src: str) -> Vec<MdBlock> {
+    let blocks: Vec<MdBlock> = []
+    let quote_depth: u64 = 0
+    let list_marker = ""
+    md.parse_events(src, .Gfm) { batch, mut inlines =>
+        for ev in batch.events {
+            match ev {
+                .Quote { count } => quote_depth += count
+                .EndQuote { count } => quote_depth = std.u64.saturating_sub(quote_depth, count)
+                .Item { kind, task, .. } => {
+                    list_marker = match task {
+                        .Checked => "[x]"
+                        .Unchecked => "[ ]"
+                        .None => match kind {
+                            .Bullet => "•"
+                            .Ordered { start } => "$start."
+                        }
+                    }
+                }
+                .EndItem => list_marker = ""
+                .Heading { level, text } => {
+                    blocks.push(.Heading { level, text: flatten_inlines(mut inlines, text.slice(batch.text)) })
+                }
+                .Para { text, .. } => {
+                    let rendered = flatten_inlines(mut inlines, text.slice(batch.text))
+                    if !list_marker.is_empty() {
+                        blocks.push(.ListItem { marker: list_marker.clone(), text: rendered })
+                        list_marker = ""
+                    } else if quote_depth > 0 {
+                        blocks.push(.Quote(rendered))
+                    } else {
+                        blocks.push(.Paragraph(rendered))
+                    }
+                }
+                .Code { info, text } => {
+                    let lang = std.text.from_utf8_lossy(info.slice(batch.text)).trim().clone()
+                    let body = std.text.from_utf8_lossy(text.slice(batch.text))
+                    blocks.push(.Code { lang, body })
+                }
+                .Table { text, .. } => {
+                    blocks.push(.Table(parse_table_rows(text.slice(batch.text))))
+                }
+                .Rule => blocks.push(.Rule)
+                _ => ()
+            }
+        }
+    }
+    blocks
+}
+
+priv fn heading_pt(level: u64) -> f32 {
+    if level <= 1 { 20.0 }
+    else if level == 2 { 17.0 }
+    else if level == 3 { 15.0 }
+    else { 14.0 }
+}
+
+/// Render a GFM Markdown document into a `ui.View<Msg>` column.
+/// Supports headings, paragraphs, fenced code blocks with language headers,
+/// bullet/ordered/task lists, blockquotes, GFM tables, and horizontal rules.
+pub fn markdown<Msg>(mut v: ui.View<Msg>, key: str, src: str, palette: Palette) {
+    let blocks = parse_markdown_blocks(src)
+    let body_style = v.style(ui.Style {
+        color: .Some(palette.text)
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+    })
+    let quote_box_style = v.style(ui.Style {
+        bg: .Some(palette.surface_elevated)
+        border: .Some(palette.accent)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(12.0, 8.0)
+    })
+    let code_box_style = v.style(ui.Style {
+        bg: .Some(palette.surface_code)
+        border: .Some(palette.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    let code_lang_style = v.style(ui.Style {
+        color: .Some(palette.text_subtle)
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let code_text_style = v.style(ui.Style {
+        color: .Some(palette.text)
+        font: ui.Font.sized(12.5, ui.FACE_MONO)
+    })
+    let bullet_style = v.style(ui.Style {
+        color: .Some(palette.accent)
+        font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD)
+    })
+    let table_style = v.style(ui.Style {
+        bg: .Some(palette.surface_code)
+        border: .Some(palette.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let header_style = v.style(ui.Style {
+        color: .Some(palette.text)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    })
+    let cell_style = v.style(ui.Style {
+        color: .Some(palette.text_muted)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+    let row_border = v.style(ui.Style {
+        border: .Some(palette.border)
+        border_w: 1.0
+        pad: ui.Insets.xy(4.0, 5.0)
+    })
+    let rule_style = v.style(ui.Style {
+        bg: .Some(palette.border)
+    })
+
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        for i in 0..blocks.len() {
+            match blocks[i] {
+                .Heading { level, text } => {
+                    let h_style = v.style(ui.Style {
+                        color: .Some(palette.text)
+                        font: ui.Font.sized(heading_pt(level), ui.FACE_SEMIBOLD)
+                    })
+                    v.text("md-h-$i", text.clone(), h_style)
+                }
+                .Paragraph(text) => {
+                    v.text("md-p-$i", text.clone(), body_style)
+                }
+                .ListItem { marker, text } => {
+                    v.row("md-li-$i", ui.Box { gap: 8.0, align: ui.Align.Start }) { mut v =>
+                        v.text("md-lm-$i", marker.clone(), bullet_style)
+                        v.text_box("md-lp-$i", text.clone(), ui.Sizing.Fill, ui.Sizing.Hug, body_style)
+                    }
+                }
+                .Quote(text) => {
+                    v.col("md-q-$i", ui.Box { style: quote_box_style }) { mut v =>
+                        v.text("md-qp-$i", text.clone(), body_style)
+                    }
+                }
+                .Code { lang, body } => {
+                    v.col("md-code-$i", ui.Box { style: code_box_style, gap: 6.0 }) { mut v =>
+                        if !lang.is_empty() {
+                            v.text("md-lang-$i", lang.clone(), code_lang_style)
+                        }
+                        v.text("md-cb-$i", body.clone(), code_text_style)
+                    }
+                }
+                .Table(rows) => {
+                    v.col("md-tbl-$i", ui.Box { style: table_style, gap: 4.0 }) { mut v =>
+                        for r in 0..rows.len() {
+                            let cell_s = if r == 0 { header_style } else { cell_style }
+                            v.row("md-tr-$i-$r", ui.Box { style: row_border, gap: 12.0 }) { mut v =>
+                                for c in 0..rows[r].len() {
+                                    v.text_box(
+                                        "md-td-$i-$r-$c",
+                                        rows[r][c].clone(),
+                                        ui.Sizing.Fill,
+                                        ui.Sizing.Hug,
+                                        cell_s,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                .Rule => {
+                    v.spacer_styled("md-hr-$i", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 1.0 }, rule_style)
+                }
+            }
+        }
+    }
+}

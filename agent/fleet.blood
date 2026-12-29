@@ -41,7 +41,7 @@ priv linear enum Next {
 }
 
 priv fn fly_together(mut runs: Vec<Conversation>, lane: u64) -> Vec<Option<StoreError>>
-    needs { Runtime, Journal, Waits } {
+    needs { Runtime, Journal, Waits, std.tasks.Tasks } {
     let landed = drive_lane(mut runs, lane)
     let errors: Vec<Option<StoreError>> = Vec.with_capacity(runs.len())
     for flight in move landed {
@@ -58,7 +58,7 @@ priv linear struct Landed { slot: u64, back: Returned }
 
 /// Run one waiting job. Each job gets one fork, whichever takes it.
 priv fn run_blocked(outbox: Mutex<Vec<Blocked>>, inbox: Mutex<Vec<Landed>>)
-    needs { Model, Tools, Deadline, Waits, std.tasks.Tasks } {
+    needs { Model, Tools, Deadline, Batch, Waits } {
     let taken = outbox.with { mut all => (try all.swap_remove(0)).ok() }
     if move taken is .Some(blocked) {
         let Blocked { ticket, job } = move blocked
@@ -75,7 +75,7 @@ priv fn take_landed(mut inbox: Vec<Landed>, slot: u64) -> Option<Landed> {
     .None
 }
 
-priv fn drive_lane(mut runs: Vec<Conversation>, lane: u64) -> Vec<Flight> needs { Runtime, Journal, Waits } {
+priv fn drive_lane(mut runs: Vec<Conversation>, lane: u64) -> Vec<Flight> needs { Runtime, Journal, Waits, std.tasks.Tasks } {
     let flights: Vec<Flight> = Vec.with_capacity(runs.len())
     for _ in 0..runs.len() { flights.push_linear(.{}) }
     let outbox: Mutex<Vec<Blocked>> = Mutex.new(Vec.new_linear<Blocked>())
@@ -147,7 +147,7 @@ priv fn drive_lane(mut runs: Vec<Conversation>, lane: u64) -> Vec<Flight> needs 
     flights
 }
 
-priv fn run_job(move job: Job) -> Returned needs { Model, Tools, Deadline, std.tasks.Tasks } {
+priv fn run_job(move job: Job) -> Returned needs { Model, Tools, Deadline, Batch } {
     match move job {
         .Model { s, call, prompt } => {
             let answer = ask_model(mut s, call, move prompt)
@@ -193,6 +193,7 @@ priv fn child_due(s: RunState) -> Option<(u64, str)> needs { std.sys.Clock } {
             .Child(id) => return .Some((i, id.clone()))
             .Complete(_) | .Pending => {}
             .Waiting(.Until(at)) if at <= now => {}
+            .Waiting(.Signal { deadline_ms: .Some(at), .. }) if at <= now => {}
             _ => return .None
         }
     }
@@ -350,7 +351,7 @@ priv fn Flight.take_back(mut f: Flight, mut run: Option<RunState>, move back: Re
 }
 
 /// End a step: settle a fault, return a child to its parent, and checkpoint.
-priv fn Flight.land(mut f: Flight, mut run: Option<RunState>, move s: RunState, move fault: Option<Fault>) needs { Progress, Journal } {
+priv fn Flight.land(mut f: Flight, mut run: Option<RunState>, move s: RunState, move fault: Option<Fault>) needs { Progress, Journal, std.sys.Clock } {
     if f.parent.take() is .Some(p) {
         let Parent { s: root, turn, sizes } = Box.take(mut p)
         f.sizes = move sizes

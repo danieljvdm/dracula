@@ -1,0 +1,110 @@
+/// Durable transient model retry and exponential backoff.
+/// Transitions transient provider failures into `Phase.RetryWait { attempt, resume_at_ms, reason }`
+/// so hosts (including Cloudflare Durable Objects) schedule an alarm and survive evictions.
+namespace agent
+
+/// Standard exponential backoff policy (500ms, 1s, 2s, ..., capped at 30s).
+pub fn ModelRetryPolicy.exponential(max_retries: u64) -> ModelRetryPolicy {
+    .{ max_retries, initial_delay_ms: 500, max_delay_ms: 30_000, multiplier: 2 }
+}
+
+/// Deterministic capped exponential backoff delay in milliseconds for 1-based `attempt`.
+pub fn backoff_delay_ms(policy: ModelRetryPolicy, attempt: u64) -> u64 {
+    if attempt <= 1 { return std.num.min(policy.initial_delay_ms, policy.max_delay_ms) }
+    let delay = policy.initial_delay_ms
+    let mult = std.num.max(1u64, policy.multiplier)
+    for _ in 1..attempt {
+        delay = std.u64.saturating_mul(delay, mult)
+        if delay >= policy.max_delay_ms { return policy.max_delay_ms }
+    }
+    std.num.min(delay, policy.max_delay_ms)
+}
+
+/// Attempt to schedule a durable retry on `s`; returns `true` if `s` transitioned to `Phase.RetryWait`.
+priv fn schedule_model_retry(mut s: RunState, reason: str) -> bool needs { Progress, std.sys.Clock } {
+    let policy = s.binding.retry
+    if policy.max_retries == 0 || s.retry_attempts >= policy.max_retries { return false }
+    if exhausted(s, true, 0).is_some() { return false }
+    let next_attempt = s.retry_attempts + 1
+    let delay = backoff_delay_ms(policy, next_attempt)
+    let resume_at_ms = std.u64.saturating_add(now_ms(), delay)
+    if s.expires_at_ms is .Some(exp) {
+        if resume_at_ms >= exp { return false }
+    }
+    s.retry_attempts = next_attempt
+    s.phase = .RetryWait { attempt: next_attempt, resume_at_ms, reason: reason.clone() }
+    Progress.emit(s.id, .RetryScheduled { attempt: next_attempt, resume_at_ms })
+    true
+}
+
+@derive(Copy)
+priv struct FlakyCounter { calls: u64 = 0 }
+
+priv layer Model.FlakyTwice: Model {
+    let state: Mutex<FlakyCounter> = Mutex.new(.{})
+    fn is_local() -> bool { true }
+    fn stream(_q: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        let n = state.with { mut c => c.calls += 1; c.calls }
+        if n <= 2 { fail .Unavailable("upstream 503") }
+        [.Response(.{ reply: .Final(.Str("recovered-on-3")) })]
+    }
+    fn cleanup(_id: str) {}
+}
+
+priv layer Model.ConfigBroken: Model {
+    fn is_local() -> bool { true }
+    fn stream(_q: ModelRequest) -> Vec<ModelEvent> fails { ModelError } {
+        fail .Config("bad api key")
+    }
+    fn cleanup(_id: str) {}
+}
+
+test "backoff_delay_ms doubles exponentially and caps at max_delay_ms" {
+    let p = ModelRetryPolicy { max_retries: 4, initial_delay_ms: 100, max_delay_ms: 350, multiplier: 2 }
+    assert backoff_delay_ms(p, 1) == 100
+    assert backoff_delay_ms(p, 2) == 200
+    assert backoff_delay_ms(p, 3) == 350
+    assert backoff_delay_ms(p, 4) == 350
+}
+
+test "durable model retry checkpoints RetryWait across wake boundaries and skips non-retryable Config errors" {
+    let a = Agent {
+        id: "retry-agent"
+        retry: .{ max_retries: 3, initial_delay_ms: 20, max_delay_ms: 40, multiplier: 2 }
+    }
+
+    provide {
+        Store.Memory, StoreReader.FromStore, Model.FlakyTwice, Tools.None,
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+    } {
+        let id = a.submit("c-retry", "k1", .Str("hello"), .None)?
+        // Attempt 1 fails transiently -> checkpoints into Phase.RetryWait with future wake!
+        let r1 = a.drive(id)?
+        assert r1.phase is .RetryWait { attempt: 1, .. }
+        let w1 = wake(now_ms())?
+        assert !w1.active && w1.at.is_some()
+
+        // Reload from Store after backoff delay (simulating DO eviction + alarm wake):
+        // Attempt 2 fails transiently -> RetryWait attempt 2.
+        std.sys.Clock.sleep(std.time.millis(30))
+        let r2 = a.drive(id)?
+        assert r2.phase is .RetryWait { attempt: 2, .. }
+
+        // Reload after second backoff -> Attempt 3 succeeds and resets retry_attempts!
+        std.sys.Clock.sleep(std.time.millis(50))
+        let r3 = a.drive(id)?
+        assert r3.output()? == .Str("recovered-on-3")
+        assert r3.retry_attempts == 0
+    }
+
+    // Non-retryable ModelError.Config must fail immediately with 0 retries scheduled.
+    provide {
+        Store.Memory, StoreReader.FromStore, Model.ConfigBroken, Tools.None,
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+    } {
+        let id = a.submit("c-noretry", "k2", .Str("hello"), .None)?
+        let failed = a.drive(id)?
+        assert failed.phase is .Settled(.Failed(_))
+        assert failed.retry_attempts == 0
+    }
+}

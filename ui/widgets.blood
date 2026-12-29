@@ -1,0 +1,348 @@
+/// Reusable Dracula agent UI components built on Blood's `ui` package:
+/// streaming assistant messages, collapsible reasoning panels, tool call badges,
+/// human approval gates, and durable sleep timer cards.
+namespace dracula_ui
+
+@derive(Copy, Eq)
+pub enum ToolStatus {
+    Running
+    Complete
+    Error
+    Approval
+    Sleeping
+}
+
+pub struct ToolBadge {
+    pub call_id: str
+    pub name: str
+    pub summary: str = ""
+    pub arguments_json: str = ""
+    pub result_json: str = ""
+    pub status: ToolStatus = .Running
+    pub expanded: bool = false
+}
+
+pub struct ReasoningState {
+    pub text: str = ""
+    pub streaming: bool = false
+    pub expanded: bool = false
+}
+
+pub struct ApprovalGate {
+    pub call_id: str
+    pub tool_name: str
+    pub arguments_json: str
+    pub note: str = "Non-idempotent action (`retry: Never`). Approve to continue or deny to abort."
+}
+
+pub struct SleepTimer {
+    pub label: str
+    pub wake_at_ms: u64
+    pub now_ms: u64
+}
+
+@derive(Copy, Eq)
+pub enum MessageRole {
+    User
+    Assistant
+    Steering
+}
+
+pub struct AgentMessage {
+    pub id: str
+    pub role: MessageRole
+    pub markdown: str = ""
+    pub streaming: bool = false
+    pub reasoning: Option<ReasoningState> = .None
+    pub tools: Vec<ToolBadge> = []
+    pub approval: Option<ApprovalGate> = .None
+    pub sleep: Option<SleepTimer> = .None
+}
+
+priv fn status_glyph(s: ToolStatus) -> str {
+    match s {
+        .Running => "●"
+        .Complete => "✓"
+        .Error => "✕"
+        .Approval => "!"
+        .Sleeping => "◷"
+    }
+}
+
+priv fn status_color(s: ToolStatus, p: Palette) -> ui.Color {
+    match s {
+        .Running => p.info
+        .Complete => p.ok
+        .Error => p.danger
+        .Approval => p.warn
+        .Sleeping => p.info
+    }
+}
+
+priv fn status_bg(s: ToolStatus, p: Palette) -> ui.Color {
+    match s {
+        .Running => p.info_soft
+        .Complete => p.ok_soft
+        .Error => p.danger_soft
+        .Approval => p.warn_soft
+        .Sleeping => p.info_soft
+    }
+}
+
+/// Compact tool-call badge pill with optional expanded arguments & result drawer.
+pub fn tool_badge<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    item: ToolBadge,
+    palette: Palette,
+    on_toggle: Option<Msg>,
+) {
+    let fg = status_color(item.status, palette)
+    let bg = status_bg(item.status, palette)
+    let pill_style = v.style(ui.Style {
+        bg: .Some(palette.surface_elevated)
+        hover_bg: .Some(palette.border)
+        border: .Some(palette.border_strong)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let dot_style = v.style(ui.Style {
+        bg: .Some(bg)
+        color: .Some(fg)
+        radius: 999.0
+        pad: ui.Insets.xy(6.0, 2.0)
+        font: ui.Font.sized(11.0, ui.FACE_BOLD)
+    })
+    let name_style = v.style(ui.Style {
+        color: .Some(palette.text)
+        font: ui.Font.sized(12.5, ui.FACE_MONO)
+    })
+    let summary_style = v.style(ui.Style {
+        color: .Some(palette.text_muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let drawer_style = v.style(ui.Style {
+        bg: .Some(palette.surface_code)
+        border: .Some(palette.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let mono_style = v.style(ui.Style {
+        color: .Some(palette.text_muted)
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+    })
+
+    v.col("tool-${item.call_id}", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("tool-pill-${item.call_id}", ui.Box {
+            style: pill_style, w: ui.Sizing.Hug, gap: 8.0, align: ui.Align.Center
+        }) { mut v =>
+            if on_toggle is .Some(msg) { v.on_click(msg.clone()) }
+            v.text("tool-dot-${item.call_id}", status_glyph(item.status), dot_style)
+            v.text("tool-name-${item.call_id}", item.name.clone(), name_style)
+            if !item.summary.is_empty() {
+                v.text("tool-sum-${item.call_id}", item.summary.clone(), summary_style)
+            }
+        }
+        if item.expanded {
+            v.col("tool-detail-${item.call_id}", ui.Box { style: drawer_style, gap: 4.0 }) { mut v =>
+                if !item.arguments_json.is_empty() {
+                    v.text("tool-args-${item.call_id}", "args: ${item.arguments_json}", mono_style)
+                }
+                if !item.result_json.is_empty() {
+                    v.text("tool-res-${item.call_id}", "result: ${item.result_json}", mono_style)
+                }
+            }
+        }
+    }
+}
+
+/// Collapsible reasoning / thinking accordion.
+pub fn reasoning_panel<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    state: ReasoningState,
+    palette: Palette,
+    on_toggle: Option<Msg>,
+) {
+    if state.text.is_empty() && !state.streaming { return }
+    let header_style = v.style(ui.Style {
+        bg: .Some(palette.surface_elevated)
+        hover_bg: .Some(palette.border)
+        border: .Some(palette.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let label_style = v.style(ui.Style {
+        color: .Some(if state.streaming { palette.info } else { palette.text_muted })
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let body_style = v.style(ui.Style {
+        bg: .Some(palette.surface_code)
+        border: .Some(palette.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 8.0)
+        color: .Some(palette.text_muted)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+
+    let chevron = if state.expanded { "▾" } else { "▸" }
+    let title = if state.streaming { "$chevron Thinking..." } else { "$chevron Thought process (${state.text.len()} chars)" }
+
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        v.row("$key-hdr", ui.Box { style: header_style, w: ui.Sizing.Hug, gap: 6.0 }) { mut v =>
+            if on_toggle is .Some(msg) { v.on_click(msg.clone()) }
+            v.text("$key-lbl", title, label_style)
+        }
+        if state.expanded && !state.text.is_empty() {
+            v.text("$key-body", state.text.clone(), body_style)
+        }
+    }
+}
+
+/// Inline human-in-the-loop approval gate card.
+pub fn approval_card<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    gate: ApprovalGate,
+    palette: Palette,
+    on_approve: Msg,
+    on_deny: Msg,
+) {
+    let card_style = v.style(ui.Style {
+        bg: .Some(palette.warn_soft)
+        border: .Some(palette.warn)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(palette.warn)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    let note_style = v.style(ui.Style {
+        color: .Some(palette.text_muted)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+    let args_style = v.style(ui.Style {
+        bg: .Some(palette.surface_code)
+        border: .Some(palette.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        color: .Some(palette.text)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let approve_style = v.style(ui.Style {
+        bg: .Some(palette.ok)
+        color: .Some(palette.canvas)
+        radius: 7.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    })
+    let deny_style = v.style(ui.Style {
+        bg: .Some(palette.danger_soft)
+        border: .Some(palette.danger)
+        border_w: 1.0
+        color: .Some(palette.danger)
+        radius: 7.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    })
+
+    v.col("approve-${gate.call_id}", ui.Box { style: card_style, gap: 8.0 }) { mut v =>
+        v.text("approve-title-${gate.call_id}", "Approval required · ${gate.tool_name}", title_style)
+        v.text("approve-note-${gate.call_id}", gate.note.clone(), note_style)
+        v.text("approve-args-${gate.call_id}", gate.arguments_json.clone(), args_style)
+        v.row("approve-actions-${gate.call_id}", ui.Box { gap: 8.0 }) { mut v =>
+            v.button_styled("approve-yes-${gate.call_id}", "Approve", approve_style, on_approve.clone())
+            v.button_styled("approve-no-${gate.call_id}", "Deny", deny_style, on_deny.clone())
+        }
+    }
+}
+
+/// Durable sleep timer card showing Cloudflare DO alarm countdown.
+pub fn sleep_card<Msg>(mut v: ui.View<Msg>, key: str, timer: SleepTimer, palette: Palette) {
+    let remaining_s = std.u64.saturating_sub(timer.wake_at_ms, timer.now_ms) / 1000
+    let card_style = v.style(ui.Style {
+        bg: .Some(palette.info_soft)
+        border: .Some(palette.info)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(14.0, 10.0)
+    })
+    let text_style = v.style(ui.Style {
+        color: .Some(palette.info)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    v.row(key, ui.Box { style: card_style, gap: 8.0, align: ui.Align.Center }) { mut v =>
+        v.text("$key-txt", "◷ ${timer.label} · wakes in ${remaining_s}s", text_style)
+    }
+}
+
+/// Full agent message card combining role chrome, collapsible reasoning, tool badges,
+/// GFM Markdown content, streaming indicator, and inline approval/sleep gates.
+pub fn message_card<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    msg: AgentMessage,
+    palette: Palette,
+    on_toggle_reasoning: Option<Msg>,
+    on_toggle_tool: |str| -> Option<Msg>,
+    on_approve: |str, bool| -> Msg,
+) {
+    let is_user = msg.role is .User
+    let is_steer = msg.role is .Steering
+    let card_style = v.style(ui.Style {
+        bg: .Some(if is_user { palette.user_bg } else if is_steer { palette.accent_soft } else { palette.surface })
+        border: .Some(if is_user { palette.user_border } else if is_steer { palette.accent } else { palette.border })
+        border_w: 1.0
+        radius: 12.0
+        pad: ui.Insets.xy(16.0, 12.0)
+    })
+    let role_style = v.style(ui.Style {
+        color: .Some(if is_steer { palette.accent } else { palette.text_subtle })
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+    })
+    let stream_style = v.style(ui.Style {
+        color: .Some(palette.accent)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+
+    let role_label = match msg.role {
+        .User => "YOU"
+        .Assistant => "ASSISTANT"
+        .Steering => "STEER"
+    }
+
+    v.col("msg-${msg.id}", ui.Box { style: card_style, gap: 10.0 }) { mut v =>
+        v.row("msg-hdr-${msg.id}", ui.Box { justify: ui.Justify.SpaceBetween, align: ui.Align.Center }) { mut v =>
+            v.text("msg-role-${msg.id}", role_label, role_style)
+            if msg.streaming {
+                v.text("msg-live-${msg.id}", "● Streaming", stream_style)
+            }
+        }
+        if msg.reasoning is .Some(r) {
+            reasoning_panel(mut v, "msg-reason-${msg.id}", r, palette, on_toggle_reasoning)
+        }
+        if !msg.tools.is_empty() {
+            v.col("msg-tools-${msg.id}", ui.Box { gap: 6.0 }) { mut v =>
+                for tool in msg.tools {
+                    let toggle = on_toggle_tool(tool.call_id.clone())
+                    tool_badge(mut v, tool, palette, toggle)
+                }
+            }
+        }
+        if !msg.markdown.is_empty() {
+            markdown(mut v, "msg-md-${msg.id}", msg.markdown.clone(), palette)
+        }
+        if msg.approval is .Some(gate) {
+            let yes = on_approve(gate.call_id.clone(), true)
+            let no = on_approve(gate.call_id.clone(), false)
+            approval_card(mut v, gate, palette, yes, no)
+        }
+        if msg.sleep is .Some(timer) {
+            sleep_card(mut v, "msg-sleep-${msg.id}", timer, palette)
+        }
+    }
+}

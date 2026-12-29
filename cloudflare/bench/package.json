@@ -1,0 +1,13 @@
+{
+  "name": "dracula-durable-bench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bench": "node ./run.mjs",
+    "dev:dracula": "npm --prefix dracula run dev",
+    "dev:pi": "npm --prefix pi run dev",
+    "deploy:dracula": "npm --prefix dracula run deploy",
+    "deploy:pi": "npm --prefix pi run deploy"
+  }
+}

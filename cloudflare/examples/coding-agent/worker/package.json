@@ -1,0 +1,24 @@
+{
+  "name": "dracula-coding-agent",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "make -C .. wasm",
+    "test": "vitest run --config vitest.config.ts",
+    "dev": "alchemy dev --config ../alchemy.run.ts",
+    "deploy": "alchemy deploy --config ../alchemy.run.ts"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@dracula/cf": "file:../../../packages/cf",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "^4.2.2"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.11.3",
+    "@cloudflare/workers-types": "^5.0.0",
+    "vitest": "4.1.12",
+    "wrangler": "^4.45.0"
+  }
+}

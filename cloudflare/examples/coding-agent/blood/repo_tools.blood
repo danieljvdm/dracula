@@ -1,0 +1,482 @@
+/// Pure-Blood coding tools layer (`Tools.Coding`) executing directly inside Dracula Wasm.
+/// Zero tool logic lives in JavaScript: checkout, file tree, read, grep, edit, write, revert,
+/// git status/diff, GitHub PR/issue inspection, approval-gated patch export, and durable timers
+/// are all implemented in Blood against `agent.Store` and `HttpGet`.
+namespace coding_agent
+
+priv fn arg_str(args: std.json.Value, key: str, fallback: str) -> str {
+    match args.get_view(key) {
+        .Some(.Str(s)) => s.clone()
+        _ => fallback.clone()
+    }
+}
+
+priv fn arg_u64(args: std.json.Value, key: str, fallback: u64) -> u64 {
+    match args.get_view(key) {
+        .Some(v) => v.as_u64() ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn arg_bool(args: std.json.Value, key: str, fallback: bool) -> bool {
+    match args.get_view(key) {
+        .Some(.Bool(b)) => b
+        _ => fallback
+    }
+}
+
+priv fn err_out(msg: str) -> agent.ToolOutput {
+    .Failed(.Str(msg.clone()))
+}
+
+priv fn ok_json<T: std.Json>(val: T) -> agent.ToolOutput {
+    let encoded = std.json.encode(val)
+    let parsed = std.json.Value.parse(encoded) catch { std.json.Bad { .. } => .Str(encoded) }
+    .Complete(parsed)
+}
+
+priv fn run_repo_checkout(args: std.json.Value, now_ms: u64) -> agent.ToolOutput
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let raw_repo = arg_str(args, "repo", "")
+    let owner = arg_str(args, "owner", "")
+    let repo = raw_repo.clone()
+    if owner.is_empty() && raw_repo.contains("/") {
+        let parts = raw_repo.split("/")
+        if parts.len() == 2 {
+            owner = parts[0].trim().clone()
+            repo = parts[1].trim().clone()
+        }
+    }
+    if owner.is_empty() || repo.is_empty() {
+        return err_out("provide `owner` and `repo` (or `repo` as \"owner/name\")")
+    }
+    let git_ref = arg_str(args, "ref", "")
+    let prefix = arg_str(args, "path_prefix", "")
+    let max_preload = arg_u64(args, "preload_files", 10u64)
+    match ws_checkout(.{ owner, repo, git_ref, prefix, max_preload }, now_ms)? {
+        .Ok(summary) => ok_json(summary)
+        .Err(msg) => err_out(msg)
+    }
+}
+
+priv fn run_list_files(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore } fails { agent.StoreError } {
+    let .Some(meta) = ws_get_meta()? else {
+        return err_out("no repository checked out yet; call repo_checkout first")
+    }
+    let prefix = normalize_path(arg_str(args, "prefix", ""))
+    let suffix = arg_str(args, "suffix", "")
+    let limit = std.num.clamp(arg_u64(args, "limit", 120u64), 1u64, 500u64)
+
+    let tree = ws_get_tree()?
+    let edits = ws_list_edits()?
+    let edit_map: Map<str, EditRecord> = Map.new()
+    for e in edits { edit_map.insert(e.path.clone(), e.clone()) }
+
+    let lines = "${meta.owner}/${meta.repo} @ ${meta.git_ref} (${meta.sha[0..std.num.min(10u64, meta.sha.len())]})\n"
+    let matched: u64 = 0
+    let shown: u64 = 0
+    let seen: Set<str> = []
+
+    for entry in tree {
+        let _ = seen.insert(entry.path.clone())
+        if !prefix.is_empty() && !entry.path.starts_with(prefix) { continue }
+        if !suffix.is_empty() && !entry.path.ends_with(suffix) { continue }
+        matched += 1
+        if shown < limit {
+            let tag = match edit_map.lookup(entry.path) {
+                .Some(e) => if e.deleted { "[D] " } else { "[M] " }
+                .None => "    "
+            }
+            lines.push("$tag${entry.path} (${entry.size} B)\n")
+            shown += 1
+        }
+    }
+    for e in edits {
+        if seen.contains(e.path) || e.deleted { continue }
+        if !prefix.is_empty() && !e.path.starts_with(prefix) { continue }
+        if !suffix.is_empty() && !e.path.ends_with(suffix) { continue }
+        matched += 1
+        if shown < limit {
+            lines.push("[A] ${e.path} (${e.content.len()} B)\n")
+            shown += 1
+        }
+    }
+    if matched > shown {
+        lines.push("...and ${matched - shown} more files (refine with `prefix` or `suffix`).")
+    }
+    .Complete(.Str(lines))
+}
+
+priv fn run_read_file(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let path = arg_str(args, "path", "")
+    let content = match ws_read_effective(path)? {
+        .Ok(c) => c
+        .Err(msg) => return err_out(msg)
+    }
+    let lines: Vec<str> = []
+    for l in content.lines() { lines.push(l.clone()) }
+    let total = lines.len()
+    let start_1 = std.num.max(1u64, arg_u64(args, "start_line", 1u64))
+    let default_end = std.num.min(total, start_1 + 199u64)
+    let end_1 = std.num.min(total, arg_u64(args, "end_line", default_end))
+    let norm = normalize_path(path)
+    let out = "# $norm (lines $start_1..$end_1 of $total)\n"
+    if start_1 <= end_1 && total > 0 {
+        for i in (start_1 - 1)..end_1 {
+            out.push("${i + 1}: ${lines[i]}\n")
+        }
+    }
+    .Complete(.Str(out))
+}
+
+priv fn run_grep(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let query = arg_str(args, "query", "")
+    if query.is_empty() { return err_out("query must be non-empty") }
+    let prefix = normalize_path(arg_str(args, "path_prefix", ""))
+    let ignore_case = arg_bool(args, "ignore_case", true)
+    let max_hits = std.num.clamp(arg_u64(args, "max_results", 40u64), 1u64, 100u64)
+    let needle = if ignore_case { ascii_lower_str(query) } else { query.clone() }
+
+    // If a prefix is provided, lazily warm up to 8 matching uncached text files from the repo tree.
+    if ws_get_meta()? is .Some(meta) {
+        let tree = ws_get_tree()?
+        let warmed: u64 = 0
+        for entry in tree {
+            if warmed >= 8 { break }
+            if !prefix.is_empty() && !entry.path.starts_with(prefix) { continue }
+            if entry.size > 48_000 { continue }
+            if ws_get_base(entry.path)?.is_some() { continue }
+            if ws_ensure_base(meta, entry.path)? is .Ok(_) { warmed += 1 }
+        }
+    }
+
+    let edits = ws_list_edits()?
+    let edit_map: Map<str, EditRecord> = Map.new()
+    for e in edits { edit_map.insert(e.path.clone(), e.clone()) }
+
+    let candidates: Vec<str> = []
+    let seen: Set<str> = []
+    for e in edits {
+        if !e.deleted && (prefix.is_empty() || e.path.starts_with(prefix)) {
+            let _ = seen.insert(e.path.clone())
+            candidates.push(e.path.clone())
+        }
+    }
+    let bases = ws_list_cached_bases()?
+    for rec in bases {
+        if seen.contains(rec.id) { continue }
+        if !prefix.is_empty() && !rec.id.starts_with(prefix) { continue }
+        let _ = seen.insert(rec.id.clone())
+        candidates.push(rec.id.clone())
+    }
+
+    let out = ""
+    let hits: u64 = 0
+    for path in candidates {
+        if hits >= max_hits { break }
+        let body = match edit_map.lookup(path) {
+            .Some(e) => if e.deleted { continue } else { e.content.clone() }
+            .None => ws_get_base(path)? ?? continue
+        }
+        let line_no: u64 = 0
+        for line in body.lines() {
+            line_no += 1
+            let hay = if ignore_case { ascii_lower_str(line) } else { line.clone() }
+            if hay.contains(needle) {
+                out.push("$path:$line_no: $line\n")
+                hits += 1
+                if hits >= max_hits { break }
+            }
+        }
+    }
+
+    if hits == 0 {
+        .Complete(.Str("No matches for \"$query\" across ${candidates.len()} checked-out file(s). Tip: pass `path_prefix` to load files in a specific directory."))
+    } else {
+        .Complete(.Str("Found $hits match(es) across ${candidates.len()} searched file(s):\n$out"))
+    }
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let count: u64 = 0
+    let pos: u64 = 0
+    while pos < haystack.len() {
+        let found = haystack.find_from(needle, pos) catch { std.NotFound { .. } => break }
+        count += 1
+        pos = found + needle.len()
+    }
+    count
+}
+
+priv fn run_edit_file(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let path = arg_str(args, "path", "")
+    let old_str = arg_str(args, "old_str", "")
+    let new_str = arg_str(args, "new_str", "")
+    let replace_all = arg_bool(args, "replace_all", false)
+    if old_str.is_empty() {
+        return err_out("old_str must be non-empty (use write_file to create a new file)")
+    }
+    let current = match ws_read_effective(path)? {
+        .Ok(c) => c
+        .Err(msg) => return err_out(msg)
+    }
+    let matches = count_occurrences(current, old_str)
+    if matches == 0 {
+        return err_out("old_str not found in $path; read the file first and copy exact text")
+    }
+    if matches > 1 && !replace_all {
+        return err_out("old_str matched $matches places in $path; provide more surrounding context or set replace_all: true")
+    }
+    let updated = if replace_all {
+        current.replace(old_str, new_str)
+    } else {
+        let idx = current.find_from(old_str, 0) catch {
+            std.NotFound { .. } => return err_out("old_str not found")
+        }
+        let end = idx + old_str.len()
+        "${current[0..idx]}$new_str${current[end..current.len()]}"
+    }
+    let norm = match ws_write_edit(path, updated)? {
+        .Ok(n) => n
+        .Err(msg) => return err_out(msg)
+    }
+    let diff = workspace_diff(norm)?
+    .Complete(.Str("Updated $norm ($matches replacement(s)).\n\n$diff"))
+}
+
+priv fn run_write_file(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let path = arg_str(args, "path", "")
+    let content = arg_str(args, "content", "")
+    let norm = match ws_write_edit(path, content)? {
+        .Ok(n) => n
+        .Err(msg) => return err_out(msg)
+    }
+    let diff = workspace_diff(norm)?
+    .Complete(.Str("Wrote $norm (${content.len()} bytes).\n\n$diff"))
+}
+
+priv fn run_revert_file(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore } fails { agent.StoreError } {
+    let path = arg_str(args, "path", "")
+    match ws_revert_edit(path)? {
+        .Ok(true) => .Complete(.Str("Reverted $path to checked-out base."))
+        .Ok(false) => .Complete(.Str("No pending workspace edit for $path."))
+        .Err(msg) => err_out(msg)
+    }
+}
+
+priv fn run_git_status() -> agent.ToolOutput needs { WsStore } fails { agent.StoreError } {
+    let .Some(meta) = ws_get_meta()? else {
+        return .Complete(.Str("No repository checked out yet."))
+    }
+    let edits = ws_list_edits()?
+    let out = "Repo: ${meta.owner}/${meta.repo}\nRef: ${meta.git_ref} (${meta.sha})\nTracked files: ${meta.file_count} (${meta.preloaded_count} preloaded)\n"
+    if edits.is_empty() {
+        out.push("Working tree clean (0 modified files).")
+    } else {
+        out.push("Changes (${edits.len()} file(s)):\n")
+        for e in edits {
+            let status = if e.deleted { "deleted" }
+                else if ws_get_base(e.path)?.is_some() { "modified" }
+                else { "added" }
+            out.push("  $status: ${e.path}\n")
+        }
+    }
+    .Complete(.Str(out))
+}
+
+priv fn run_git_diff(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore } fails { agent.StoreError } {
+    let path = arg_str(args, "path", "")
+    let diff = workspace_diff(path)?
+    if diff.is_empty() {
+        .Complete(.Str("(no workspace changes)"))
+    } else {
+        .Complete(.Str(diff))
+    }
+}
+
+priv fn resolve_owner_repo(args: std.json.Value) -> Result<(str, str), str>
+    needs { WsStore } fails { agent.StoreError } {
+    let owner = arg_str(args, "owner", "")
+    let repo = arg_str(args, "repo", "")
+    if !owner.is_empty() && !repo.is_empty() {
+        if !valid_slug(owner) || !valid_slug(repo) { return .Err("invalid owner/repo") }
+        return .Ok((owner, repo))
+    }
+    if ws_get_meta()? is .Some(meta) {
+        return .Ok((meta.owner, meta.repo))
+    }
+    .Err("provide owner and repo, or check out a repository first")
+}
+
+priv fn run_github_list_prs(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let (owner, repo) = match resolve_owner_repo(args)? {
+        .Ok(pair) => pair
+        .Err(msg) => return err_out(msg)
+    }
+    let state = arg_str(args, "state", "open")
+    let limit = std.num.clamp(arg_u64(args, "limit", 10u64), 1u64, 20u64)
+    let url = "https://api.github.com/repos/$owner/$repo/pulls?state=$state&per_page=$limit"
+    let res = try HttpGet.get(url, 262_144u64)
+    let raw = match res {
+        .Ok(body) => body
+        .Err(.Failed(msg)) => return err_out("GitHub PR list failed: $msg")
+    }
+    let val = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return err_out("invalid GitHub PR JSON") }
+    if !val.is_array() { return err_out("unexpected GitHub PR response") }
+    let out = "Pull requests for $owner/$repo ($state):\n"
+    for i in 0..val.len() {
+        if val.at_view(i) is .Some(pr) {
+            let num = match pr.get_view("number") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let title = match pr.get_view("title") { .Some(.Str(t)) => t.clone(), _ => "" }
+            let user = match pr.get_view("user") {
+                .Some(u) => match u.get_view("login") { .Some(.Str(l)) => l.clone(), _ => "" }
+                .None => ""
+            }
+            out.push("- #$num: $title (@$user)\n")
+        }
+    }
+    .Complete(.Str(out))
+}
+
+priv fn run_github_read_pr(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let (owner, repo) = match resolve_owner_repo(args)? {
+        .Ok(pair) => pair
+        .Err(msg) => return err_out(msg)
+    }
+    let number = arg_u64(args, "number", 0u64)
+    if number == 0 { return err_out("number must be a positive PR number") }
+    let url = "https://api.github.com/repos/$owner/$repo/pulls/$number"
+    let res = try HttpGet.get(url, 262_144u64)
+    let raw = match res {
+        .Ok(body) => body
+        .Err(.Failed(msg)) => return err_out("GitHub PR fetch failed: $msg")
+    }
+    let pr = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return err_out("invalid GitHub PR JSON") }
+    let title = match pr.get_view("title") { .Some(.Str(t)) => t.clone(), _ => "" }
+    let state = match pr.get_view("state") { .Some(.Str(s)) => s.clone(), _ => "" }
+    let body = match pr.get_view("body") { .Some(.Str(b)) => b.clone(), _ => "" }
+    let files_url = "https://api.github.com/repos/$owner/$repo/pulls/$number/files?per_page=30"
+    let files_res = try HttpGet.get(files_url, 262_144u64)
+    let files_summary = match files_res {
+        .Ok(fr) => {
+            let fv = std.json.Value.parse(fr) catch { std.json.Bad { .. } => .Null }
+            let s = ""
+            if fv.is_array() {
+                for i in 0..fv.len() {
+                    if fv.at_view(i) is .Some(item) {
+                        let fname = match item.get_view("filename") { .Some(.Str(f)) => f.clone(), _ => "" }
+                        let st = match item.get_view("status") { .Some(.Str(x)) => x.clone(), _ => "" }
+                        let add = match item.get_view("additions") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                        let del = match item.get_view("deletions") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                        s.push("- [$st] $fname (+$add/-$del)\n")
+                    }
+                }
+            }
+            s
+        }
+        .Err(.Failed(_)) => ""
+    }
+    .Complete(.Str("# PR #$number: $title ($state)\n\n$body\n\n## Changed files\n$files_summary"))
+}
+
+priv fn run_github_list_issues(args: std.json.Value) -> agent.ToolOutput
+    needs { WsStore, HttpGet } fails { agent.StoreError } {
+    let (owner, repo) = match resolve_owner_repo(args)? {
+        .Ok(pair) => pair
+        .Err(msg) => return err_out(msg)
+    }
+    let state = arg_str(args, "state", "open")
+    let limit = std.num.clamp(arg_u64(args, "limit", 10u64), 1u64, 20u64)
+    let url = "https://api.github.com/repos/$owner/$repo/issues?state=$state&per_page=$limit"
+    let res = try HttpGet.get(url, 262_144u64)
+    let raw = match res {
+        .Ok(body) => body
+        .Err(.Failed(msg)) => return err_out("GitHub issues fetch failed: $msg")
+    }
+    let val = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return err_out("invalid GitHub issues JSON") }
+    if !val.is_array() { return err_out("unexpected GitHub issues response") }
+    let out = "Issues for $owner/$repo ($state):\n"
+    for i in 0..val.len() {
+        if val.at_view(i) is .Some(issue) {
+            if issue.get_view("pull_request").is_some() { continue }
+            let num = match issue.get_view("number") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            let title = match issue.get_view("title") { .Some(.Str(t)) => t.clone(), _ => "" }
+            out.push("- #$num: $title\n")
+        }
+    }
+    .Complete(.Str(out))
+}
+
+priv fn run_export_patch(args: std.json.Value, now_ms: u64) -> agent.ToolOutput
+    needs { WsStore } fails { agent.StoreError } {
+    let name = arg_str(args, "name", "workspace.patch")
+    let diff = workspace_diff("")?
+    if diff.is_empty() {
+        return err_out("no workspace edits to export")
+    }
+    let edits = ws_list_edits()?
+    let (repo_label, sha) = match ws_get_meta()? {
+        .Some(m) => ("${m.owner}/${m.repo}", m.sha)
+        .None => ("local", "HEAD")
+    }
+    let patch = SavedPatch {
+        name: name.clone(),
+        repo: repo_label,
+        sha,
+        created_at_ms: now_ms,
+        files_changed: edits.len(),
+        diff,
+    }
+    ws_save_patch(patch)?
+    ok_json(patch)
+}
+
+priv fn run_sleep_timer(args: std.json.Value, now_ms: u64) -> agent.ToolOutput {
+    let secs = std.num.clamp(arg_u64(args, "seconds", 3u64), 1u64, 300u64)
+    .Wait(.Until(now_ms + secs * 1000u64))
+}
+
+pub layer Tools.Coding: agent.Tools needs { WsStore, HttpGet, std.sys.Clock } {
+    fn is_local() -> bool { false }
+    fn validate(_call: agent.ToolCall, _spec: agent.ToolSpec) fails { agent.ToolError, std.json.Bad } {}
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.ToolError, std.json.Bad } {
+        let args = ctx.call.arguments.value()?
+        let now_ms = agent.now_ms()
+        let name = ctx.call.name
+        let res = try {
+            if name == "repo_checkout" { run_repo_checkout(args, now_ms)? }
+            else if name == "list_files" { run_list_files(args)? }
+            else if name == "read_file" { run_read_file(args)? }
+            else if name == "grep" { run_grep(args)? }
+            else if name == "edit_file" { run_edit_file(args)? }
+            else if name == "write_file" { run_write_file(args)? }
+            else if name == "revert_file" { run_revert_file(args)? }
+            else if name == "git_status" { run_git_status()? }
+            else if name == "git_diff" { run_git_diff(args)? }
+            else if name == "github_list_prs" { run_github_list_prs(args)? }
+            else if name == "github_read_pr" { run_github_read_pr(args)? }
+            else if name == "github_list_issues" { run_github_list_issues(args)? }
+            else if name == "export_patch" { run_export_patch(args, now_ms)? }
+            else if name == "sleep_timer" { run_sleep_timer(args, now_ms) }
+            else { fail agent.ToolError.Rejected("unknown coding tool: $name") }
+        } catch {
+            agent.StoreError.NotFound => fail agent.ToolError.Failed("store record not found")
+            agent.StoreError.Stale => fail agent.ToolError.Failed("concurrent workspace write")
+            agent.StoreError.Unavailable(m) => fail agent.ToolError.Failed(m)
+            agent.StoreError.Corrupt(m) => fail agent.ToolError.Failed(m)
+            _ => ?
+        }
+        res
+    }
+    fn cleanup(_ctx: agent.ToolContext) {}
+}

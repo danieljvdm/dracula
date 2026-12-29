@@ -1,0 +1,517 @@
+/// Host imports and Blood service layers for running Dracula inside a
+/// Cloudflare Durable Object (wasm32-unknown-unknown cdylib + JSPI shim).
+namespace cloudflare_host
+
+pub shareable extern service Sys {
+    /// Copies pending host bytes produced by the previous call into `out`.
+    fn take(mut out: [u8]) -> i32 = "dracula_take";
+    /// Byte length of any pending host payload or error message.
+    fn pending() -> i32 = "dracula_pending";
+    /// Hands the JSON response (`ok == 1`) or JSON error (`ok == 0`) back to JS.
+    fn reply(ok: u32, payload: [u8]) = "dracula_reply";
+
+    /// Sync DO SQLite store imports (no JSPI).
+    fn store_read(collection: [u8], id: [u8]) -> i32 = "dracula_store_read";
+    fn store_scan(collection: [u8], group: [u8], has_group: u32) -> i32 = "dracula_store_scan";
+    fn store_entries(stream: [u8], start: u64, end: u64) -> i32 = "dracula_store_entries";
+    fn store_newest(stream: [u8], bytes: u64) -> i32 = "dracula_store_newest";
+    /// Atomic `ctx.storage.transactionSync` CAS commit for writes + append-only entries.
+    /// Returns 0 ok, -3 stale, -2 error.
+    fn store_commit(tx_json: [u8]) -> i32 = "dracula_store_commit";
+
+    /// Sync wall clock (ms since Unix epoch) and monotonic clock (ns).
+    fn clock_wall_ms() -> u64 = "dracula_clock_wall_ms";
+    fn clock_mono_ns() -> u64 = "dracula_clock_mono_ns";
+    /// Sync `crypto.getRandomValues` directly into `out`.
+    fn random_bytes(mut out: [u8]) -> i32 = "dracula_random_bytes";
+
+    /// Sync progress push (forwarded to connected WebSockets / observers).
+    fn progress_emit(run_id: [u8], event_json: [u8]) = "dracula_progress_emit";
+
+    /// JSPI-suspending HTTP POST to the model endpoint. Credentials stay in JS.
+    fn model_fetch(url: [u8], body: [u8], timeout_ms: u64, max_bytes: u64) -> i32 = "dracula_model_fetch";
+    /// JSPI-suspending host tool dispatch.
+    fn tool_exec(req_json: [u8]) -> i32 = "dracula_tool_exec";
+
+    /// Bitmask of Blood services overridden by host/Effect layers (0 = all native Blood).
+    /// Bit 0 = Hooks, Bit 1 = Authorizer, Bit 2 = Memory, Bit 3 = CompactionStrategy.
+    fn host_caps() -> u32 = "dracula_host_caps";
+    /// JSPI-suspending generic bridge into host/Effect service layers.
+    fn layer_call(service_name: [u8], op: [u8], req_json: [u8]) -> i32 = "dracula_layer_call";
+}
+
+pub const CAP_HOOKS: u32 = 1u32
+pub const CAP_AUTHORIZER: u32 = 2u32
+pub const CAP_MEMORY: u32 = 4u32
+pub const CAP_COMPACTION: u32 = 8u32
+
+priv fn taken_bytes(n: i32) -> Vec<u8> needs { Sys } {
+    if n <= 0 { return [] }
+    let buf: Vec<u8> = std.Vec.filled<u8>(n.to_u64(), 0u8)
+    let _ = Sys.take(mut buf)
+    buf
+}
+
+priv fn taken_str(n: i32) -> str needs { Sys } {
+    std.text.from_utf8_lossy(taken_bytes(n))
+}
+
+priv fn host_error(fallback: str) -> str needs { Sys } {
+    let n = Sys.pending()
+    if n > 0 { taken_str(n) } else { fallback.clone() }
+}
+
+@derive(std.Json)
+priv struct WireWrite {
+    record: agent.Record
+    expected: Option<u64>
+}
+
+@derive(std.Json)
+priv struct WireEntry {
+    stream: str
+    at: u64
+    data: str
+}
+
+@derive(std.Json)
+priv struct WireTransaction {
+    writes: Vec<WireWrite>
+    entries: Vec<WireEntry>
+}
+
+pub layer Store.Worker: agent.Store needs { Sys } {
+    fn read(collection: str, id: str) -> agent.Record fails { agent.StoreError } {
+        let n = Sys.store_read(collection, id)
+        if n == -1 { fail .NotFound }
+        if n < 0 { fail .Unavailable(host_error("store read failed")) }
+        let text = taken_str(n)
+        std.json.decode<agent.Record>(text) catch {
+            std.json.Bad { .. } => fail .Corrupt("unreadable store record")
+        }
+    }
+
+    fn scan(collection: str, group: Option<str>) -> Vec<agent.Record> fails { agent.StoreError } {
+        let n = match group {
+            .Some(g) => Sys.store_scan(collection, g, 1u32)
+            .None => Sys.store_scan(collection, "", 0u32)
+        }
+        if n < 0 { fail .Unavailable(host_error("store scan failed")) }
+        let text = taken_str(n)
+        std.json.decode<Vec<agent.Record>>(text) catch {
+            std.json.Bad { .. } => fail .Corrupt("unreadable store scan")
+        }
+    }
+
+    fn entries(stream: str, span: agent.Span) -> Vec<str> fails { agent.StoreError } {
+        let n = Sys.store_entries(stream, span.start, span.end)
+        if n < 0 { fail .Unavailable(host_error("store entries failed")) }
+        let text = taken_str(n)
+        std.json.decode<Vec<str>>(text) catch {
+            std.json.Bad { .. } => fail .Corrupt("unreadable store entries")
+        }
+    }
+
+    fn newest(stream: str, bytes: u64) -> agent.Span fails { agent.StoreError } {
+        let n = Sys.store_newest(stream, bytes)
+        if n < 0 { fail .Unavailable(host_error("store newest failed")) }
+        let text = taken_str(n)
+        std.json.decode<agent.Span>(text) catch {
+            std.json.Bad { .. } => fail .Corrupt("unreadable store span")
+        }
+    }
+
+    fn commit(t: agent.Transaction) fails { agent.StoreError } {
+        let tx = WireTransaction {
+            writes: [WireWrite { record: w.record.clone(), expected: w.expected } for w in t.writes],
+            entries: [WireEntry { stream: e.stream.clone(), at: e.at, data: e.data.clone() } for e in t.entries],
+        }
+        let encoded = std.json.encode(tx)
+        let rc = Sys.store_commit(encoded)
+        if rc == 0 { return }
+        if rc == -3 { fail .Stale }
+        fail .Unavailable(host_error("store commit failed"))
+    }
+}
+
+pub layer Clock.Worker: std.sys.Clock needs { Sys } {
+    fn now() -> u64 { Sys.clock_mono_ns() }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: (Sys.clock_wall_ms() * 1_000_000u64).to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+pub layer Random.Worker: std.sys.Random needs { Sys } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let buf: Vec<u8> = std.Vec.filled<u8>(n, 0u8)
+        let rc = Sys.random_bytes(mut buf)
+        if rc < 0 { fail std.os.Errno { code: 5i32 } }
+        buf
+    }
+}
+
+@derive(std.Json)
+priv struct ProgressEnvelope {
+    kind: str
+    text: Option<str> = .None
+    count: Option<u64> = .None
+    revision: Option<u64> = .None
+    attempt: Option<u64> = .None
+    resume_at_ms: Option<u64> = .None
+    span: Option<agent.SpanRecord> = .None
+}
+
+pub layer Progress.Worker: agent.Progress needs { Sys } {
+    fn emit(run_id: str, kind: agent.ProgressKind) {
+        let env = match kind {
+            .ModelStarted => ProgressEnvelope { kind: "model_started" }
+            .TextDelta(t) => ProgressEnvelope { kind: "text_delta", text: .Some(t.clone()) }
+            .ReasoningDelta(t) => ProgressEnvelope { kind: "reasoning_delta", text: .Some(t.clone()) }
+            .ToolsStarted(n) => ProgressEnvelope { kind: "tools_started", count: .Some(n) }
+            .RetryScheduled { attempt, resume_at_ms } => ProgressEnvelope {
+                kind: "retry_scheduled", attempt: .Some(attempt), resume_at_ms: .Some(resume_at_ms)
+            }
+            .Committed(rev) => ProgressEnvelope { kind: "committed", revision: .Some(rev) }
+            .Compacted => ProgressEnvelope { kind: "compacted" }
+            .Settled => ProgressEnvelope { kind: "settled" }
+        }
+        let encoded = std.json.encode(env)
+        Sys.progress_emit(run_id, encoded)
+    }
+}
+
+/// Emits completed W3C spans over `dracula_progress_emit` (`kind: "trace_span"`) so JS hosts
+/// can forward Blood engine spans to OpenTelemetry / Cloudflare observability without extra imports.
+pub layer Tracer.Worker: agent.Tracer needs { Sys } {
+    fn record(span: agent.SpanRecord) {
+        let run_id = for attr in span.attributes {
+            if attr.key == "dracula.run_id" { break attr.value.clone() }
+        } else { "" }
+        let env = ProgressEnvelope { kind: "trace_span", span: .Some(span.clone()) }
+        Sys.progress_emit(run_id, std.json.encode(env))
+    }
+}
+
+pub layer Model.Worker: agent.Model needs { Sys } {
+    fn is_local() -> bool { false }
+    fn stream(q: agent.ModelRequest) -> Vec<agent.ModelEvent> fails { agent.ModelError } {
+        let route = std.json.decode<agent.openai.Route>(q.binding.config.route) catch {
+            std.json.Bad { .. } => fail .Config("invalid OpenAI route")
+        }
+        let body = std.bytes.Bytes.with_capacity(1024)
+        agent.openai.body_into(route.api, q, mut body)?
+        let cap = std.num.min(std.u64.saturating_mul(q.binding.limits.max_response_bytes, 8u64), 64u64 * 1024u64 * 1024u64)
+        let n = Sys.model_fetch(route.endpoint(), body.view_of(), q.timeout_ms, cap)
+        if n < 0 { fail .Unavailable(host_error("model request failed")) }
+        let wire = taken_str(n)
+        agent.openai.stream(route.api, q.binding.output_schema, wire)
+    }
+    fn cleanup(_run_id: str) {}
+}
+
+@derive(std.Json)
+priv struct ToolExecReq {
+    run_id: str
+    call_id: str
+    name: str
+    version: str
+    idempotency_key: str
+    arguments: std.json.Value
+    timeout_ms: u64
+    max_output_bytes: u64
+    traceparent: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ToolExecResp {
+    kind: str
+    value: Option<std.json.Value> = .None
+    at_ms: Option<u64> = .None
+    prompt: Option<str> = .None
+    reason: Option<str> = .None
+    signal_name: Option<str> = .None
+    signal_key: Option<str> = .None
+    deadline_ms: Option<u64> = .None
+}
+
+pub layer Tools.Worker: agent.Tools needs { Sys } {
+    fn is_local() -> bool { false }
+    fn validate(_call: agent.ToolCall, _spec: agent.ToolSpec) fails { agent.ToolError, std.json.Bad } {}
+    fn execute(ctx: agent.ToolContext) -> agent.ToolOutput fails { agent.ToolError, std.json.Bad } {
+        let args = ctx.call.arguments.value()?
+        let req = ToolExecReq {
+            run_id: ctx.run_id.to_owned(),
+            call_id: ctx.call.id.clone(),
+            name: ctx.call.name.clone(),
+            version: ctx.version.to_owned(),
+            idempotency_key: ctx.idempotency_key.to_owned(),
+            arguments: args,
+            timeout_ms: ctx.timeout_ms,
+            max_output_bytes: ctx.max_output_bytes,
+            traceparent: if ctx.traceparent.is_empty() { .None } else { .Some(ctx.traceparent.to_owned()) },
+        }
+        let encoded = std.json.encode(req)
+        let n = Sys.tool_exec(encoded)
+        if n < 0 { fail .Failed(host_error("tool execution failed")) }
+        let text = taken_str(n)
+        let resp = std.json.decode<ToolExecResp>(text) catch {
+            std.json.Bad { .. } => fail .Failed("unreadable tool response")
+        }
+        if resp.kind == "complete" {
+            .Complete(resp.value ?? .Null)
+        } else if resp.kind == "failed" {
+            .Failed(resp.value ?? .Null)
+        } else if resp.kind == "rejected" {
+            fail .Rejected(resp.reason ?? "tool refused the call")
+        } else if resp.kind == "wait_until" {
+            let .Some(at) = resp.at_ms else { fail .Failed("missing wait_until at_ms") }
+            .Wait(.Until(at))
+        } else if resp.kind == "wait_input" {
+            .Wait(.Input(resp.prompt ?? ""))
+        } else if resp.kind == "wait_signal" {
+            let .Some(sname) = resp.signal_name else { fail .Failed("missing wait_signal signal_name") }
+            let .Some(skey) = resp.signal_key else { fail .Failed("missing wait_signal signal_key") }
+            .Wait(.Signal { name: sname, key: skey, deadline_ms: resp.deadline_ms })
+        } else {
+            fail .Failed("unknown tool response kind")
+        }
+    }
+    fn cleanup(_ctx: agent.ToolContext) {}
+}
+
+priv fn invoke_layer_json(service_name: str, op: str, req_json: str) -> Result<str, str> needs { Sys } {
+    let n = Sys.layer_call(service_name, op, req_json)
+    if n < 0 { return .Err(host_error("layer call failed: $service_name.$op")) }
+    .Ok(taken_str(n))
+}
+
+priv fn tool_ctx_req(ctx: agent.ToolContext) -> ToolExecReq {
+    let args = ctx.call.arguments.value() catch { std.json.Bad { .. } => .Null }
+    ToolExecReq {
+        run_id: ctx.run_id.to_owned(),
+        call_id: ctx.call.id.clone(),
+        name: ctx.call.name.clone(),
+        version: ctx.version.to_owned(),
+        idempotency_key: ctx.idempotency_key.to_owned(),
+        arguments: args,
+        timeout_ms: ctx.timeout_ms,
+        max_output_bytes: ctx.max_output_bytes,
+        traceparent: if ctx.traceparent.is_empty() { .None } else { .Some(ctx.traceparent.to_owned()) },
+    }
+}
+
+@derive(std.Json)
+priv struct WireBeforeRequestReq {
+    run_id: str
+    instructions: str
+    model: str
+    turn: u64
+    remaining_tokens: u64
+    timeout_ms: u64
+    allow_tool_calls: bool
+    history_count: u64
+    derived_context_count: u64
+}
+
+@derive(std.Json)
+priv struct WireRequestAction {
+    kind: str = "continue"
+    instructions: Option<str> = .None
+    extra_context: Vec<std.json.Value> = []
+}
+
+@derive(std.Json)
+priv struct WireToolAction {
+    kind: str = "allow"
+    reason: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct WireAfterToolReq {
+    call: ToolExecReq
+    output_kind: str
+    value: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct WirePostToolAction {
+    kind: str = "continue"
+    value: Option<std.json.Value> = .None
+    message: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct WireFailureReport {
+    run_id: str
+    model: str
+    turn: u64
+    reason: str
+    retryable: bool
+}
+
+/// Bridges `agent.Hooks` to a host/Effect `DraculaHooks` layer when `CAP_HOOKS` is set.
+/// Zero allocations and zero JSPI crossings when `CAP_HOOKS` is clear.
+pub layer Hooks.Worker: agent.Hooks needs { Sys } {
+    fn before_request(req: agent.ModelRequest) -> agent.RequestAction {
+        if (Sys.host_caps() & CAP_HOOKS) == 0u32 { return .Continue }
+        let wire = WireBeforeRequestReq {
+            run_id: req.run_id.to_owned(),
+            instructions: req.binding.instructions.clone(),
+            model: req.binding.config.model.clone(),
+            turn: req.turn,
+            remaining_tokens: req.remaining_tokens,
+            timeout_ms: req.timeout_ms,
+            allow_tool_calls: req.allow_tool_calls,
+            history_count: req.history.len(),
+            derived_context_count: req.derived_context.len(),
+        }
+        let .Ok(raw) = invoke_layer_json("hooks", "before_request", std.json.encode(wire)) else {
+            return .Continue
+        }
+        let parsed = std.json.decode<WireRequestAction>(raw) catch {
+            std.json.Bad { .. } => return .Continue
+        }
+        if parsed.kind == "rewrite" {
+            .Rewrite { instructions: parsed.instructions, extra_context: parsed.extra_context }
+        } else {
+            .Continue
+        }
+    }
+
+    fn before_tool(ctx: agent.ToolContext) -> agent.ToolAction {
+        if (Sys.host_caps() & CAP_HOOKS) == 0u32 { return .Allow }
+        let .Ok(raw) = invoke_layer_json("hooks", "before_tool", std.json.encode(tool_ctx_req(ctx))) else {
+            return .Allow
+        }
+        let parsed = std.json.decode<WireToolAction>(raw) catch {
+            std.json.Bad { .. } => return .Allow
+        }
+        if parsed.kind == "block" {
+            .Block(parsed.reason ?? "blocked by hook")
+        } else {
+            .Allow
+        }
+    }
+
+    fn after_tool(ctx: agent.ToolContext, output: agent.ToolOutput) -> agent.PostToolAction {
+        if (Sys.host_caps() & CAP_HOOKS) == 0u32 { return .Continue }
+        let (output_kind, value): (str, Option<std.json.Value>) = match output {
+            .Complete(v) => ("complete", .Some(v.clone()))
+            .Failed(v) => ("failed", .Some(v.clone()))
+            .Wait(_) => ("wait", .None)
+            .Later => ("later", .None)
+        }
+        let wire = WireAfterToolReq { call: tool_ctx_req(ctx), output_kind, value }
+        let .Ok(raw) = invoke_layer_json("hooks", "after_tool", std.json.encode(wire)) else {
+            return .Continue
+        }
+        let parsed = std.json.decode<WirePostToolAction>(raw) catch {
+            std.json.Bad { .. } => return .Continue
+        }
+        if parsed.kind == "replace" {
+            .Replace(parsed.value ?? .Null)
+        } else if parsed.kind == "fail" {
+            .Fail(parsed.message ?? "failed by hook")
+        } else {
+            .Continue
+        }
+    }
+
+    fn after_model_failure(report: agent.FailureReport) {
+        if (Sys.host_caps() & CAP_HOOKS) == 0u32 { return }
+        let wire = WireFailureReport {
+            run_id: report.run_id.clone(),
+            model: report.model.clone(),
+            turn: report.turn,
+            reason: report.reason.clone(),
+            retryable: report.retryable,
+        }
+        let _ = invoke_layer_json("hooks", "after_model_failure", std.json.encode(wire))
+    }
+}
+
+@derive(std.Json)
+priv struct WireAuthorizeResp {
+    allow: bool
+}
+
+/// Bridges `agent.Authorizer` to a host/Effect `DraculaAuthorizer` layer when `CAP_AUTHORIZER` is set.
+pub layer Authorizer.Worker: agent.Authorizer needs { Sys } {
+    fn is_local() -> bool { (Sys.host_caps() & CAP_AUTHORIZER) == 0u32 }
+    fn authorize(ctx: agent.ToolContext) -> bool {
+        if (Sys.host_caps() & CAP_AUTHORIZER) == 0u32 { return true }
+        let .Ok(raw) = invoke_layer_json("authorizer", "authorize", std.json.encode(tool_ctx_req(ctx))) else {
+            return false
+        }
+        let parsed = std.json.decode<WireAuthorizeResp>(raw) catch {
+            std.json.Bad { .. } => return false
+        }
+        parsed.allow
+    }
+}
+
+@derive(std.Json)
+priv struct WireMemoryRecallReq {
+    conversation: str
+    policy: agent.MemoryPolicy
+}
+
+/// Bridges `agent.Memory` to a host/Effect `DraculaMemory` layer when `CAP_MEMORY` is set;
+/// otherwise delegates directly to the inner Blood `agent.Memory` layer (`Memory.Stored`).
+pub layer Memory.Worker: agent.Memory needs { Sys, agent.Memory } {
+    fn recall(conversation: str, policy: agent.MemoryPolicy) -> Vec<std.json.Value> fails { agent.StoreError } {
+        if (Sys.host_caps() & CAP_MEMORY) == 0u32 {
+            return agent.Memory.recall(conversation, policy)?
+        }
+        let req = WireMemoryRecallReq { conversation: conversation.clone(), policy }
+        let raw = match invoke_layer_json("memory", "recall", std.json.encode(req)) {
+            .Ok(text) => text
+            .Err(msg) => fail .Unavailable(msg)
+        }
+        std.json.decode<Vec<std.json.Value>>(raw) catch {
+            std.json.Bad { .. } => fail .Corrupt("unreadable memory recall response")
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct WireCompactionDecision {
+    kind: str = "default"
+    kept: Option<u64> = .None
+    summary_tokens: Option<u64> = .None
+    prompt: Option<str> = .None
+    summary: Option<str> = .None
+}
+
+/// Bridges `agent.CompactionStrategy` to a host/Effect `DraculaCompactionStrategy` layer
+/// when `CAP_COMPACTION` is set. Zero allocations when unset.
+pub layer CompactionStrategy.Worker: agent.CompactionStrategy needs { Sys } {
+    fn is_enabled() -> bool { (Sys.host_caps() & CAP_COMPACTION) != 0u32 }
+    fn plan(input: agent.CompactionInput) -> agent.CompactionDecision {
+        if (Sys.host_caps() & CAP_COMPACTION) == 0u32 { return .Default }
+        let .Ok(raw) = invoke_layer_json("compaction", "plan", std.json.encode(input)) else {
+            return .Default
+        }
+        let parsed = std.json.decode<WireCompactionDecision>(raw) catch {
+            std.json.Bad { .. } => return .Default
+        }
+        if parsed.kind == "skip" {
+            .Skip
+        } else if parsed.kind == "summarize" {
+            .Summarize {
+                kept: parsed.kept ?? input.default_kept,
+                summary_tokens: parsed.summary_tokens ?? 1024u64,
+                prompt: parsed.prompt ?? input.default_prompt.clone(),
+            }
+        } else if parsed.kind == "apply" {
+            .Apply {
+                summary: parsed.summary ?? "",
+                kept: parsed.kept ?? input.default_kept,
+            }
+        } else {
+            .Default
+        }
+    }
+}

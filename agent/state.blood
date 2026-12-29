@@ -43,6 +43,9 @@ pub fn RunState.needs_recovery(s: RunState) -> bool {
 
 pub fn RunState.wake_at(s: RunState) -> Option<u64> {
     if s.is_terminal() { return .None }
+    if s.phase is .RetryWait { resume_at_ms, .. } {
+        return .Some(std.num.min(resume_at_ms, s.expires_at_ms ?? std.u64.MAX))
+    }
     let latest: u64 = 0
     if s.phase is .Tools {
         for op in s.operations {
@@ -57,6 +60,10 @@ pub fn RunState.wake_at(s: RunState) -> Option<u64> {
                     }
                 }
                 .Waiting(.Until(at)) => latest = std.num.max(latest, at)
+                .Waiting(.Signal { deadline_ms, .. }) => match deadline_ms {
+                    .Some(at) => latest = std.num.max(latest, at)
+                    .None => return s.expires_at_ms
+                }
                 _ => ()
             }
         }
@@ -84,6 +91,16 @@ pub fn RunState.resolve(mut s: RunState, id: str, r: Resolution) fails { Error }
             .Input(value) if !settled && op.status is .Waiting(.Input(_)) => {
                 if !bounded(value) || json_size(value) > cap { fail .Input("reply exceeds limit") }
                 op.status = .Complete(.{ call_id: id.clone(), value: value.clone() })
+            }
+            .Signal { name, key, value } if !settled => {
+                let .Waiting(.Signal { name: wn, key: wk, .. }) = op.status else { fail .NotWaiting }
+                if name != wn || key != wk { fail .NotWaiting }
+                let outcome = SignalOutcome.Delivered { signal: name.clone(), key: key.clone(), value: value.clone() }
+                let encoded = std.json.Value.parse(std.json.encode(outcome)) catch {
+                    std.json.Bad { .. } => fail .Input("invalid signal payload")
+                }
+                if !bounded(value) || json_size(encoded) > cap { fail .Input("signal exceeds limit") }
+                op.status = .Complete(.{ call_id: id.clone(), value: encoded })
             }
             .Reconcile(result) if op.status is .Unknown(_) => {
                 if result.call_id != id || !bounded(result.value) || json_size(result.value) > cap {
@@ -151,5 +168,47 @@ test "submission, fencing and durable steering" {
         cancel(id)?
         assert status(id)?.phase is .Settled(.Cancelled)
         assert due(0)?.is_empty()
+        assert wake(0)? == WakeSchedule { active: false, at: .None }
+    }
+}
+
+test "wake reports active and future schedules without loading history" {
+    provide { Store.Memory, StoreReader.FromStore, std.sys.Host } {
+        assert wake(100)? == WakeSchedule { active: false, at: .None }
+        let a = Agent { id: "a" }
+        let id = a.submit("c", "k", .Null, .None)?
+        assert wake(100)? == WakeSchedule { active: true, at: .None }
+        cancel(id)?
+        assert wake(100)? == WakeSchedule { active: false, at: .None }
+    }
+}
+
+priv layer Tools.Echo: Tools {
+    fn is_local() -> bool { true }
+    fn validate(_c: ToolCall, _s: ToolSpec) {}
+    fn execute(ctx: ToolContext) -> ToolOutput { .Complete(.Str(ctx.call.name.clone())) }
+    fn cleanup(_ctx: ToolContext) {}
+}
+
+test "single-threaded layers run tools without a task pool" {
+    let a = Agent {
+        id: "serial",
+        tools: [.{ name: "echo", version: "1" }, .{ name: "echo2", version: "1" }]
+    }
+    let calls: Vec<ToolCall> = [
+        ToolCall { id: "c1", name: "echo", arguments: Arguments.null() },
+        ToolCall { id: "c2", name: "echo2", arguments: Arguments.null() }
+    ]
+    let turns: Vec<ModelResponse> = [
+        ModelResponse { reply: .Tools(calls) },
+        ModelResponse { reply: .Final(.Str("ok")) }
+    ]
+    provide {
+        Store.Memory, StoreReader.FromStore, Model.Scripted(move turns), Tools.Echo,
+        Memory.None, Authorizer.AllowAll, CompactionStrategy.Default, Progress.Quiet, Deadline.Checked, Batch.Serial, std.sys.Host
+    } {
+        let id = a.submit("c", "k", .Str("hi"), .None)?
+        let s = a.drive(id)?
+        assert s.output()? == .Str("ok")
     }
 }

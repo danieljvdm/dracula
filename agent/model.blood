@@ -97,7 +97,7 @@ priv fn collect(mut s: RunState, move events: Vec<ModelEvent>) -> ModelResponse 
                 Progress.emit(s.id, .ReasoningDelta(text))
             }
             .Usage(u) => charge(mut s.usage, mut high, u)?
-            .Failure(message) => fail .Provider(message)
+            .Failure(message) => fail .TransientProvider(message)
             .Later => fail .Provider("model deferred without a ticket")
             .Response(r) => {
                 charge(mut s.usage, mut high, r.usage)?
@@ -126,7 +126,7 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
             if !matches_arguments(call.arguments.raw(), spec.input_schema) {
                 fail .ModelOutput("bad tool arguments")
             }
-            if worker_for(s.binding, call.name).is_none() {
+            if worker_for(s.binding, call.name).is_none() && !is_builtin_tool_search(s.binding, call.name) {
                 let accepted: Option<()> = try Tools.validate(call, spec)
                 if accepted.is_none() { fail .ModelOutput("tool rejected arguments") }
             }
@@ -144,7 +144,7 @@ priv fn prepare(s: RunState, calls: Vec<ToolCall>) -> Vec<Operation> needs { Too
 
 priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, Deadline } fails { Fault } {
     let events = timed(request.timeout_ms, Model.is_local()) { try Model.stream(request) } catch {
-        std.tasks.Timeout { .. } => fail .Provider("model timeout")
+        std.tasks.Timeout { .. } => fail .TransientProvider("model timeout")
     }
     accepted(move events)?
 }
@@ -153,11 +153,11 @@ priv fn fetch(request: ModelRequest) -> Vec<ModelEvent> needs { Model, Deadline 
 priv fn accepted(move events: Result<Vec<ModelEvent>, ModelError>) -> Vec<ModelEvent> fails { Fault } {
     match move events {
         .Ok(items) => items
-        .Err(e) => fail .Provider(match e {
-            .Config(_) => "model adapter is misconfigured"
-            .Request(_) => "model cannot accept this conversation"
-            .Unavailable(_) => "model request failed"
-        })
+        .Err(e) => match e {
+            .Config(_) => fail .Provider("model adapter is misconfigured")
+            .Request(_) => fail .Provider("model cannot accept this conversation")
+            .Unavailable(_) => fail .TransientProvider("model request failed")
+        }
     }
 }
 
@@ -186,18 +186,21 @@ priv struct ModelAnswer { events: Result<Vec<ModelEvent>, Fault>, cleanup: Resul
 priv fn send_prompt(mut s: RunState, call: ModelCall, move prompt: Prompt, ticket: Option<Ticket>)
     -> Result<Vec<ModelEvent>, Fault> needs { Model, Deadline } {
     let Prompt { selection, derived } = move prompt
-    if !call.plan.compact { return try request_events(s, call, selection, move derived, ticket) }
+    if !call.plan.compact {
+        let projected = project_model_binding(s)
+        return try request_events(s, call, selection, projected, move derived, ticket)
+    }
     // Override only the output schema for summary requests. Restore it on
     // success and error before collecting events or checkpointing again.
     let original = std.mem.replace(mut s.binding.output_schema, summary_schema())
-    let result = try request_events(s, call, selection, move derived, ticket)
+    let result = try request_events(s, call, selection, s.binding, move derived, ticket)
     s.binding.output_schema = original
     result
 }
 
 priv fn summary_schema() -> std.json.Value { std.json.Value.parse(r#"{"type":"string"}"#) ?? .Bool(true) }
 
-priv fn request_events(s: RunState, call: ModelCall, selection: Selection, move derived: Vec<std.json.Value>,
+priv fn request_events(s: RunState, call: ModelCall, selection: Selection, binding: Agent, move derived: Vec<std.json.Value>,
     ticket: Option<Ticket>) -> Vec<ModelEvent> needs { Model, Deadline } fails { Fault } {
     let plan = call.plan
     let prompt = HistoryEntry.Input(.Str(plan.prompt.clone()))
@@ -205,22 +208,30 @@ priv fn request_events(s: RunState, call: ModelCall, selection: Selection, move 
     for i in selection.indices { history.push(entry_at(s, i)) }
     if plan.compact { let p: view HistoryEntry = prompt; history.push(p) }
     let request = ModelRequest {
-        run_id: s.id, binding: s.binding, history, turn: s.usage.model_calls - s.child_usage.model_calls,
+        run_id: s.id, binding, history, turn: s.usage.model_calls - s.child_usage.model_calls,
         remaining_tokens: plan.tokens, allow_tool_calls: !plan.compact,
-        derived_context: derived, timeout_ms: call.intent.charge.timeout, ticket
+        derived_context: derived, timeout_ms: call.intent.charge.timeout, trace: s.trace.clone(), ticket
     }
     if ticket.is_some() { accepted(try Model.stream(request))? } else { fetch(request)? }
 }
 
 /// Choose the context and commit the intent. Nothing outside has happened yet.
-priv fn begin_model(mut s: RunState, mut sizes: Vec<u64>) -> (ModelCall, Prompt)
-    needs { Memory, Progress, Journal, std.sys.Clock } fails { Fault, StoreError } {
+/// Returns `.None` when a custom `CompactionStrategy` applied a summary directly.
+priv fn begin_model(mut s: RunState, mut sizes: Vec<u64>) -> Option<(ModelCall, Prompt)>
+    needs { Memory, CompactionStrategy, Progress, Journal, std.sys.Clock } fails { Fault, StoreError } {
     if exhausted(s, true, 0) is .Some(reason) { fail .Stopped(reason) }
     let queued = std.mem.take(mut s.queued)
     for item in move queued { s.history.push(.Steering(item)) }
     let selection = provide { std.mem.Arena } { select_context(s, mut sizes)? }
     let derived = recall(s, selection.bytes)?
     let plan = plan_turn(s, selection, sizes, derived)?
+    if plan.direct_summary is .Some(summary) {
+        s.history.push(.Compaction { summary: summary.clone(), kept: plan.kept })
+        s.phase = .Ready
+        Journal.checkpoint(mut s)?
+        Progress.emit(s.id, .Compacted)
+        return .None
+    }
     if plan.compact {
         let prompt = HistoryEntry.Input(.Str(plan.prompt.clone()))
         if selection.bytes + 1 + json_size(prompt) + json_size(derived) > s.binding.limits.max_context_bytes {
@@ -232,7 +243,7 @@ priv fn begin_model(mut s: RunState, mut sizes: Vec<u64>) -> (ModelCall, Prompt)
     s.phase = .ModelInFlight
     let intent = commit_intent(mut s, move charge)?
     Progress.emit(s.id, .ModelStarted)
-    (.{ intent: move intent, plan, started: std.sys.Clock.now() }, .{ selection, derived })
+    .Some((.{ intent: move intent, plan, started: std.sys.Clock.now() }, .{ selection, derived }))
 }
 
 priv fn end_model(mut s: RunState, move call: ModelCall, move answer: ModelAnswer)
@@ -264,6 +275,7 @@ priv fn record_model(mut s: RunState, move intent: DispatchedIntent, started: u6
         .Err(e) => fail e
     }
     if over { fail .Stopped(.Tokens) }
+    s.retry_attempts = 0
     if plan.compact {
         record_summary(mut s, r, plan)?
         Progress.emit(s.id, .Compacted)

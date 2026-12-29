@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dracula-cf-test",
+  "main": "test/test-worker.ts",
+  "compatibility_date": "2026-03-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [
+      { "name": "OPS", "class_name": "OpsAgentDO" },
+      { "name": "LAYERED", "class_name": "LayeredAgentDO" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["OpsAgentDO", "LayeredAgentDO"]
+    }
+  ]
+}

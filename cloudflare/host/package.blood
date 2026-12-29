@@ -1,0 +1,7 @@
+Package {
+    name: "cloudflare_host"
+    deps: [Dep { name: "agent" }]
+    ffi: Ffi {
+        symbols: ["dracula_*"]
+    }
+}

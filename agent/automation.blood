@@ -173,7 +173,7 @@ pub fn Host.fire_automations(h: Host, at: u64, options: AutomationOptions)
                 if count >= options.max_in_flight { report.at_capacity = true; break }
                 let before = t.writes.len()
                 let id = provide { StoreReader.FromStore } {
-                    accept(item.binding, schedule.conversation_id, key, schedule.input, .None, mut t)?
+                    accept(item.binding, schedule.conversation_id, key, schedule.input, .None, .None, mut t)?
                 }
                 if t.writes.len() == before { fail .Conflict }
                 let _ = busy.insert(schedule.conversation_id.clone())

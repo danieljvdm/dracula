@@ -76,7 +76,7 @@ priv fn calls_reply(move pending: Vec<Pending>) -> agent.Reply fails { agent.Mod
     .Tools(calls)
 }
 
-priv fn chat(frames: Vec<str>, raw: bool, local: bool, mut events: Vec<agent.ModelEvent>) fails { agent.ModelError } {
+priv fn chat(frames: Vec<str>, raw: bool, mut events: Vec<agent.ModelEvent>) fails { agent.ModelError } {
     let content = ""
     let pending: Vec<Pending> = []
     let reason = ""
@@ -95,18 +95,30 @@ priv fn chat(frames: Vec<str>, raw: bool, local: bool, mut events: Vec<agent.Mod
         let choices = field(v, "choices")?
         if !choices.is_array() || choices.len() > 1 { fail .Unavailable("expected one choice") }
         if choices.len() == 0 { continue }
-        if !reason.is_empty() { fail .Unavailable("choice after finish") }
         let .Some(choice) = choices.at_view(0) else { fail .Unavailable("missing choice") }
         if number(choice, "index")? != 0 { fail .Unavailable("unexpected choice index") }
         let delta = field(choice, "delta")?
         if delta.get_view("refusal") is .Some(refusal) && !refusal.is_null() { fail .Unavailable("refusal") }
+        if !reason.is_empty() {
+            let has_content = delta.get_view("content") is .Some(.Str(s)) && !s.is_empty()
+            let has_calls = delta.get_view("tool_calls") is .Some(c) && !c.is_null()
+            let finish = if choice.get_view("finish_reason") is .Some(f) && !f.is_null() { text(choice, "finish_reason")? } else { "" }
+            if has_content || has_calls || (!finish.is_empty() && finish != reason) {
+                fail .Unavailable("choice after finish")
+            }
+            continue
+        }
         if delta.get_view("content") is .Some(part) && !part.is_null() {
             let piece = text(delta, "content")?
             content.push(piece)
             events.push(.TextDelta(piece))
         }
-        if local && delta.get_view("reasoning_content") is .Some(part) && !part.is_null() {
-            events.push(.ReasoningDelta(text(delta, "reasoning_content")?))
+        if delta.get_view("reasoning_content") is .Some(part) && !part.is_null() {
+            let piece = text(delta, "reasoning_content")?
+            if !piece.is_empty() { events.push(.ReasoningDelta(piece)) }
+        } else if delta.get_view("reasoning") is .Some(part) && !part.is_null() {
+            let piece = text(delta, "reasoning")?
+            if !piece.is_empty() { events.push(.ReasoningDelta(piece)) }
         }
         if delta.get_view("tool_calls") is .Some(calls) && !calls.is_null() { append_calls(mut pending, calls)? }
         if choice.get_view("finish_reason") is .Some(finish) && !finish.is_null() { reason = text(choice, "finish_reason")? }
@@ -203,7 +215,7 @@ pub fn stream(api: Api, schema: std.json.Value, wire: str) -> Vec<agent.ModelEve
     if !data.is_empty() { frames.push(data) }
     let events: Vec<agent.ModelEvent> = []
     let result = if api is .Responses { try responses(frames, mut events) }
-        else { try chat(frames, plain(api, schema), api is .Llama, mut events) }
+        else { try chat(frames, plain(api, schema), mut events) }
     if result is .Err(_) { events.push(.Failure("invalid or incomplete provider stream")) }
     events
 }
@@ -264,4 +276,26 @@ data: {"type":"response.completed","response":{"status":"completed","usage":{"in
         let events = stream(.Responses, .Bool(true), bad)
         assert events.len() == 2 && events[0] is .Usage(_) && events[1] is .Failure(_)
     }
+}
+
+test "OpenRouter trailing empty-delta usage frame and reasoning deltas" {
+    let wire = r#"data: {"choices":[{"index":0,"delta":{"reasoning":"thinking...","content":""}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}
+
+data: {"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}
+
+data: [DONE]
+
+"#
+    let events = stream(.Llama, .Bool(true), wire)
+    let saw_reasoning = false
+    let saw_response = false
+    for e in events {
+        if e is .ReasoningDelta(r) && r == "thinking..." { saw_reasoning = true }
+        if e is .Response(resp) && resp.reply is .Final(.Str("hello")) && resp.usage.input == 10 && resp.usage.output == 4 {
+            saw_response = true
+        }
+    }
+    assert saw_reasoning && saw_response
 }

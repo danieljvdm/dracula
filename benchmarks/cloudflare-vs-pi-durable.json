@@ -1,0 +1,1390 @@
+{
+  "timestamp": "2026-12-23T05:39:10.658Z",
+  "config": {
+    "dracula": "https://dracula-bench.danieljmerwe.workers.dev",
+    "pi": "https://pi-bench.danieljmerwe.workers.dev",
+    "history": 30,
+    "objects": 8,
+    "warm": 5,
+    "prefix": "bench-1798004322073-178bdc",
+    "out": "benchmarks/cloudflare-vs-pi-durable.json",
+    "md": "benchmarks/cloudflare-vs-pi-durable.md"
+  },
+  "fingerprints": {
+    "verified": 56
+  },
+  "summary": {
+    "coldDoMs": {
+      "dracula": {
+        "n": 8,
+        "min": 0,
+        "p50": 0,
+        "p90": 0,
+        "mean": 0,
+        "max": 0
+      },
+      "pi": {
+        "n": 8,
+        "min": 0,
+        "p50": 0,
+        "p90": 0,
+        "mean": 0,
+        "max": 0
+      }
+    },
+    "coldWallMs": {
+      "dracula": {
+        "n": 8,
+        "min": 153.74304099999972,
+        "p50": 275.03406200000063,
+        "p90": 387.7692251000001,
+        "mean": 290.03816112500044,
+        "max": 473.828042
+      },
+      "pi": {
+        "n": 8,
+        "min": 380.59500000000116,
+        "p50": 594.9155204999994,
+        "p90": 693.2559331999996,
+        "mean": 566.9892291249998,
+        "max": 699.7232919999988
+      }
+    },
+    "warmDoMs": {
+      "dracula": {
+        "n": 40,
+        "min": 0,
+        "p50": 0,
+        "p90": 0,
+        "mean": 0,
+        "max": 0
+      },
+      "pi": {
+        "n": 40,
+        "min": 0,
+        "p50": 0,
+        "p90": 0,
+        "mean": 0,
+        "max": 0
+      }
+    },
+    "warmWallMs": {
+      "dracula": {
+        "n": 40,
+        "min": 45.471332999999504,
+        "p50": 77.44262499999786,
+        "p90": 133.79922939999958,
+        "mean": 88.2923260249999,
+        "max": 179.08954200000016
+      },
+      "pi": {
+        "n": 40,
+        "min": 112.56991700000071,
+        "p50": 195.31524999999965,
+        "p90": 326.5367081000013,
+        "mean": 224.03387402499988,
+        "max": 532.8235000000004
+      }
+    },
+    "sqliteBytes": {
+      "dracula": {
+        "n": 8,
+        "min": 151552,
+        "p50": 151552,
+        "p90": 151552,
+        "mean": 151552,
+        "max": 151552
+      },
+      "pi": {
+        "n": 8,
+        "min": 303104,
+        "p50": 303104,
+        "p90": 303104,
+        "mean": 303104,
+        "max": 303104
+      }
+    }
+  },
+  "objects": [
+    {
+      "index": 0,
+      "thread": "bench-1798004322073-178bdc-obj-0",
+      "order": [
+        "dracula",
+        "pi"
+      ],
+      "cold": {
+        "dracula": {
+          "doMs": 0,
+          "wallMs": 473.828042,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        },
+        "pi": {
+          "doMs": 0,
+          "wallMs": 665.67725,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        }
+      },
+      "seed": {
+        "dracula": {
+          "wallMs": 269.1270830000001,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        },
+        "pi": {
+          "wallMs": 651.3677500000001,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        }
+      },
+      "warm": [
+        {
+          "index": 0,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 128.41229199999998,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 176.025709,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          }
+        },
+        {
+          "index": 1,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 103.9979159999998,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 309.87525000000005,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          }
+        },
+        {
+          "index": 2,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 179.08954200000016,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 254.48999999999978,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          }
+        },
+        {
+          "index": 3,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 150.26079100000015,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 193.29912499999955,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          }
+        },
+        {
+          "index": 4,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 80.54504099999986,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 232.1022499999999,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          }
+        }
+      ],
+      "stats": {
+        "dracula": {
+          "bytes": 151552,
+          "tables": {
+            "agent_entries": 140,
+            "agent_records": 72
+          },
+          "pool": {
+            "pooled": 1,
+            "memory": [
+              2424832
+            ]
+          }
+        },
+        "pi": {
+          "bytes": 303104,
+          "tables": {
+            "conversations": 1,
+            "document_revisions": 5,
+            "documents": 5,
+            "durable_metadata": 1,
+            "durable_schema": 1,
+            "entries": 209,
+            "record_ids": 423,
+            "submissions": 36,
+            "tasks": 172
+          }
+        }
+      }
+    },
+    {
+      "index": 1,
+      "thread": "bench-1798004322073-178bdc-obj-1",
+      "order": [
+        "pi",
+        "dracula"
+      ],
+      "cold": {
+        "dracula": {
+          "doMs": 0,
+          "wallMs": 233.04133300000012,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        },
+        "pi": {
+          "doMs": 0,
+          "wallMs": 432.49037499999986,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        }
+      },
+      "seed": {
+        "dracula": {
+          "wallMs": 164.0821249999999,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        },
+        "pi": {
+          "wallMs": 728.0639590000001,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        }
+      },
+      "warm": [
+        {
+          "index": 0,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 156.6839170000003,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 197.33137499999975,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          }
+        },
+        {
+          "index": 1,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 59.84904199999983,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 241.67483400000037,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          }
+        },
+        {
+          "index": 2,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 69.69545800000014,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 142.07983299999978,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          }
+        },
+        {
+          "index": 3,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 120.64841699999943,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 129.47387499999968,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          }
+        },
+        {
+          "index": 4,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 117.32858399999986,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 180.2390830000004,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          }
+        }
+      ],
+      "stats": {
+        "dracula": {
+          "bytes": 151552,
+          "tables": {
+            "agent_entries": 140,
+            "agent_records": 72
+          },
+          "pool": {
+            "pooled": 1,
+            "memory": [
+              2424832
+            ]
+          }
+        },
+        "pi": {
+          "bytes": 303104,
+          "tables": {
+            "conversations": 1,
+            "document_revisions": 5,
+            "documents": 5,
+            "durable_metadata": 1,
+            "durable_schema": 1,
+            "entries": 209,
+            "record_ids": 423,
+            "submissions": 36,
+            "tasks": 172
+          }
+        }
+      }
+    },
+    {
+      "index": 2,
+      "thread": "bench-1798004322073-178bdc-obj-2",
+      "order": [
+        "dracula",
+        "pi"
+      ],
+      "cold": {
+        "dracula": {
+          "doMs": 0,
+          "wallMs": 350.88687500000015,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        },
+        "pi": {
+          "doMs": 0,
+          "wallMs": 690.4842079999999,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        }
+      },
+      "seed": {
+        "dracula": {
+          "wallMs": 115.71849999999995,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        },
+        "pi": {
+          "wallMs": 1077.944125,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        }
+      },
+      "warm": [
+        {
+          "index": 0,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 56.46879100000115,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 170.02233399999932,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          }
+        },
+        {
+          "index": 1,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 46.052999999999884,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 340.94008399999984,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          }
+        },
+        {
+          "index": 2,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 56.61537500000122,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 189.98212500000045,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          }
+        },
+        {
+          "index": 3,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 102.2255409999998,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 220.40258299999914,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          }
+        },
+        {
+          "index": 4,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 45.471332999999504,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 164.165332999999,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          }
+        }
+      ],
+      "stats": {
+        "dracula": {
+          "bytes": 151552,
+          "tables": {
+            "agent_entries": 140,
+            "agent_records": 72
+          },
+          "pool": {
+            "pooled": 1,
+            "memory": [
+              2424832
+            ]
+          }
+        },
+        "pi": {
+          "bytes": 303104,
+          "tables": {
+            "conversations": 1,
+            "document_revisions": 5,
+            "documents": 5,
+            "durable_metadata": 1,
+            "durable_schema": 1,
+            "entries": 209,
+            "record_ids": 423,
+            "submissions": 36,
+            "tasks": 172
+          }
+        }
+      }
+    },
+    {
+      "index": 3,
+      "thread": "bench-1798004322073-178bdc-obj-3",
+      "order": [
+        "pi",
+        "dracula"
+      ],
+      "cold": {
+        "dracula": {
+          "doMs": 0,
+          "wallMs": 153.74304099999972,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        },
+        "pi": {
+          "doMs": 0,
+          "wallMs": 524.1537909999988,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        }
+      },
+      "seed": {
+        "dracula": {
+          "wallMs": 123.00341600000138,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        },
+        "pi": {
+          "wallMs": 787.5892080000012,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        }
+      },
+      "warm": [
+        {
+          "index": 0,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 45.50633299999936,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 532.8235000000004,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          }
+        },
+        {
+          "index": 1,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 68.15312500000073,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 384.79899999999907,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          }
+        },
+        {
+          "index": 2,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 58.24616700000115,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 260.0490410000002,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          }
+        },
+        {
+          "index": 3,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 131.9701669999995,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 198.71066699999938,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          }
+        },
+        {
+          "index": 4,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 152.20116600000074,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 280.0801250000004,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          }
+        }
+      ],
+      "stats": {
+        "dracula": {
+          "bytes": 151552,
+          "tables": {
+            "agent_entries": 140,
+            "agent_records": 72
+          },
+          "pool": {
+            "pooled": 1,
+            "memory": [
+              2424832
+            ]
+          }
+        },
+        "pi": {
+          "bytes": 303104,
+          "tables": {
+            "conversations": 1,
+            "document_revisions": 5,
+            "documents": 5,
+            "durable_metadata": 1,
+            "durable_schema": 1,
+            "entries": 209,
+            "record_ids": 423,
+            "submissions": 36,
+            "tasks": 172
+          }
+        }
+      }
+    },
+    {
+      "index": 4,
+      "thread": "bench-1798004322073-178bdc-obj-4",
+      "order": [
+        "dracula",
+        "pi"
+      ],
+      "cold": {
+        "dracula": {
+          "doMs": 0,
+          "wallMs": 233.76458300000013,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        },
+        "pi": {
+          "doMs": 0,
+          "wallMs": 673.9539170000007,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        }
+      },
+      "seed": {
+        "dracula": {
+          "wallMs": 238.93212499999936,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        },
+        "pi": {
+          "wallMs": 1362.605875000001,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        }
+      },
+      "warm": [
+        {
+          "index": 0,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 76.25770799999736,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 248.23495900000125,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          }
+        },
+        {
+          "index": 1,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 64.66816699999981,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 381.89862500000163,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          }
+        },
+        {
+          "index": 2,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 60.621666999999434,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 263.04141700000037,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          }
+        },
+        {
+          "index": 3,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 74.38925000000017,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 227.7080829999977,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          }
+        },
+        {
+          "index": 4,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 64.56424999999945,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 236.2877499999995,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          }
+        }
+      ],
+      "stats": {
+        "dracula": {
+          "bytes": 151552,
+          "tables": {
+            "agent_entries": 140,
+            "agent_records": 72
+          },
+          "pool": {
+            "pooled": 1,
+            "memory": [
+              2424832
+            ]
+          }
+        },
+        "pi": {
+          "bytes": 303104,
+          "tables": {
+            "conversations": 1,
+            "document_revisions": 5,
+            "documents": 5,
+            "durable_metadata": 1,
+            "durable_schema": 1,
+            "entries": 209,
+            "record_ids": 423,
+            "submissions": 36,
+            "tasks": 172
+          }
+        }
+      }
+    },
+    {
+      "index": 5,
+      "thread": "bench-1798004322073-178bdc-obj-5",
+      "order": [
+        "pi",
+        "dracula"
+      ],
+      "cold": {
+        "dracula": {
+          "doMs": 0,
+          "wallMs": 249.24591599999985,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        },
+        "pi": {
+          "doMs": 0,
+          "wallMs": 699.7232919999988,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        }
+      },
+      "seed": {
+        "dracula": {
+          "wallMs": 259.3364580000016,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        },
+        "pi": {
+          "wallMs": 1123.8076660000006,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        }
+      },
+      "warm": [
+        {
+          "index": 0,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 97.69591700000092,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 324.93633300000147,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          }
+        },
+        {
+          "index": 1,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 67.08108300000094,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 254.364583999999,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          }
+        },
+        {
+          "index": 2,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 68.85541699999885,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 176.38991700000042,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          }
+        },
+        {
+          "index": 3,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 73.88954100000046,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 192.12658300000112,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          }
+        },
+        {
+          "index": 4,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 72.72754200000054,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 192.18191599999773,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          }
+        }
+      ],
+      "stats": {
+        "dracula": {
+          "bytes": 151552,
+          "tables": {
+            "agent_entries": 140,
+            "agent_records": 72
+          },
+          "pool": {
+            "pooled": 1,
+            "memory": [
+              2424832
+            ]
+          }
+        },
+        "pi": {
+          "bytes": 303104,
+          "tables": {
+            "conversations": 1,
+            "document_revisions": 5,
+            "documents": 5,
+            "durable_metadata": 1,
+            "durable_schema": 1,
+            "entries": 209,
+            "record_ids": 423,
+            "submissions": 36,
+            "tasks": 172
+          }
+        }
+      }
+    },
+    {
+      "index": 6,
+      "thread": "bench-1798004322073-178bdc-obj-6",
+      "order": [
+        "dracula",
+        "pi"
+      ],
+      "cold": {
+        "dracula": {
+          "doMs": 0,
+          "wallMs": 300.8222080000014,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        },
+        "pi": {
+          "doMs": 0,
+          "wallMs": 468.83599999999933,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        }
+      },
+      "seed": {
+        "dracula": {
+          "wallMs": 253.6307909999996,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        },
+        "pi": {
+          "wallMs": 646.3332499999997,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        }
+      },
+      "warm": [
+        {
+          "index": 0,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 109.63954100000046,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 192.55862500000148,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          }
+        },
+        {
+          "index": 1,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 97.43445900000006,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 235.06641699999818,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          }
+        },
+        {
+          "index": 2,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 72.78029199999946,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 168.97170800000094,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          }
+        },
+        {
+          "index": 3,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 85.39674999999988,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 159.47970899999927,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          }
+        },
+        {
+          "index": 4,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 100.47804099999848,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 187.69745899999907,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          }
+        }
+      ],
+      "stats": {
+        "dracula": {
+          "bytes": 151552,
+          "tables": {
+            "agent_entries": 140,
+            "agent_records": 72
+          },
+          "pool": {
+            "pooled": 1,
+            "memory": [
+              2424832
+            ]
+          }
+        },
+        "pi": {
+          "bytes": 303104,
+          "tables": {
+            "conversations": 1,
+            "document_revisions": 5,
+            "documents": 5,
+            "durable_metadata": 1,
+            "durable_schema": 1,
+            "entries": 209,
+            "record_ids": 423,
+            "submissions": 36,
+            "tasks": 172
+          }
+        }
+      }
+    },
+    {
+      "index": 7,
+      "thread": "bench-1798004322073-178bdc-obj-7",
+      "order": [
+        "pi",
+        "dracula"
+      ],
+      "cold": {
+        "dracula": {
+          "doMs": 0,
+          "wallMs": 324.97329100000206,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        },
+        "pi": {
+          "doMs": 0,
+          "wallMs": 380.59500000000116,
+          "answer": "done after 8 lookups",
+          "fingerprint": "c543bc0f238345db"
+        }
+      },
+      "seed": {
+        "dracula": {
+          "wallMs": 159.31037500000093,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        },
+        "pi": {
+          "wallMs": 563.3215830000008,
+          "doMs": 0,
+          "fingerprint": "96ea3f00411c8213"
+        }
+      },
+      "warm": [
+        {
+          "index": 0,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 97.06858300000022,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 126.82862499999828,
+            "answer": "done after 8 lookups",
+            "fingerprint": "aec67c8232e04fb2"
+          }
+        },
+        {
+          "index": 1,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 94.76633399999992,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 186.3170420000024,
+            "answer": "done after 8 lookups",
+            "fingerprint": "1b0a1feea5accb89"
+          }
+        },
+        {
+          "index": 2,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 82.06183400000009,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 171.6317909999998,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7d320097c0ed44c6"
+          }
+        },
+        {
+          "index": 3,
+          "order": [
+            "dracula",
+            "pi"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 78.62754199999836,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 112.56991700000071,
+            "answer": "done after 8 lookups",
+            "fingerprint": "7729964c0f018e54"
+          }
+        },
+        {
+          "index": 4,
+          "order": [
+            "pi",
+            "dracula"
+          ],
+          "dracula": {
+            "doMs": 0,
+            "wallMs": 63.26712499999849,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          },
+          "pi": {
+            "doMs": 0,
+            "wallMs": 124.49737499999901,
+            "answer": "done after 8 lookups",
+            "fingerprint": "eedc2fc844367f42"
+          }
+        }
+      ],
+      "stats": {
+        "dracula": {
+          "bytes": 151552,
+          "tables": {
+            "agent_entries": 140,
+            "agent_records": 72
+          },
+          "pool": {
+            "pooled": 1,
+            "memory": [
+              2424832
+            ]
+          }
+        },
+        "pi": {
+          "bytes": 303104,
+          "tables": {
+            "conversations": 1,
+            "document_revisions": 5,
+            "documents": 5,
+            "durable_metadata": 1,
+            "durable_schema": 1,
+            "entries": 209,
+            "record_ids": 423,
+            "submissions": 36,
+            "tasks": 172
+          }
+        }
+      }
+    }
+  ]
+}

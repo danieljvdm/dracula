@@ -1,7 +1,7 @@
 namespace examples
 
 test "MCP discovers, gates and invokes an explicit echo tool through stdio" {
-    provide { std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Authorizer.AllowAll, agent.Defaults, agent.Store.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, agent.Memory.None, agent.Authorizer.AllowAll, agent.Store.Memory } {
         let cmd = std.sys.command("python3")
         cmd.args = ["tests/mcp_server.py"]
         cmd.env = .Some(["PATH=/usr/bin:/bin:/opt/homebrew/bin"])
@@ -9,7 +9,7 @@ test "MCP discovers, gates and invokes an explicit echo tool through stdio" {
         let tools = server.discover(["echo"])?
         let a = agent.Agent { id: "mcp", tools }
         let call = agent.ToolCall { id: "1", name: "echo", arguments: agent.Arguments.parse("{\r\n  \"text\": \"hello\"\n}")? }
-        provide { agent.Tools.None, agent.mcp.Client(move server),
+        provide { agent.Tools.None, agent.mcp.Client(move server), agent.Defaults,
                   agent.Model.Scripted([.{ reply: .Tools([call]) }, .{ reply: .Final(.Str("ok")) }]) } {
             let id = a.submit("scope", "request", .Null, .None)?
             assert a.drive(id)?.operations[0].status is .Approval

@@ -1,0 +1,10 @@
+Package {
+    name: "coding_agent"
+    deps: [
+        Dep { name: "agent" }
+        Dep { name: "md", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["dracula_*"]
+    }
+}

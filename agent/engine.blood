@@ -2,7 +2,7 @@ namespace agent
 
 /// Everything a run may do to the outside world. Nothing else in the engine has an effect.
 pub bundle Runtime = {
-    Model, Tools, Authorizer, Memory, Progress, Deadline, std.sys.Clock, std.sys.Random, std.tasks.Tasks
+    Model, Tools, Authorizer, Memory, CompactionStrategy, Progress, Deadline, Batch, std.sys.Clock, std.sys.Random
 }
 
 /// A failure that ends the run and becomes its saved outcome. It stays inside the
@@ -12,6 +12,7 @@ priv enum Fault {
     Config(str)
     Input(str)
     Provider(str)
+    TransientProvider(str)
     ModelOutput(str)
     Tool(str)
     Unauthorized
@@ -147,9 +148,16 @@ priv fn step(mut s: RunState, mut sizes: Vec<u64>) -> Begun needs { Runtime, Jou
         s.phase = .Settled(.Stopped(.Expired))
         return .Moved
     }
+    if s.phase is .RetryWait { resume_at_ms, .. } {
+        if resume_at_ms > now_ms() { return .Moved }
+        s.phase = .Ready
+    }
     if s.phase is .Ready {
-        let (call, prompt) = begin_model(mut s, mut sizes)?
-        return .Model { call: move call, prompt: move prompt }
+        let begun = begin_model(mut s, mut sizes)?
+        return match move begun {
+            .Some((call, prompt)) => Begun.Model { call: move call, prompt: move prompt }
+            .None => .Moved
+        }
     }
     if s.phase is .Tools {
         let begun = begin_tools(mut s)?
@@ -171,6 +179,7 @@ priv fn begin(mut s: RunState, mut sizes: Vec<u64>) -> Result<Begun, Fault> need
         Fault.Config(message) => .Err(.Config(message))
         Fault.Input(message) => .Err(.Input(message))
         Fault.Provider(message) => .Err(.Provider(message))
+        Fault.TransientProvider(message) => .Err(.TransientProvider(message))
         Fault.ModelOutput(message) => .Err(.ModelOutput(message))
         Fault.Tool(message) => .Err(.Tool(message))
         Fault.Unauthorized => .Err(.Unauthorized)
@@ -197,7 +206,13 @@ priv fn attempt(mut s: RunState, mut sizes: Vec<u64>) -> Option<Fault> needs { R
     }
 }
 
-priv fn settle(mut s: RunState, fault: Fault) {
+priv fn settle(mut s: RunState, fault: Fault) needs { Progress, std.sys.Clock } {
+    if fault is .TransientProvider(message) {
+        if schedule_model_retry(mut s, message) { return }
+        // Out of retries: record as standard Provider fault so wire format stays consistent.
+        settle(mut s, .Provider(message.clone()))
+        return
+    }
     if fault is .Stopped(reason) {
         interrupt(mut s, "run stopped")
         s.phase = .Settled(.Stopped(reason))
@@ -221,7 +236,7 @@ pub fn Agent.drive(a: Agent, id: str) -> RunState needs { Store, Runtime } fails
 /// `drive` for many stored runs at once, on the calling thread. See `resume_all` for how they wait.
 /// A run whose checkpoint failed is reported in its place, and the others go on.
 pub fn Agent.drive_all(a: Agent, ids: Vec<str>) -> Vec<Result<RunState, StoreError>>
-    needs { Store, Runtime, Waits } fails { Error, StoreError } {
+    needs { Store, Runtime, Waits, std.tasks.Tasks } fails { Error, StoreError } {
     let runs: Vec<Conversation> = Vec.with_capacity(ids.len())
     for i in 0..ids.len() {
         for j in 0..i { if ids[j] == ids[i] { fail Error.Conflict } }
@@ -317,7 +332,7 @@ pub fn Agent.resume(a: Agent, mut c: Conversation) -> std.json.Value needs { Run
 /// Returns when each run has settled or needs an outside answer, as `resume` does for one run.
 /// A run whose checkpoint failed reports why in its place.
 pub fn Agent.resume_all(a: Agent, mut conversations: Vec<Conversation>)
-    -> Vec<Option<StoreError>> needs { Runtime, Waits } fails { Error, StoreError } {
+    -> Vec<Option<StoreError>> needs { Runtime, Waits, std.tasks.Tasks } fails { Error, StoreError } {
     for c in conversations { check_resumable(a, c)? }
     let lane = Waits.open()?
     let errors = provide { Journal.Local } { fly_together(mut conversations, lane) }

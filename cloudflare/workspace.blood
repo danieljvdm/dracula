@@ -1,0 +1,3 @@
+Workspace {
+    members: ["host", ".build/agent"]
+}
